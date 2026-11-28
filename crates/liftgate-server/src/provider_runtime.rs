@@ -43,7 +43,7 @@ use liftgate_types::{
     harness_prompt::detect_harness_by_tools,
     model::resolve_model_id,
     provider::{
-        OptimizationMode, PromptCacheSemantics, ProviderDriverKind, ProviderId,
+        ApiKeySource, OptimizationMode, PromptCacheSemantics, ProviderDriverKind, ProviderId,
         ProviderProfileConfig, ProviderRegistryConfig, build_codex_app_server_bridge_rules,
         build_grok_acp_bridge_rules, build_native_api_bridge_rules,
     },
@@ -141,6 +141,12 @@ pub enum ProviderProbeError {
     #[error("executable `{binary}` for provider `{provider_id}` was not found in PATH")]
     BinaryNotFound { provider_id: String, binary: String },
 
+    #[error("provider `{provider_id}` has no API key ({source_label})")]
+    MissingCredentials {
+        provider_id: String,
+        source_label: String,
+    },
+
     #[error("provider `{provider_id}` failed the connectivity probe")]
     Upstream {
         provider_id: String,
@@ -161,6 +167,7 @@ impl ProviderProbeError {
             ) => "provider_disabled",
             Self::Registry(_) => "provider_state_error",
             Self::MissingEndpoint { .. } => "missing_endpoint",
+            Self::MissingCredentials { .. } => "missing_credentials",
             Self::BinaryNotFound { .. } => "binary_not_found",
             Self::Upstream { source, .. } => match source {
                 PlatformApiError::MissingCredentials { .. } => "missing_credentials",
@@ -291,6 +298,13 @@ impl ProviderRuntimeRegistry {
             ProviderDriverKind::OpenAiResponses
             | ProviderDriverKind::AnthropicMessages
             | ProviderDriverKind::GoogleGemini => {
+                // A configured key source that resolves to nothing would only earn a 401/403.
+                if api_key.is_none() && !matches!(profile.auth, ApiKeySource::None) {
+                    return Err(ProviderProbeError::MissingCredentials {
+                        provider_id: profile.id.as_str().to_owned(),
+                        source_label: profile.auth.summary_label(),
+                    });
+                }
                 let endpoint = profile.effective_endpoint().ok_or_else(|| {
                     ProviderProbeError::MissingEndpoint {
                         provider_id: profile.id.as_str().to_owned(),

@@ -5,7 +5,7 @@
 <h1 align="center">Liftgate</h1>
 
 <p align="center">
-  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>把 Antigravity 托举进每一个智能体。</em>
+  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>把任意模型托举进每一个智能体。</em>
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 > [!WARNING]
 > Liftgate 尚未发布 1.0：参数、接口和默认值都可能不经通知而变化。欢迎反馈缺陷和意见。
 
-Liftgate 在本机把 Google Antigravity 接到标准 OpenAI Responses 与 Anthropic Messages API 后面。Codex CLI、Codex App、Claude Code、Claude Desktop、OpenCode、Oh My Pi（`omp`）或你自己的 SDK 代码无需任何改动，每一轮对话都严格通过官方 `agy acp` 协议在本地转发与流式应答。
+Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智能体与其背后的模型之间。Codex CLI、Codex App、Claude Code、Claude Desktop、OpenCode、Oh My Pi（`omp`）或你自己的 SDK 代码无需任何改动：它们照常以 OpenAI Responses 或 Anthropic Messages 访问 Liftgate，Liftgate 则把每一轮对话交给你选择的 Provider——通过官方 `agy acp` 协议接入的 Google Antigravity、OpenAI / Anthropic / Gemini 官方平台 API、本地 `codex app-server` / `grok` 智能体，或任何兼容端点——同时按该 Provider 的特性重塑 Harness 上下文，并把实际发往上游的内容完整呈现给你。
 
 在终端使用 **`lg`** / **`liftgate`**（CLI、全屏实时 TUI 与内嵌 Web 监控面板）即可一键完成安装、网关守护与零污染拉起智能体。
 
@@ -40,6 +40,19 @@ Liftgate 在本机把 Google Antigravity 接到标准 OpenAI Responses 与 Anthr
 </table>
 
 其它讲这两种 API 的 Harness 用同样方式接入（[API](docs/api.md)）。
+
+## 支持的上游 Provider
+
+| Provider | Liftgate 如何接入 | 选择方式 |
+| --- | --- | --- |
+| **Google Antigravity**（默认） | 官方 `agy acp`（stdio ACP），热会话池 | `lg agy login` |
+| **OpenAI Platform** | `/v1/responses` | `lg cx -P openai` |
+| **Anthropic Platform** | `/v1/messages`，自动对齐缓存断点 | `lg cc -P anthropic` |
+| **Google Gemini API** | `streamGenerateContent` | `lg oc -P gemini` |
+| **Codex App-Server** / **Grok** | 官方 `codex app-server` / `grok agent stdio` | `-P codex-app-server`、`-P grok-acp` |
+| **任意兼容端点**（vLLM、LM Studio、代理） | 你的端点、你的密钥 | `lg provider add my-llm --driver openai --endpoint …` |
+
+任意 Harness 都能跑在任意 Provider 上，按会话选择，且不改任何全局配置（[Provider 指南](docs/providers.zh-CN.md)）。
 
 ## 安装与下载
 
@@ -98,6 +111,16 @@ lg omp                                  # 在当前目录直接启动 Oh My Pi�
 lg omp -c                               # 继续最近一次 `omp` 会话（支持 `-r`、`--full-code-mode`、`models`）
 ```
 
+接入其它 Provider（可选）——密钥保存在仅属主可读的本地保险库，从不出现在命令行参数中：
+
+```bash
+lg provider                             # 查看 Provider、就绪状态与默认项（★）
+lg provider login openai                # 隐藏输入保存密钥并自动测试连通
+lg cx -P openai                         # 仅本次 Codex 会话走 OpenAI，不改全局配置
+lg cc -P anthropic@passthrough          # Claude Code 走 Anthropic，上下文原样透传
+lg provider use anthropic               # 设为新会话默认 Provider（运行中的会话保持不变）
+```
+
 在任意目录下监控实时流量、热切换模型，或同步全局/项目级客户端配置：
 
 ```bash
@@ -116,15 +139,17 @@ lg down                  # 优雅停止后台网关服务
 
 ## 能做什么
 
-- **只走官方接口**：只通过 `agy acp`（CLI 为编辑器提供的 Agent Client Protocol）与 Antigravity 通信，登录、Token、配额与 TLS 都留在 `agy` 内部（[为什么是 ACP](docs/architecture.md#why-acp)）。
+- **只走官方接口**：只通过 `agy acp`（CLI 为编辑器提供的 Agent Client Protocol）与 Antigravity 通信，登录、Token、配额与 TLS 都留在 `agy` 内部（[为什么是 ACP](docs/architecture.md#why-acp)）；其它 Provider 一律通过其公开 API（使用你自己的密钥）或官方 CLI 接入。
+- **任意 Harness × 任意 Provider**：可按会话（`-P`）、按 SDK 地址（`/p/<id>`）或设为默认来选择 Provider；运行中的会话始终固定在它开始时的 Provider 上，遇到 `429` 也绝不暗中切换 Provider 或模型（[Provider 指南](docs/providers.zh-CN.md)）。
+- **智能优化或原样透传**：默认针对目标 Provider 蒸馏臃肿的 Harness 系统提示词、把超大工具目录折叠到 0-RTT 搜索之后并修复 Code Mode 脚本；`passthrough` 模式则原样转发 Harness 上下文便于对比，每条完整上下文捕获都展示「原始输入 → 网关优化 → 最终上游载荷」三段流转。
 - **内置 `agy` 一键安装、代理注入与空闲自动更新**：缺失 `agy` 时用 `lg agy install` 跨平台自动下载并做 SHA-512 校验，用 `lg agy login` 完成交互登录；默认**不设置任何代理**，需要时一条 `lg proxy <端口|URL>` 即可在 `agy` 启动时强制注入代理；网关运行期间默认在空闲时自动检测并无感热更新 `agy`（可通过 `lg agy auto-update` 随时开关）。
-- **两套标准 API**：OpenAI Responses 与 Anthropic Messages，支持流式输出、工具调用、思考过程、图片与 Token 计数（[API](docs/api.md)）。
+- **两套标准 API**：OpenAI Responses 与 Anthropic Messages，支持流式输出、工具调用、思考过程、图片与 Token 计数，可对接任意上游（[API](docs/api.md)）。
 - **工具留在你的智能体里**：ACP 会话运行在隔离空目录中，文件编辑与命令执行仍由 Codex、Claude Code、OpenCode 或 Oh My Pi（`omp`）完成；联网搜索与防 SSRF 的网页抓取由网关处理（[纯推理会话](docs/architecture.md#inference-only-sessions)）。
 - **会话预热复用**：按每次请求的历史匹配池中已预热的 ACP 会话，只发送本轮新增内容（[会话复用](docs/architecture.md#session-reuse)）。
 - **实测校准的上下文窗口**：Codex、Claude Code、OpenCode 与 Oh My Pi 在上游 `agy acp` 强制内部压缩线（Gemini `524,288` token）前按 `500k / 425k` 稳妥触发客户端 `/compact`，纯单轮请求配合热会话复用，零后台重放副作用（[上下文策略](docs/usage.zh-CN.md#上下文窗口与单轮预算)）。
 - **实时模型目录**：`/v1/models` 与 Codex 模型目录列出账号下全部可用模型，`/model` 菜单直接显示 Antigravity 模型（[接入 Codex](docs/usage.zh-CN.md#codex-cli)）。
 - **拒绝静默降级与 Flash 快车道**：上游 `429` 限流立即返回，绝不暗中偷换模型；标题、摘要与 Auto Mode 分类走独立的 Flash 会话，不打扰主会话（[模型路由](docs/architecture.md#model-routing)）。
-- **Web 与终端双监控面板**：既可在浏览器 `http://127.0.0.1:8787/` 打开内嵌 React 面板（中英文双语，按模型、按天统计用量与美元费用），也可直接在终端运行 `lg top` 全屏实时查看对话流、驱逐空闲会话、热切换模型与追踪日志（[监控面板](docs/usage.zh-CN.md#监控面板)）。
+- **Web 与终端双监控面板**：既可在浏览器 `http://127.0.0.1:8787/` 打开内嵌 React 面板（中英文双语，按模型、按 Provider、按天统计用量与美元费用，并可管理 Provider 与优化模式），也可直接在终端运行 `lg top` 全屏实时查看对话流、驱逐空闲会话、热切换模型与 Provider、追踪日志（[监控面板](docs/usage.zh-CN.md#监控面板)）。
 
 ## 工作原理
 
@@ -133,13 +158,13 @@ lg down                  # 优雅停止后台网关服务
   <img src="assets/readme/how-it-works-light.zh-CN.svg" width="100%" alt="Codex CLI、Claude Code 与 SDK 以无状态 HTTP 请求访问 Liftgate；Liftgate 负责转换、复用预热会话并流式回传，经 stdio 上的 JSON-RPC 与每会话一个的 agy acp 进程通信，只有 agy 持有访问 Google Antigravity 的凭据。">
 </picture>
 
-标准 LLM API 是无状态的：每次请求都携带完整对话。ACP 则是有状态的编辑器会话。Liftgate 为每个会话保持一个 `agy acp` 进程，只转发新增内容，再把 ACP 更新流式转换成 OpenAI 或 Anthropic 事件。详见[架构](docs/architecture.md)。
+标准 LLM API 是无状态的：每次请求都携带完整对话。Liftgate 先把请求统一规范化，再选择 Provider（显式路由 → 会话粘性 → 默认），按该 Provider 重塑上下文；随后要么保持一个有状态的热会话（`agy acp`、`codex app-server`、`grok`）只转发新增内容，要么调用 Provider 的 HTTP API 并回放所需状态（响应历史、思考签名）。所有上游事件都被流式转换回 OpenAI 或 Anthropic 事件。详见[架构](docs/architecture.md)。
 
 ## 文档
 
 | | |
 | --- | --- |
-| **使用** | [使用指南](docs/usage.zh-CN.md) · [远端部署](docs/remote.zh-CN.md) · [Codex CLI](docs/usage.zh-CN.md#codex-cli) · [Claude Code](docs/usage.zh-CN.md#claude-code) · [OpenCode](docs/usage.zh-CN.md#opencode) · [Oh My Pi](docs/usage.zh-CN.md#oh-my-piomp) · [监控面板](docs/usage.zh-CN.md#监控面板) · [参数](docs/usage.zh-CN.md#参数与环境变量) |
+| **使用** | [使用指南](docs/usage.zh-CN.md) · [Provider](docs/providers.zh-CN.md) · [远端部署](docs/remote.zh-CN.md) · [Codex CLI](docs/usage.zh-CN.md#codex-cli) · [Claude Code](docs/usage.zh-CN.md#claude-code) · [OpenCode](docs/usage.zh-CN.md#opencode) · [Oh My Pi](docs/usage.zh-CN.md#oh-my-piomp) · [监控面板](docs/usage.zh-CN.md#监控面板) · [参数](docs/usage.zh-CN.md#参数与环境变量) |
 | **参考** | [API](docs/api.md) · [架构](docs/architecture.md) |
 | **项目** | [更新日志](CHANGELOG.md) · [Rust 规范](docs/2026-11-09-RUST.md) · [AGENTS.md](AGENTS.md) |
 

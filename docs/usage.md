@@ -209,6 +209,25 @@ lg claude-desktop --restore                 # manually replay rollback journals 
   arguments. Pass `--` (`lg cx -- --help`, `lg cc -- --help`) whenever you want
   verbatim raw argument forwarding.
 
+## Providers (`lg provider`, `-P`)
+
+Every launcher runs on the default provider unless you pick one for that
+session with `-P/--provider <id>[@optimized|passthrough]` (and optionally
+`--opt <mode>`). Lowercase `-p` always passes through to the harness.
+
+```bash
+lg provider                      # providers, readiness, the default (★)
+lg provider login openai         # store a key (hidden prompt) and test it
+lg cx -P openai                  # this Codex session on OpenAI
+lg cc -P anthropic@passthrough   # Claude Code on Anthropic, context verbatim
+lg oc --opt passthrough          # default provider, no gateway rewriting
+lg provider use anthropic        # default for new sessions
+```
+
+SDKs pin a provider with a `/p/<id>` base URL (`http://127.0.0.1:8787/p/openai/v1`).
+The full guide — built-in providers, custom endpoints, credentials, routing and
+optimization modes — is [Providers](providers.md).
+
 ## Context windows
 
 Use `lg cx` or `lg cc` to load the running gateway's context policy. Liftgate
@@ -596,11 +615,14 @@ session's tool catalog (how client tools were virtualized onto `lg`, client vs.
 wire definitions, and context composition), opt-in full-context captures, the
 session pool (idle or MCP-suspended sessions can be closed by hand, and the
 Hybrid MCP Tool Bridge and `>=300k` vision offload can be toggled live), the
-model catalog and the last lines of `agy` stderr. A usage view prices every request
+model catalog, the providers (readiness, connectivity tests, the default
+provider and the optimization policy) and the last lines of `agy` stderr. A usage view prices every request
 from its model's API price (defaults follow each provider's published standard
 price and can be overridden per model) and totals tokens and cost per model, for
 today, yesterday, the last 7 or 30 days, any single day, or everything recorded,
-with a daily chart in the browser's own time zone. The
+with a daily chart in the browser's own time zone, and compares providers. In
+`lg top`, `p` cycles the default among ready providers and `O` toggles
+`optimized` / `passthrough`. The
 dashboard follows the system language (Chinese or English) and can be switched
 from the top bar. With `--api-key`, `liftgate ui` passes the key automatically
 (or enter it in the dashboard's connection settings). Serve an extra dedicated

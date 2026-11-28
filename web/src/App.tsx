@@ -160,7 +160,8 @@ export function App(): React.JSX.Element {
     diagnostics: stderrLines > 0 ? { text: String(stderrLines), tone: "err" } : undefined,
   };
 
-  // One status, worst news first: no stream, then a dead ACP process, then live.
+  // One status, worst news first: no stream, then a dead ACP process (only when the default
+  // provider runs on `agy`; HTTP-only setups never start one), then live.
   const st = m.shell.status;
   const status: { tone: "ok" | "warn" | "err"; label: string; title: string } = client.demo
     ? { tone: "ok", label: st.demo, title: st.demoTitle }
@@ -170,7 +171,7 @@ export function App(): React.JSX.Element {
           label: connectionState === "connecting" ? st.connecting : st.reconnecting,
           title: st.connectingTitle,
         }
-      : acp && !acp.connected
+      : acp && !acp.connected && (activeProvider === null || activeProvider.driver === "agy_acp")
         ? { tone: "err", label: st.acpDown, title: st.acpDownTitle }
         : { tone: "ok", label: st.live, title: st.liveTitle };
 

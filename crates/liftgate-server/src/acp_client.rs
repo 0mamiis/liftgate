@@ -206,7 +206,7 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
                 None => Err(AcpError::Rpc {
                     method: "session/new",
                     code: -32000,
-                    message: "Antigravity CLI (`agy`) is not installed; run `lg agy install` or select another provider (`lg provider use <id>` / `-p <provider>`)".to_owned(),
+                    message: "Antigravity CLI (`agy`) is not installed; run `lg agy install` or select another provider (`lg provider use <id>`, or `-P <id>` on a launcher)".to_owned(),
                 }),
             }
         }
@@ -226,7 +226,7 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
                 None => Err(AcpError::Rpc {
                     method: "session/new",
                     code: -32000,
-                    message: "Antigravity CLI (`agy`) is not installed; run `lg agy install` or select another provider (`lg provider use <id>` / `-p <provider>`)".to_owned(),
+                    message: "Antigravity CLI (`agy`) is not installed; run `lg agy install` or select another provider (`lg provider use <id>`, or `-P <id>` on a launcher)".to_owned(),
                 }),
             }
         }

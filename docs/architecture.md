@@ -1,10 +1,14 @@
 # Architecture
 
-Liftgate turns stateless HTTP APIs into stateful ACP sessions. Clients send
-OpenAI Responses or Anthropic Messages requests; Liftgate runs each turn
-through the official `agy acp` CLI and streams the answer back in the format
-the client asked for. Contributor rules for this design are in
-[AGENTS.md](../AGENTS.md).
+Liftgate sits between coding harnesses and model providers. Clients send
+OpenAI Responses or Anthropic Messages requests; Liftgate normalizes them once,
+routes each turn to a provider — Google Antigravity through the official
+`agy acp` CLI, a stateful CLI agent (`codex app-server`, `grok`), or a
+stateless platform HTTP API (OpenAI, Anthropic, Gemini, or a compatible
+endpoint) — reshapes the context for that provider, and streams the answer back
+in the format the client asked for. Contributor rules for this design are in
+[AGENTS.md](../AGENTS.md); the user-facing view is the
+[providers guide](providers.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/readme/how-it-works-dark.svg">
@@ -24,6 +28,39 @@ service. Liftgate does none of that:
 - No binary patching, no injected certificates, no private endpoints.
 
 ## The request path
+
+### Route
+
+Each request first resolves its provider: an explicit `/p/<spec>` base URL or
+`x-liftgate-provider` header wins, then the provider the caller's session is
+pinned to (session ids, thread ids, `previous_response_id`, or a first-exchange
+anchor, kept in `session-affinity.json` for 7 days), then the active provider.
+The optimization policy resolves the same way (`@<mode>` in the route, the
+`x-liftgate-optimization` header, a per-provider default, then the global
+policy). Disabled providers are rejected; a provider is never swapped for
+another on failure. Provider profiles live in `providers.json`, keys in the
+`0600` `credentials.json` vault or environment variables, all owned by
+`liftgate-provider-registry`.
+
+Two provider families then diverge:
+
+- **Stateful sessions** (`agy acp`, `codex app-server`, `grok agent stdio`)
+  keep one supervised child per session and forward only the new turn
+  (below).
+- **Stateless HTTP APIs** (`/v1/responses`, `/v1/messages`,
+  `streamGenerateContent`) receive the full conversation each step. Liftgate
+  restores `previous_response_id` history, replays Gemini thought signatures and
+  Anthropic signed thinking on tool continuations, aligns Anthropic
+  `cache_control` breakpoints, and answers gateway-local tool calls (tool
+  search, `web_fetch`) as automatic 0-RTT continuation steps on the same client
+  stream. Plain `http://` endpoints use a pure-Rust HTTP/1.1 client; `https://`
+  goes through a supervised `curl` that reads its config, including the key,
+  from stdin. Upstream bodies, chunks and SSE frames are size-bounded, and a
+  stream that ends without its terminal event is an error, never a truncated
+  success.
+
+Every request records a three-stage summary — raw harness input, gateway
+optimization, final upstream wire — for the dashboard's full-context captures.
 
 ### Translate
 
@@ -120,22 +157,45 @@ text.
 
 ## Process supervision
 
-Liftgate owns every `agy` child it starts. On Windows they run in a Job Object
-with `KILL_ON_JOB_CLOSE`; on Unix in their own process group, killed with
-`killpg`, plus `PR_SET_PDEATHSIG` on Linux. A panic hook cleans up too, so
-closing or crashing the gateway never leaves `agy` processes behind.
+Liftgate owns every child it starts: `agy acp`, `codex app-server`, `grok`,
+and the `curl` transport. On Windows they run in a Job Object with
+`KILL_ON_JOB_CLOSE`; on Unix in their own process group, killed with `killpg`,
+plus `PR_SET_PDEATHSIG` on Linux. A panic hook cleans up too, so closing or
+crashing the gateway never leaves children behind. Stateful agents run in the
+same isolated empty directory as `agy` sessions, never in the gateway's own
+working directory.
 
 ## Workspace
 
 | Path | Owns |
 | --- | --- |
-| `crates/liftgate-types` | protocol, wire and config types: no async runtime, HTTP or I/O |
-| `crates/liftgate-tool-virtualizer` | zero-cost, trait-driven (`HarnessToolProfile`) 3-tier MCP tool virtualizer, `CodexToolProfile`, `ClaudeCodeToolProfile`, `OpenCodeToolProfile` & `OmpToolProfile` adapters, slack-slot backfill, 0-RTT search index, and preflight validator: no async runtime, HTTP or I/O |
-| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`), structure-preserving YAML/TOML/JSON surgical editors, displaced-config ledger, CLI flag/session-alias normalizers, and cross-platform executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
-| `crates/liftgate-server` | HTTP/SSE routes, ACP transport, `SessionPool`, process supervision, `web_fetch`, telemetry (including the per-call tool I/O ring buffer, session tool catalog and opt-in full-context capture) |
-| `crates/liftgate-core` | shared control-plane library: daemon lifecycle, embedded `web/dist` assets, HTTP/SSE client, `agy` & proxy manager, zero-side-effect CLI/GUI launchers, system terminal spawner, non-destructive `config` sync, and verified self-upgrade |
+| `crates/liftgate-codemode-js` | zero-dependency Code Mode JavaScript healer (template literals, V4A patches) and the bare-V8 `btoa`/`atob` polyfill |
+| `crates/liftgate-types` | protocol, wire, provider and config types (`ProviderCapabilities`, `OptimizationPolicy`, route specs): no async runtime, HTTP or I/O |
+| `crates/liftgate-tool-virtualizer` | zero-cost, trait-driven (`HarnessToolProfile`) 3-tier tool virtualizer for loopback MCP (`mcp_lg_*`) and native API tools, slack-slot backfill, 0-RTT search index and preflight validator: no async runtime, HTTP or I/O |
+| `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
+| `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
+| `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
+| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, CLI flag/session-alias normalizers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
+| `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
+| `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
+| `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
+| `crates/liftgate-core` | shared control plane: daemon lifecycle, embedded `web/dist`, gateway client, `lg provider`, `agy` & proxy manager, zero-side-effect CLI/GUI launchers, terminal spawner, non-destructive `config` sync, verified self-upgrade |
 | `crates/liftgate` | the `liftgate` / `lg` CLI and interactive `ratatui` TUI binaries |
 | `web/` | the dashboard (Bun, Vite, React 19, Tailwind CSS v4, Radix Dialog), embedded into release builds via `crates/liftgate-core/build.rs` |
 | `run-gateway.{sh,ps1,cmd}` | build and run the gateway |
 
-Dependencies point one way: `liftgate` → `liftgate-core` → `{liftgate-harness, liftgate-server}` → `liftgate-tool-virtualizer` → `liftgate-types` (`liftgate-harness` depends directly on `liftgate-types` and compiles in parallel with `liftgate-server`).
+Dependencies point one way:
+
+```text
+liftgate                   -> liftgate-core, liftgate-auto-update-tui
+liftgate-auto-update-tui   -> liftgate-auto-update
+liftgate-core              -> liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-auto-update       -> liftgate-harness
+liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
+                              liftgate-provider-stateful, liftgate-tool-virtualizer
+liftgate-provider-http     -> liftgate-provider-stateful (process supervision)
+all of the above           -> liftgate-types -> liftgate-codemode-js
+```
+
+Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
+`ratatui`, process supervision) stay in the crates that need them.
