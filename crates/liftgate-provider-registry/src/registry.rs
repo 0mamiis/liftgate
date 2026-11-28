@@ -1,0 +1,846 @@
+//! `providers.json` + `credentials.json` registry, request routing and session pinning.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use liftgate_types::acp::AvailableModel;
+use liftgate_types::canonical::{
+    CanonicalMessage, CanonicalPart, CanonicalRole, NormalizedTurnRequest,
+};
+use liftgate_types::config::{ModelId, ProxyUrl};
+use liftgate_types::provider::{
+    ApiKeySource, OptimizationMode, OptimizationPolicy, ProviderCapabilities, ProviderDriverKind,
+    ProviderId, ProviderProfileConfig, ProviderRegistryConfig, ProviderRouteSpec,
+};
+use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
+use serde::{Deserialize, Serialize};
+
+use crate::affinity::SessionAffinityStore;
+use crate::continuation::{
+    AnthropicThinkingCache, ResponseContinuationStore, StoredResponseContinuation,
+    ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
+    restore_thinking_into,
+};
+use crate::error::ProviderRegistryError;
+use crate::files;
+use crate::persist::{read_json_strict, write_json_private};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredCredentialsFile {
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct RegistryInner {
+    config: ProviderRegistryConfig,
+    credentials: StoredCredentialsFile,
+    providers_path: Option<PathBuf>,
+    credentials_path: Option<PathBuf>,
+    default_proxy: Option<ProxyUrl>,
+}
+
+impl RegistryInner {
+    fn readiness(&self, profile: &ProviderProfileConfig) -> ProviderReadiness {
+        ProviderReadiness::derive(profile.enabled, self.auth_configured(profile))
+    }
+
+    fn auth_configured(&self, profile: &ProviderProfileConfig) -> bool {
+        match &profile.auth {
+            ApiKeySource::None => true,
+            ApiKeySource::Env { .. } | ApiKeySource::Stored => {
+                resolve_api_key(&profile.id, &profile.auth, &self.credentials.keys).is_some()
+            }
+        }
+    }
+
+    fn effective_proxy(&self, profile: &ProviderProfileConfig) -> Option<ProxyUrl> {
+        if profile.force_direct_proxy {
+            None
+        } else {
+            profile.proxy.clone().or_else(|| self.default_proxy.clone())
+        }
+    }
+
+    fn providers_write(&self) -> Option<(PathBuf, ProviderRegistryConfig)> {
+        self.providers_path
+            .clone()
+            .map(|path| (path, self.config.clone()))
+    }
+
+    fn credentials_write(&self) -> Option<(PathBuf, StoredCredentialsFile)> {
+        self.credentials_path
+            .clone()
+            .map(|path| (path, self.credentials.clone()))
+    }
+}
+
+/// Provider profile, capabilities, effective optimization policy and runtime secret resolved
+/// for one request.
+#[derive(Clone, Debug)]
+pub struct ResolvedProvider {
+    pub profile: ProviderProfileConfig,
+    pub capabilities: ProviderCapabilities,
+    pub optimization: OptimizationPolicy,
+    pub api_key: Option<String>,
+    pub effective_proxy: Option<ProxyUrl>,
+}
+
+/// Transport-agnostic routing inputs extracted from one HTTP request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RouteHints<'a> {
+    /// `<spec>` of a `/p/<spec>/…` URL.
+    pub url_spec: Option<&'a str>,
+    /// `x-liftgate-provider` header.
+    pub provider_header: Option<&'a str>,
+    /// `x-liftgate-optimization` header.
+    pub optimization_header: Option<&'a str>,
+    /// Caller session keys (headers, body metadata, `resp:` ids, `conv:` anchors), most specific first.
+    pub session_keys: &'a [String],
+}
+
+/// Redacted registry view served by `/api/telemetry/providers` and `lg provider list`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSnapshot {
+    pub active_provider: String,
+    pub optimization_mode: OptimizationMode,
+    pub optimization_policy: OptimizationPolicy,
+    pub providers: Vec<ProviderTelemetrySummary>,
+}
+
+/// Thread-safe provider registry with owner-only credential vault and cross-turn state stores.
+pub struct ProviderRegistry {
+    inner: RwLock<RegistryInner>,
+    continuations: Mutex<ResponseContinuationStore>,
+    session_affinity: Mutex<SessionAffinityStore>,
+    thought_signatures: Mutex<ThoughtSignatureCache>,
+    anthropic_thinking: Mutex<AnthropicThinkingCache>,
+}
+
+impl std::fmt::Debug for ProviderRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRegistry").finish_non_exhaustive()
+    }
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::in_memory(ProviderRegistryConfig::default(), None)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ProviderRegistry {
+    /// Builds a registry that never touches disk (tests and embedded use).
+    #[must_use]
+    pub fn in_memory(config: ProviderRegistryConfig, default_proxy: Option<ProxyUrl>) -> Self {
+        Self {
+            inner: RwLock::new(RegistryInner {
+                config: config.normalized(),
+                credentials: StoredCredentialsFile::default(),
+                providers_path: None,
+                credentials_path: None,
+                default_proxy,
+            }),
+            continuations: Mutex::new(ResponseContinuationStore::default()),
+            session_affinity: Mutex::new(SessionAffinityStore::default()),
+            thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
+            anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+        }
+    }
+
+    /// Loads `providers.json` and `credentials.json` from `state_dir` (built-in defaults when
+    /// absent). A present but unparsable file is an error, never silently replaced.
+    pub fn load_from_dir(
+        state_dir: &Path,
+        fallback_agy_model: &ModelId,
+        default_proxy: Option<ProxyUrl>,
+    ) -> Result<Self, ProviderRegistryError> {
+        let providers_path = state_dir.join(files::PROVIDERS);
+        let credentials_path = state_dir.join(files::CREDENTIALS);
+        let config = match read_json_strict::<ProviderRegistryConfig>(&providers_path)? {
+            Some(cfg) => cfg.normalized(),
+            None => {
+                let mut cfg = ProviderRegistryConfig::default();
+                if let Some(agy) = cfg.get_mut(&ProviderId::agy()) {
+                    agy.default_model = fallback_agy_model.clone();
+                }
+                cfg
+            }
+        };
+        let credentials =
+            read_json_strict::<StoredCredentialsFile>(&credentials_path)?.unwrap_or_default();
+        Ok(Self {
+            inner: RwLock::new(RegistryInner {
+                config,
+                credentials,
+                providers_path: Some(providers_path),
+                credentials_path: Some(credentials_path),
+                default_proxy,
+            }),
+            continuations: Mutex::new(ResponseContinuationStore::load_from_path(
+                state_dir.join(files::CONTINUATIONS),
+            )),
+            session_affinity: Mutex::new(SessionAffinityStore::load_from_path(
+                state_dir.join(files::SESSION_AFFINITY),
+            )),
+            thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
+            anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+        })
+    }
+
+    fn read_guard(&self) -> RwLockReadGuard<'_, RegistryInner> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_guard(&self) -> RwLockWriteGuard<'_, RegistryInner> {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
+    /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
+    pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
+        let (prov_path, cred_path) = {
+            let guard = self.read_guard();
+            let Some(prov_path) = guard.providers_path.clone() else {
+                return Ok(false);
+            };
+            (prov_path, guard.credentials_path.clone())
+        };
+        let config = read_json_strict::<ProviderRegistryConfig>(&prov_path)?;
+        let credentials = match cred_path {
+            Some(ref path) => read_json_strict::<StoredCredentialsFile>(path)?,
+            None => None,
+        };
+        let mut guard = self.write_guard();
+        if let Some(cfg) = config {
+            guard.config = cfg.normalized();
+        }
+        guard.credentials = credentials.unwrap_or_default();
+        Ok(true)
+    }
+
+    #[must_use]
+    pub fn config_snapshot(&self) -> ProviderRegistryConfig {
+        self.read_guard().config.clone()
+    }
+
+    #[must_use]
+    pub fn active_provider(&self) -> ProviderId {
+        self.read_guard().config.active_provider.clone()
+    }
+
+    /// Makes `id` the default for requests without an explicit route or session pin.
+    pub fn set_active_provider(&self, id: &ProviderId) -> Result<(), ProviderRegistryError> {
+        let to_write = {
+            let mut guard = self.write_guard();
+            let profile = guard.config.get(id).ok_or_else(|| unknown_provider(id))?;
+            if !profile.enabled {
+                return Err(ProviderRegistryError::ProviderDisabled {
+                    provider_id: id.as_str().to_owned(),
+                });
+            }
+            guard.config.active_provider = id.clone();
+            guard.providers_write()
+        };
+        persist(to_write)
+    }
+
+    /// Replaces the global optimization policy (`Optimized` / `Passthrough` / `Custom`).
+    pub fn set_optimization_policy(
+        &self,
+        policy: OptimizationPolicy,
+    ) -> Result<(), ProviderRegistryError> {
+        let to_write = {
+            let mut guard = self.write_guard();
+            guard.config.optimization = policy;
+            guard.providers_write()
+        };
+        persist(to_write)
+    }
+
+    /// Enables or disables `id`. The active provider cannot be disabled.
+    pub fn set_provider_enabled(
+        &self,
+        id: &ProviderId,
+        enabled: bool,
+    ) -> Result<(), ProviderRegistryError> {
+        let to_write = {
+            let mut guard = self.write_guard();
+            let is_active = &guard.config.active_provider == id;
+            let profile = guard
+                .config
+                .get_mut(id)
+                .ok_or_else(|| unknown_provider(id))?;
+            if !enabled && is_active {
+                return Err(ProviderRegistryError::ActiveProviderCannotBeDisabled {
+                    provider_id: id.as_str().to_owned(),
+                });
+            }
+            profile.enabled = enabled;
+            guard.providers_write()
+        };
+        persist(to_write)
+    }
+
+    /// Inserts or replaces `profile`. `secret`: `None` keeps the vault, `Some("")` removes the
+    /// stored key, anything else stores it (trimmed) in `credentials.json`.
+    pub fn upsert_provider(
+        &self,
+        profile: ProviderProfileConfig,
+        secret: Option<String>,
+    ) -> Result<(), ProviderRegistryError> {
+        let (prov_write, cred_write) = {
+            let mut guard = self.write_guard();
+            let id = profile.id.as_str().to_owned();
+            guard.config.upsert(profile);
+            let cred_write = match secret {
+                Some(sec) => {
+                    let trimmed = sec.trim();
+                    if trimmed.is_empty() {
+                        guard.credentials.keys.remove(&id);
+                    } else {
+                        guard.credentials.keys.insert(id, trimmed.to_owned());
+                    }
+                    guard.credentials_write()
+                }
+                None => None,
+            };
+            (guard.providers_write(), cred_write)
+        };
+        persist(cred_write)?;
+        persist(prov_write)
+    }
+
+    /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
+    /// stored secret. Returns `false` when there was nothing to remove.
+    pub fn remove_provider(&self, id: &ProviderId) -> Result<bool, ProviderRegistryError> {
+        let (prov_write, cred_write) = {
+            let mut guard = self.write_guard();
+            let had_cred = guard.credentials.keys.remove(id.as_str()).is_some();
+            let before_len = guard.config.providers.len();
+            guard.config.providers.retain(|p| &p.id != id);
+            let removed_profile = guard.config.providers.len() != before_len;
+            if !removed_profile && !had_cred {
+                return Ok(false);
+            }
+            guard.config = std::mem::take(&mut guard.config).normalized();
+            (guard.providers_write(), guard.credentials_write())
+        };
+        persist(cred_write)?;
+        persist(prov_write)?;
+        Ok(true)
+    }
+
+    /// Resolves the provider for a request: an explicit `/p/<spec>` or `x-liftgate-provider`
+    /// override first, then the provider a caller session is pinned to, then the active provider.
+    /// The returned flag is `true` when the provider was chosen explicitly by the caller.
+    pub fn resolve(
+        &self,
+        hints: &RouteHints<'_>,
+    ) -> Result<(ResolvedProvider, bool), ProviderRegistryError> {
+        let route = match hints.url_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(ProviderRouteSpec::parse(spec).ok_or_else(|| {
+                ProviderRegistryError::InvalidRouteSpec {
+                    spec: spec.to_owned(),
+                }
+            })?),
+            None => None,
+        };
+        let header_provider = match hints
+            .provider_header
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(ProviderId::try_new(raw).map_err(|_| {
+                ProviderRegistryError::InvalidRouteSpec {
+                    spec: raw.to_owned(),
+                }
+            })?),
+            None => None,
+        };
+        let header_opt = hints
+            .optimization_header
+            .and_then(OptimizationPolicy::from_slug);
+        let route_opt = route.as_ref().and_then(|r| r.optimization.clone());
+        let explicit_provider = route.and_then(|r| r.provider).or(header_provider);
+
+        let guard = self.read_guard();
+        let (target_id, pinned_opt, explicit) = match explicit_provider {
+            Some(id) => (id, None, true),
+            None => {
+                let pinned = if hints.session_keys.is_empty() {
+                    None
+                } else {
+                    lock(&self.session_affinity).lookup(hints.session_keys)
+                };
+                match pinned {
+                    Some((pinned_id, opt))
+                        if guard.config.get(&pinned_id).is_some_and(|p| p.enabled) =>
+                    {
+                        (pinned_id, Some(opt), false)
+                    }
+                    _ => (guard.config.active_provider.clone(), None, false),
+                }
+            }
+        };
+
+        let profile = guard
+            .config
+            .get(&target_id)
+            .cloned()
+            .ok_or_else(|| unknown_provider(&target_id))?;
+        if !profile.enabled {
+            return Err(ProviderRegistryError::ProviderDisabled {
+                provider_id: profile.id.as_str().to_owned(),
+            });
+        }
+        let optimization = header_opt
+            .or(route_opt)
+            .or(pinned_opt)
+            .or_else(|| profile.optimization.clone())
+            .unwrap_or_else(|| guard.config.optimization.clone());
+        let capabilities = profile.capabilities();
+        let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials.keys);
+        let effective_proxy = guard.effective_proxy(&profile);
+        Ok((
+            ResolvedProvider {
+                profile,
+                capabilities,
+                optimization,
+                api_key,
+                effective_proxy,
+            },
+            explicit,
+        ))
+    }
+
+    /// Pins caller session `keys` to `resolved` so later turns of the same session keep using it
+    /// even if the active provider changes. Existing pins are only replaced when `overwrite`.
+    pub fn record_session_affinity(
+        &self,
+        keys: &[String],
+        resolved: &ResolvedProvider,
+        overwrite: bool,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let to_write = lock(&self.session_affinity).bind_keys(
+            keys,
+            &resolved.profile.id,
+            &resolved.optimization,
+            overwrite,
+        );
+        if let Some((path, snapshot)) = to_write {
+            // Losing a pin only costs routing stickiness after a restart; never fail the turn.
+            let _ = write_json_private(&path, &snapshot);
+        }
+    }
+
+    /// Returns `(default_model, available_models)` advertised for `target_id`.
+    #[must_use]
+    pub fn models_for_provider(
+        &self,
+        target_id: &ProviderId,
+        agy_models: &[AvailableModel],
+        fallback_agy_default: &ModelId,
+    ) -> (ModelId, Vec<AvailableModel>) {
+        let guard = self.read_guard();
+        let Some(profile) = guard.config.get(target_id) else {
+            return (fallback_agy_default.clone(), agy_models.to_vec());
+        };
+        let catalog = || -> Vec<AvailableModel> {
+            profile
+                .effective_models()
+                .into_iter()
+                .map(|m| AvailableModel {
+                    model_id: m.id,
+                    name: m.display_name,
+                })
+                .collect()
+        };
+        match profile.driver {
+            ProviderDriverKind::AgyAcp => {
+                let default_model = if target_id.as_str() == ProviderId::AGY {
+                    fallback_agy_default.clone()
+                } else {
+                    profile.default_model.clone()
+                };
+                if agy_models.is_empty() {
+                    (default_model, catalog())
+                } else {
+                    (default_model, agy_models.to_vec())
+                }
+            }
+            ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini
+            | ProviderDriverKind::CodexAppServer
+            | ProviderDriverKind::GrokAcp => (profile.default_model.clone(), catalog()),
+        }
+    }
+
+    /// Readiness of `id`, or `None` when unknown.
+    #[must_use]
+    pub fn readiness(&self, id: &ProviderId) -> Option<ProviderReadiness> {
+        let guard = self.read_guard();
+        guard.config.get(id).map(|p| guard.readiness(p))
+    }
+
+    /// Redacted view of every provider (secrets are never included).
+    #[must_use]
+    pub fn snapshot(&self) -> ProviderSnapshot {
+        let guard = self.read_guard();
+        let opt_policy = guard.config.optimization.clone();
+        let providers = guard
+            .config
+            .providers
+            .iter()
+            .map(|p| {
+                let caps = p.capabilities();
+                let eff_opt = p.optimization.as_ref().unwrap_or(&opt_policy);
+                let auth_configured = guard.auth_configured(p);
+                ProviderTelemetrySummary {
+                    id: p.id.as_str().to_owned(),
+                    display_name: if p.display_name.is_empty() {
+                        p.driver.display_name().to_owned()
+                    } else {
+                        p.display_name.clone()
+                    },
+                    driver: p.driver,
+                    family: caps.family,
+                    wire_protocol: caps.wire_protocol,
+                    tool_wire_mode: caps.tool_wire_mode,
+                    enabled: p.enabled,
+                    active: p.id == guard.config.active_provider,
+                    status: guard.readiness(p),
+                    auth_configured,
+                    auth_source: p.auth.summary_label(),
+                    endpoint: p.effective_endpoint().map(str::to_owned),
+                    default_model: p.default_model.as_str().to_owned(),
+                    fast_model: p.fast_model.as_ref().map(|m| m.as_str().to_owned()),
+                    title_model: p.title_model.as_ref().map(|m| m.as_str().to_owned()),
+                    spill_enabled: caps.effective_spill_limit(eff_opt).is_some(),
+                }
+            })
+            .collect();
+        ProviderSnapshot {
+            active_provider: guard.config.active_provider.as_str().to_owned(),
+            optimization_mode: opt_policy.mode(),
+            optimization_policy: opt_policy,
+            providers,
+        }
+    }
+
+    /// `(profile, api_key, effective_proxy)` for a live connectivity probe.
+    pub fn probe_target(
+        &self,
+        id: &ProviderId,
+    ) -> Result<(ProviderProfileConfig, Option<String>, Option<ProxyUrl>), ProviderRegistryError>
+    {
+        let guard = self.read_guard();
+        let profile = guard
+            .config
+            .get(id)
+            .cloned()
+            .ok_or_else(|| unknown_provider(id))?;
+        let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials.keys);
+        let proxy = guard.effective_proxy(&profile);
+        Ok((profile, api_key, proxy))
+    }
+
+    /// Prepends the stored history of `req.previous_response_id` when the client only sent the
+    /// new turn. Auxiliary requests and self-contained histories are left untouched.
+    pub fn restore_continuation_into_request(
+        &self,
+        req: &mut NormalizedTurnRequest,
+    ) -> Result<(), ProviderRegistryError> {
+        if req.auxiliary_task.is_some() {
+            return Ok(());
+        }
+        let Some(prev_id) = req
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let self_contained = is_self_contained_continuation(&req.messages);
+        let Some(prior) = lock(&self.continuations).get(prev_id) else {
+            if self_contained {
+                return Ok(());
+            }
+            return Err(ProviderRegistryError::PreviousResponseNotFound {
+                response_id: prev_id.to_owned(),
+            });
+        };
+        let already_has_full_history = self_contained
+            && req.messages.iter().any(|m| {
+                m.role == CanonicalRole::User
+                    && m.parts.iter().any(|p| matches!(p, CanonicalPart::Text(_)))
+            });
+        if !already_has_full_history {
+            let has_prior_base_dev = !prior.developer_slots.is_empty()
+                || prior.messages.iter().any(|m| {
+                    m.parts.iter().any(|p| {
+                        matches!(p, CanonicalPart::Text(t) if t.contains("<developer_instructions>"))
+                    })
+                });
+            if has_prior_base_dev {
+                req.system_instructions = None;
+            }
+            req.prepend_history_with_slots(prior.messages, prior.developer_slots);
+        }
+        if req.client_tools.is_empty() && !prior.client_tools.is_empty() {
+            req.client_tools = prior.client_tools;
+        }
+        if req.detected_harness.is_none() {
+            req.detected_harness = prior.detected_harness;
+        }
+        Ok(())
+    }
+
+    /// Stores the conversation of a completed response for later `previous_response_id` turns.
+    pub fn save_continuation(&self, response_id: String, entry: StoredResponseContinuation) {
+        let to_write = lock(&self.continuations).insert(response_id, entry);
+        if let Some((path, snapshot)) = to_write {
+            // The in-memory copy serves this process; disk only helps after a restart.
+            let _ = write_json_private(&path, &snapshot);
+        }
+    }
+
+    pub fn save_thought_signature(&self, call_id: String, signature: String) {
+        if !signature.is_empty() {
+            lock(&self.thought_signatures).insert(call_id, signature);
+        }
+    }
+
+    #[must_use]
+    pub fn collect_thought_signatures(
+        &self,
+        messages: &[CanonicalMessage],
+    ) -> HashMap<String, String> {
+        collect_signatures_for(&lock(&self.thought_signatures), messages)
+    }
+
+    pub fn save_anthropic_thinking(&self, call_id: String, blocks: Vec<CanonicalPart>) {
+        if !blocks.is_empty() {
+            lock(&self.anthropic_thinking).insert(call_id, blocks);
+        }
+    }
+
+    pub fn restore_anthropic_thinking(&self, messages: &mut [CanonicalMessage]) {
+        restore_thinking_into(&lock(&self.anthropic_thinking), messages);
+    }
+}
+
+fn unknown_provider(id: &ProviderId) -> ProviderRegistryError {
+    ProviderRegistryError::UnknownProvider {
+        provider_id: id.as_str().to_owned(),
+    }
+}
+
+fn persist<T: Serialize>(write: Option<(PathBuf, T)>) -> Result<(), ProviderRegistryError> {
+    if let Some((path, value)) = write {
+        write_json_private(&path, &value)?;
+    }
+    Ok(())
+}
+
+/// Resolves the API key of `auth` at request time (`GEMINI_API_KEY` falls back to `GOOGLE_API_KEY`).
+#[must_use]
+pub fn resolve_api_key(
+    id: &ProviderId,
+    auth: &ApiKeySource,
+    stored: &BTreeMap<String, String>,
+) -> Option<String> {
+    let env_value = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    match auth {
+        ApiKeySource::None => None,
+        ApiKeySource::Env { var } => env_value(var).or_else(|| {
+            (var == "GEMINI_API_KEY")
+                .then(|| env_value("GOOGLE_API_KEY"))
+                .flatten()
+        }),
+        ApiKeySource::Stored => stored
+            .get(id.as_str())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+/// Finds `bin` (a bare name or a path) the way a shell would, including Windows `PATHEXT` shims.
+#[must_use]
+pub fn which_in_path(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_os = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_os) {
+        let full = dir.join(trimmed);
+        if full.is_file() {
+            return Some(full);
+        }
+        if cfg!(windows) {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_with(active: &str) -> ProviderRegistry {
+        let cfg = ProviderRegistryConfig {
+            active_provider: ProviderId::try_new(active).unwrap(),
+            ..ProviderRegistryConfig::default()
+        };
+        ProviderRegistry::in_memory(cfg, None)
+    }
+
+    #[test]
+    fn explicit_route_beats_pin_beats_active() {
+        let reg = registry_with("agy");
+        let keys = vec!["sess:id:session-1".to_owned()];
+        let (first, explicit) = reg
+            .resolve(&RouteHints {
+                url_spec: Some("openai"),
+                session_keys: &keys,
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(explicit);
+        assert_eq!(first.profile.id, ProviderId::openai());
+        reg.record_session_affinity(&keys, &first, true);
+
+        let (pinned, explicit) = reg
+            .resolve(&RouteHints {
+                session_keys: &keys,
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(!explicit);
+        assert_eq!(pinned.profile.id, ProviderId::openai());
+
+        let (fresh, _) = reg.resolve(&RouteHints::default()).unwrap();
+        assert_eq!(fresh.profile.id, ProviderId::agy());
+    }
+
+    #[test]
+    fn optimization_only_route_keeps_provider_and_overrides_mode() {
+        let reg = registry_with("gemini");
+        let (resolved, explicit) = reg
+            .resolve(&RouteHints {
+                url_spec: Some("@passthrough"),
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert!(!explicit);
+        assert_eq!(resolved.profile.id, ProviderId::gemini());
+        assert_eq!(resolved.optimization.mode(), OptimizationMode::Passthrough);
+        assert!(matches!(
+            reg.resolve(&RouteHints {
+                url_spec: Some("openai@turbo"),
+                ..RouteHints::default()
+            }),
+            Err(ProviderRegistryError::InvalidRouteSpec { .. })
+        ));
+    }
+
+    #[test]
+    fn disabled_providers_are_rejected_and_active_cannot_be_disabled() {
+        let reg = registry_with("agy");
+        assert!(matches!(
+            reg.set_provider_enabled(&ProviderId::agy(), false),
+            Err(ProviderRegistryError::ActiveProviderCannotBeDisabled { .. })
+        ));
+        reg.set_provider_enabled(&ProviderId::openai(), false)
+            .unwrap();
+        assert_eq!(
+            reg.readiness(&ProviderId::openai()),
+            Some(ProviderReadiness::Disabled)
+        );
+        assert!(matches!(
+            reg.resolve(&RouteHints {
+                url_spec: Some("openai"),
+                ..RouteHints::default()
+            }),
+            Err(ProviderRegistryError::ProviderDisabled { .. })
+        ));
+        assert!(matches!(
+            reg.set_active_provider(&ProviderId::openai()),
+            Err(ProviderRegistryError::ProviderDisabled { .. })
+        ));
+    }
+
+    #[test]
+    fn corrupt_providers_file_is_reported_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("lg-registry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(files::PROVIDERS);
+        std::fs::write(&path, b"{ \"active_provider\": ").unwrap();
+        let err = ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None)
+            .expect_err("corrupt file must not load");
+        assert!(matches!(
+            err,
+            ProviderRegistryError::CorruptStateFile { .. }
+        ));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{ \"active_provider\": ".to_vec()
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let reg =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        let mut profile = reg
+            .config_snapshot()
+            .get(&ProviderId::openai())
+            .cloned()
+            .unwrap();
+        profile.auth = ApiKeySource::Stored;
+        reg.upsert_provider(profile, Some(" sk-test ".to_owned()))
+            .unwrap();
+        assert_eq!(
+            reg.readiness(&ProviderId::openai()),
+            Some(ProviderReadiness::Ready)
+        );
+        let reloaded =
+            ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        let (_, key, _) = reloaded.probe_target(&ProviderId::openai()).unwrap();
+        assert_eq!(key.as_deref(), Some("sk-test"));
+        assert!(reloaded.remove_provider(&ProviderId::openai()).unwrap());
+        let (_, key, _) = reloaded.probe_target(&ProviderId::openai()).unwrap();
+        assert!(key.is_none() || std::env::var("OPENAI_API_KEY").is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

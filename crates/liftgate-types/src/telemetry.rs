@@ -879,6 +879,9 @@ pub struct ProviderTelemetrySummary {
     pub tool_wire_mode: ToolWireMode,
     pub enabled: bool,
     pub active: bool,
+    /// Whether the provider can serve a request right now (see [`ProviderReadiness`]).
+    #[serde(default)]
+    pub status: ProviderReadiness,
     pub auth_configured: bool,
     pub auth_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -889,6 +892,49 @@ pub struct ProviderTelemetrySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_model: Option<String>,
     pub spill_enabled: bool,
+}
+
+/// Request-time readiness of a configured provider, shared by `lg provider`, `lg top` and the dashboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderReadiness {
+    /// Enabled and holding (or not needing) credentials.
+    #[default]
+    Ready,
+    /// Enabled, but the configured API key source resolves to nothing.
+    MissingCredentials,
+    /// Explicitly disabled; requests routed to it are rejected.
+    Disabled,
+    /// A status this build does not know (newer gateway).
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProviderReadiness {
+    /// Derives readiness from the enabled flag and credential resolution.
+    #[must_use]
+    pub const fn derive(enabled: bool, auth_configured: bool) -> Self {
+        match (enabled, auth_configured) {
+            (false, _) => Self::Disabled,
+            (true, false) => Self::MissingCredentials,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::MissingCredentials => "missing_credentials",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
 }
 
 /// Top-level observability payload served over `GET /api/telemetry/snapshot` and SSE.

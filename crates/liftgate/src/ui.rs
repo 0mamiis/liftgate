@@ -925,6 +925,60 @@ fn style_log_fields(rest: &str) -> String {
     out
 }
 
+/// Longest secret accepted at [`prompt_hidden`].
+const MAX_HIDDEN_INPUT_CHARS: usize = 16 * 1024;
+
+/// Restores cooked terminal mode when the hidden prompt returns or unwinds.
+struct RawModeGuard;
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Reads one line from the terminal without echoing it (API keys). `Ctrl+C` / `Esc` cancel.
+pub fn prompt_hidden(prompt: &str) -> std::io::Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::Write as _;
+
+    eprint!("{}", paint_stderr(prompt, Style::new().bold()));
+    std::io::stderr().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let guard = RawModeGuard;
+    let mut secret = String::new();
+    let outcome = loop {
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Esc => break Err(std::io::ErrorKind::Interrupted),
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err(std::io::ErrorKind::Interrupted);
+                }
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
+                KeyCode::Char(c) if secret.chars().count() < MAX_HIDDEN_INPUT_CHARS => {
+                    secret.push(c);
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(err) => {
+                drop(guard);
+                eprintln!();
+                return Err(err);
+            }
+        }
+    };
+    drop(guard);
+    eprintln!();
+    match outcome {
+        Ok(()) => Ok(secret),
+        Err(kind) => Err(std::io::Error::new(kind, "input cancelled")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

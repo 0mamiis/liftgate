@@ -214,11 +214,14 @@ impl ProviderFamily {
 }
 
 /// Native upstream wire protocol spoken by a provider driver.
+///
+/// Serialized names match [`Self::as_str`] (`openai_responses`, never serde's `open_ai_responses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpstreamWireProtocol {
     AcpSession,
     AppServerSession,
+    #[serde(rename = "openai_responses", alias = "open_ai_responses")]
     OpenAiResponses,
     AnthropicMessages,
     GoogleGenerateContent,
@@ -268,6 +271,8 @@ pub enum PromptCacheSemantics {
 }
 
 /// Closed set of statically dispatched upstream provider protocol drivers.
+///
+/// Serialized names match [`Self::as_str`] (`openai_responses`, never serde's `open_ai_responses`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderDriverKind {
@@ -275,6 +280,7 @@ pub enum ProviderDriverKind {
     AgyAcp,
     CodexAppServer,
     GrokAcp,
+    #[serde(rename = "openai_responses", alias = "open_ai_responses")]
     OpenAiResponses,
     AnthropicMessages,
     GoogleGemini,
@@ -1447,23 +1453,66 @@ pub fn context_limits_for_driver(model_id: &str, driver: ProviderDriverKind) -> 
     }
 }
 
-/// Parses a URL route provider specifier (`<provider_id>` or `<provider_id>@<opt_mode>`).
+/// Parsed `/p/<spec>` route selector: `<provider_id>`, `<provider_id>@<mode>`, or `@<mode>`.
+///
+/// `@<mode>` keeps the caller's pinned (or active) provider and only overrides the
+/// optimization preset, so `lg cx --opt passthrough` never has to guess the active provider
+/// from a local file that may not describe a remote gateway.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRouteSpec {
+    pub provider: Option<ProviderId>,
+    pub optimization: Option<OptimizationPolicy>,
+}
+
+impl ProviderRouteSpec {
+    /// Parses a route spec; returns `None` for empty input, invalid ids, or unknown modes.
+    #[must_use]
+    pub fn parse(raw_spec: &str) -> Option<Self> {
+        let trimmed = raw_spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (prov_part, opt_part) = match trimmed.split_once('@') {
+            Some((prov, opt)) => (prov.trim(), Some(opt.trim())),
+            None => (trimmed, None),
+        };
+        let provider = if prov_part.is_empty() {
+            None
+        } else {
+            Some(ProviderId::try_new(prov_part).ok()?)
+        };
+        let optimization = match opt_part {
+            Some(slug) => Some(OptimizationPolicy::from_slug(slug)?),
+            None => None,
+        };
+        if provider.is_none() && optimization.is_none() {
+            return None;
+        }
+        Some(Self {
+            provider,
+            optimization,
+        })
+    }
+
+    /// Renders the canonical URL-safe form (`openai`, `openai@passthrough`, `@passthrough`).
+    #[must_use]
+    pub fn to_route_segment(&self) -> String {
+        let prov = self.provider.as_ref().map_or("", ProviderId::as_str);
+        match &self.optimization {
+            Some(policy) => format!("{prov}@{}", policy.mode().as_str()),
+            None => prov.to_owned(),
+        }
+    }
+}
+
+/// Parses a URL route provider specifier that names a provider (`<provider_id>` or
+/// `<provider_id>@<opt_mode>`); see [`ProviderRouteSpec::parse`] for the full grammar.
 #[must_use]
 pub fn parse_route_provider_spec(
     raw_spec: &str,
 ) -> Option<(ProviderId, Option<OptimizationPolicy>)> {
-    let trimmed = raw_spec.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some((prov_part, opt_part)) = trimmed.split_once('@') {
-        let id = ProviderId::try_new(prov_part).ok()?;
-        let opt = OptimizationPolicy::from_slug(opt_part)?;
-        Some((id, Some(opt)))
-    } else {
-        let id = ProviderId::try_new(trimmed).ok()?;
-        Some((id, None))
-    }
+    let spec = ProviderRouteSpec::parse(raw_spec)?;
+    Some((spec.provider?, spec.optimization))
 }
 
 /// Builds clean, unprefixed `<api_gateway_bridge_rules>` for native Platform HTTP APIs when
@@ -1801,6 +1850,40 @@ mod tests {
         let (id2, opt2) = parse_route_provider_spec("anthropic").unwrap();
         assert_eq!(id2, ProviderId::anthropic());
         assert!(opt2.is_none());
+
+        let opt_only = ProviderRouteSpec::parse("@passthrough").unwrap();
+        assert_eq!(opt_only.provider, None);
+        assert_eq!(
+            opt_only.optimization.as_ref().map(OptimizationPolicy::mode),
+            Some(OptimizationMode::Passthrough)
+        );
+        assert_eq!(opt_only.to_route_segment(), "@passthrough");
+        assert!(parse_route_provider_spec("@passthrough").is_none());
+        assert!(ProviderRouteSpec::parse("@").is_none());
+        assert!(ProviderRouteSpec::parse("openai@turbo").is_none());
+        assert_eq!(
+            ProviderRouteSpec::parse("Claude@raw")
+                .unwrap()
+                .to_route_segment(),
+            "anthropic@passthrough"
+        );
+    }
+
+    #[test]
+    fn driver_and_wire_protocol_serialize_with_canonical_slugs() {
+        for driver in ProviderDriverKind::ALL {
+            let json = serde_json::to_value(driver).unwrap();
+            assert_eq!(json.as_str(), Some(driver.as_str()));
+            assert_eq!(
+                serde_json::to_value(driver.wire_protocol())
+                    .unwrap()
+                    .as_str(),
+                Some(driver.wire_protocol().as_str())
+            );
+        }
+        let legacy: ProviderDriverKind =
+            serde_json::from_value(serde_json::json!("open_ai_responses")).unwrap();
+        assert_eq!(legacy, ProviderDriverKind::OpenAiResponses);
     }
 
     #[test]

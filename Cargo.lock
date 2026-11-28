@@ -858,6 +858,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-provider-registry"
+version = "0.2.24"
+dependencies = [
+ "liftgate-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "liftgate-provider-stateful"
 version = "0.2.24"
 dependencies = [
@@ -883,6 +894,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "liftgate-provider-http",
+ "liftgate-provider-registry",
  "liftgate-provider-stateful",
  "liftgate-tool-virtualizer",
  "liftgate-types",

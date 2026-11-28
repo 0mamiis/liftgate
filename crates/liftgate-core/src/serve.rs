@@ -170,11 +170,14 @@ pub async fn run_serve_with_hook(
     let max_context_capture_mib =
         resolve_effective_max_context_capture_mib(args.max_context_capture_mib, &settings)?;
     let context_capture_dir = state_paths.ensure_context_capture_dir()?;
-    let provider_registry = Arc::new(ProviderRuntimeRegistry::load_from_dir(
-        state_paths.root(),
-        &default_model,
-        agy_proxy.clone(),
-    ));
+    let provider_registry = Arc::new(
+        ProviderRuntimeRegistry::load_from_dir(
+            state_paths.root(),
+            &default_model,
+            agy_proxy.clone(),
+        )
+        .map_err(|source| CliError::ProviderRegistry { source })?,
+    );
     let allow_missing_agy = provider_registry.config_snapshot().active_provider.as_str() != "agy"
         || std::env::var(ENV_ALLOW_NO_AGY).as_deref() == Ok("1");
     let maybe_binary_path = resolve_effective_agy_bin(args.agy_bin, &settings);
@@ -182,6 +185,7 @@ pub async fn run_serve_with_hook(
         return Err(CliError::AgyBinaryNotFound);
     }
     let (_, session_cwd) = prepare_isolated_session_cwd(args.acp_cwd)?;
+    let isolated_session_cwd = session_cwd.clone();
     let spill_dir = state_paths.ensure_spill_dir()?;
 
     // Bind TCP listeners BEFORE spawning `agy acp` so port conflicts fail instantaneously
@@ -321,6 +325,7 @@ pub async fn run_serve_with_hook(
             vision_offload: Arc::new(AtomicBool::new(vision_offload_enabled)),
             mcp_tool_bridge: Arc::new(AtomicBool::new(mcp_tool_bridge_enabled)),
             mcp_server,
+            isolated_session_cwd: Some(isolated_session_cwd),
         },
         ui_dist_dir: ui_dist_dir.clone(),
         embedded_ui,

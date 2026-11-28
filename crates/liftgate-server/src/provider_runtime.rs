@@ -1,16 +1,19 @@
 //! Multi-provider runtime registry, credential vault, stateless native 0-RTT turn runner,
 //! and stateful stdio dialect dispatcher.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, atomic::Ordering};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use liftgate_provider_http::{
     DefaultHttpTransport, NativeDriverInput, NativeStreamEvent, NativeWireTool, PlatformApiError,
     open_driver_sse_step, probe_http_provider, pump_opened_driver_sse_step,
+};
+use liftgate_provider_registry::{
+    RouteHints, lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key,
+    which_in_path,
 };
 use liftgate_provider_stateful::{
     adapters::{
@@ -34,24 +37,23 @@ use liftgate_types::{
     acp::{AcpUsage, AvailableModel},
     canonical::{
         AuxiliaryTaskKind, CanonicalMessage, CanonicalPart, CanonicalRole, CanonicalToolKind,
-        CanonicalToolSpec, NormalizedTurnRequest, ProtocolDeveloperSlot,
+        CanonicalToolSpec, NormalizedTurnRequest,
     },
     config::{ModelId, ProxyUrl},
-    harness_prompt::{DetectedHarness, detect_harness_by_tools},
+    harness_prompt::detect_harness_by_tools,
     model::resolve_model_id,
     provider::{
-        ApiKeySource, OptimizationMode, OptimizationPolicy, PromptCacheSemantics,
-        ProviderCapabilities, ProviderDriverKind, ProviderId, ProviderProfileConfig,
-        ProviderRegistryConfig, build_codex_app_server_bridge_rules, build_grok_acp_bridge_rules,
-        build_native_api_bridge_rules, parse_route_provider_spec,
+        OptimizationMode, PromptCacheSemantics, ProviderDriverKind, ProviderId,
+        ProviderProfileConfig, ProviderRegistryConfig, build_codex_app_server_bridge_rules,
+        build_grok_acp_bridge_rules, build_native_api_bridge_rules,
     },
     session_key::{
         NoopSpillSink, WebToolBridgeConfig, format_conversation_hash_hex, hash_conversation_state,
         is_code_mode_orchestrator_tool, scrub_terminal_control_noise, strip_billing_noise,
     },
     telemetry::{
-        LowCacheRoutingStrategy, ProviderTelemetrySummary, TaskProtocol, ToolCallErrorKind,
-        ToolCallRoute, ToolCallStatus, UpstreamWireSummary,
+        LowCacheRoutingStrategy, TaskProtocol, ToolCallErrorKind, ToolCallRoute, ToolCallStatus,
+        UpstreamWireSummary,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -75,492 +77,19 @@ use crate::{
 pub const HEADER_PROVIDER_ID: &str = "x-liftgate-provider";
 pub const HEADER_OPTIMIZATION_MODE: &str = "x-liftgate-optimization";
 const MAX_LOCAL_CONTINUATION_STEPS: usize = 8;
-const MAX_CACHED_CONTINUATIONS: usize = 256;
-const MAX_PERSISTED_CONTINUATIONS: usize = 64;
-const MAX_PERSISTED_CONTINUATIONS_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PERSISTED_IMAGE_BASE64_BYTES: usize = 256 * 1024;
-const MAX_CACHED_THOUGHT_SIGNATURES: usize = 2_048;
-const MAX_SESSION_AFFINITY_ENTRIES: usize = 2_048;
-const SESSION_AFFINITY_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Persisted `(ProviderId, OptimizationPolicy)` binding for an active caller session.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SessionAffinityEntry {
-    key: String,
-    provider_id: ProviderId,
-    optimization: OptimizationPolicy,
-    updated_at_secs: u64,
-}
+pub use liftgate_provider_registry::{
+    ProviderRegistry, ProviderRegistryError, ProviderSnapshot,
+    ResolvedProvider as ResolvedRequestProvider, StoredResponseContinuation,
+};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct StoredSessionAffinityFile {
-    #[serde(default)]
-    entries: Vec<SessionAffinityEntry>,
-}
-
-/// Bounded LRU mapping caller-owned session identifiers (`session-id`, `thread-id`,
-/// `prompt_cache_key`, Claude Code `metadata.user_id`, `previous_response_id`, and
-/// `(User_1, Assistant_1)` conversation anchors) to the provider selected when that
-/// user session started, so changing `active_provider` never hijacks in-flight sessions.
-#[derive(Default)]
-struct SessionProviderAffinityCache {
-    order: VecDeque<String>,
-    entries: HashMap<String, SessionAffinityEntry>,
-    disk_path: Option<PathBuf>,
-}
-
-impl SessionProviderAffinityCache {
-    fn load_from_path(path: PathBuf) -> Self {
-        let mut cache = Self {
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-            disk_path: Some(path.clone()),
-        };
-        let now = unix_now_secs();
-        if let Some(stored) = read_json_file::<StoredSessionAffinityFile>(&path) {
-            for entry in stored.entries {
-                if entry.key.is_empty()
-                    || now.saturating_sub(entry.updated_at_secs) > SESSION_AFFINITY_TTL_SECS
-                {
-                    continue;
-                }
-                cache.insert_in_memory(entry, true);
-            }
-        }
-        cache
-    }
-
-    fn lookup(&mut self, keys: &[String]) -> Option<(ProviderId, OptimizationPolicy)> {
-        let now = unix_now_secs();
-        for key in keys {
-            let expired = self
-                .entries
-                .get(key)
-                .is_some_and(|e| now.saturating_sub(e.updated_at_secs) > SESSION_AFFINITY_TTL_SECS);
-            if expired {
-                self.entries.remove(key);
-                self.order.retain(|k| k != key);
-                continue;
-            }
-            if let Some(entry) = self.entries.get_mut(key) {
-                entry.updated_at_secs = now;
-                let out = (entry.provider_id.clone(), entry.optimization.clone());
-                self.order.retain(|k| k != key);
-                self.order.push_back(key.clone());
-                return Some(out);
-            }
-        }
-        None
-    }
-
-    fn bind_keys(
-        &mut self,
-        keys: &[String],
-        provider_id: &ProviderId,
-        optimization: &OptimizationPolicy,
-        overwrite_existing: bool,
-    ) -> Option<(PathBuf, StoredSessionAffinityFile)> {
-        let now = unix_now_secs();
-        let mut mutated = false;
-        for key in keys {
-            if key.is_empty() || key.len() > 320 {
-                continue;
-            }
-            if !overwrite_existing && self.entries.contains_key(key) {
-                if let Some(existing) = self.entries.get_mut(key) {
-                    existing.updated_at_secs = now;
-                }
-                continue;
-            }
-            let changed = self.entries.get(key).is_none_or(|prev| {
-                &prev.provider_id != provider_id || &prev.optimization != optimization
-            });
-            self.insert_in_memory(
-                SessionAffinityEntry {
-                    key: key.clone(),
-                    provider_id: provider_id.clone(),
-                    optimization: optimization.clone(),
-                    updated_at_secs: now,
-                },
-                overwrite_existing,
-            );
-            if changed {
-                mutated = true;
-            }
-        }
-        if !mutated {
-            return None;
-        }
-        let path = self.disk_path.clone()?;
-        let mut snapshot = Vec::with_capacity(self.order.len());
-        for key in &self.order {
-            if let Some(entry) = self.entries.get(key) {
-                snapshot.push(entry.clone());
-            }
-        }
-        Some((path, StoredSessionAffinityFile { entries: snapshot }))
-    }
-
-    fn insert_in_memory(&mut self, entry: SessionAffinityEntry, overwrite_existing: bool) {
-        if self.entries.contains_key(&entry.key) {
-            if !overwrite_existing {
-                return;
-            }
-            self.order.retain(|k| k != &entry.key);
-        } else if self.entries.len() >= MAX_SESSION_AFFINITY_ENTRIES
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.entries.remove(&oldest);
-        }
-        self.order.push_back(entry.key.clone());
-        self.entries.insert(entry.key.clone(), entry);
-    }
-}
-
-fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredResponseContinuation {
-    messages: Vec<CanonicalMessage>,
-    #[serde(default)]
-    developer_slots: Vec<ProtocolDeveloperSlot>,
-    #[serde(default)]
-    client_tools: Vec<CanonicalToolSpec>,
-    #[serde(default)]
-    detected_harness: Option<DetectedHarness>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedContinuationRecord {
-    response_id: String,
-    entry: StoredResponseContinuation,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct StoredContinuationsFile {
-    #[serde(default)]
-    entries: Vec<PersistedContinuationRecord>,
-}
-
-fn scrub_continuation_for_disk(entry: &StoredResponseContinuation) -> StoredResponseContinuation {
-    let messages = entry
-        .messages
-        .iter()
-        .map(|msg| CanonicalMessage {
-            role: msg.role,
-            parts: msg
-                .parts
-                .iter()
-                .map(|part| match part {
-                    CanonicalPart::ImageBase64 { media_type, data }
-                        if data.len() > MAX_PERSISTED_IMAGE_BASE64_BYTES =>
-                    {
-                        CanonicalPart::Text(format!(
-                            "[omitted persisted image ({media_type}, {} bytes)]",
-                            data.len()
-                        ))
-                    }
-                    other => other.clone(),
-                })
-                .collect(),
-        })
-        .collect();
-    StoredResponseContinuation {
-        messages,
-        developer_slots: entry.developer_slots.clone(),
-        client_tools: entry.client_tools.clone(),
-        detected_harness: entry.detected_harness,
-    }
-}
-
-fn estimate_continuation_disk_bytes(entry: &StoredResponseContinuation) -> usize {
-    let msg_bytes: usize = entry
-        .messages
-        .iter()
-        .flat_map(|m| m.parts.iter())
-        .map(|p| match p {
-            CanonicalPart::Text(t) | CanonicalPart::Reasoning(t) => t.len(),
-            CanonicalPart::SignedThinking {
-                thinking,
-                signature,
-            } => thinking.len().saturating_add(signature.len()),
-            CanonicalPart::RedactedThinking { data } => data.len(),
-            CanonicalPart::ImageBase64 { media_type, data } => {
-                media_type.len().saturating_add(data.len())
-            }
-            CanonicalPart::ToolCall {
-                call_id,
-                name,
-                arguments,
-                ..
-            } => call_id
-                .len()
-                .saturating_add(name.len())
-                .saturating_add(arguments.len()),
-            CanonicalPart::ToolResult {
-                call_id, output, ..
-            } => call_id.len().saturating_add(output.len()),
-        })
-        .sum();
-    let slot_bytes: usize = entry
-        .developer_slots
-        .iter()
-        .map(ProtocolDeveloperSlot::estimated_heap_bytes)
-        .sum();
-    msg_bytes.saturating_add(slot_bytes).saturating_add(256)
-}
-
-fn is_self_contained_continuation_fallback(req: &NormalizedTurnRequest) -> bool {
-    let mut has_assistant_turn = false;
-    let mut assistant_call_stems = std::collections::HashSet::new();
-    for msg in &req.messages {
-        if msg.role == CanonicalRole::Assistant {
-            has_assistant_turn = true;
-            for part in &msg.parts {
-                if let CanonicalPart::ToolCall { call_id, .. } = part {
-                    assistant_call_stems.insert(normalize_tool_call_stem(call_id).to_owned());
-                }
-            }
-        }
-    }
-    if !has_assistant_turn {
-        return false;
-    }
-    for msg in &req.messages {
-        for part in &msg.parts {
-            if let CanonicalPart::ToolResult { call_id, .. } = part
-                && !assistant_call_stems.contains(normalize_tool_call_stem(call_id))
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[derive(Debug, Default)]
-struct ResponseContinuationCache {
-    order: VecDeque<String>,
-    by_id: HashMap<String, StoredResponseContinuation>,
-    persist_path: Option<PathBuf>,
-}
-
-impl ResponseContinuationCache {
-    fn load_from_path(path: PathBuf) -> Self {
-        let mut cache = Self {
-            order: VecDeque::new(),
-            by_id: HashMap::new(),
-            persist_path: Some(path.clone()),
-        };
-        if let Some(stored) = read_json_file::<StoredContinuationsFile>(&path) {
-            for rec in stored.entries {
-                if rec.response_id.is_empty() {
-                    continue;
-                }
-                cache.order.retain(|existing| existing != &rec.response_id);
-                if cache.order.len() >= MAX_CACHED_CONTINUATIONS
-                    && let Some(evicted) = cache.order.pop_front()
-                {
-                    cache.by_id.remove(&evicted);
-                }
-                cache.order.push_back(rec.response_id.clone());
-                cache.by_id.insert(rec.response_id, rec.entry);
-            }
-        }
-        cache
-    }
-
-    fn insert(&mut self, response_id: String, entry: StoredResponseContinuation) {
-        if self.by_id.contains_key(&response_id) {
-            self.order.retain(|existing| existing != &response_id);
-        } else if self.order.len() >= MAX_CACHED_CONTINUATIONS
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.by_id.remove(&evicted);
-        }
-        self.order.push_back(response_id.clone());
-        self.by_id.insert(response_id, entry);
-        self.persist_best_effort();
-    }
-
-    fn persist_best_effort(&self) {
-        let Some(ref path) = self.persist_path else {
-            return;
-        };
-        let mut kept_rev = Vec::with_capacity(self.order.len().min(MAX_PERSISTED_CONTINUATIONS));
-        let mut total_bytes = 0usize;
-        for resp_id in self.order.iter().rev() {
-            if kept_rev.len() >= MAX_PERSISTED_CONTINUATIONS {
-                break;
-            }
-            let Some(entry) = self.by_id.get(resp_id) else {
-                continue;
-            };
-            let scrubbed = scrub_continuation_for_disk(entry);
-            let est = estimate_continuation_disk_bytes(&scrubbed).saturating_add(resp_id.len());
-            if !kept_rev.is_empty()
-                && total_bytes.saturating_add(est) > MAX_PERSISTED_CONTINUATIONS_BYTES
-            {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(est);
-            kept_rev.push(PersistedContinuationRecord {
-                response_id: resp_id.clone(),
-                entry: scrubbed,
-            });
-        }
-        kept_rev.reverse();
-        let snapshot = StoredContinuationsFile { entries: kept_rev };
-        let _ = write_json_private(path, &snapshot);
-    }
-
-    fn get(&self, response_id: &str) -> Option<StoredResponseContinuation> {
-        self.by_id.get(response_id).cloned()
-    }
-}
-
-#[derive(Debug, Default)]
-struct ThoughtSignatureCache {
-    order: VecDeque<String>,
-    by_call_id: HashMap<String, String>,
-}
-
-fn normalize_tool_call_stem(call_id: &str) -> &str {
-    call_id
-        .strip_prefix("toolu_")
-        .or_else(|| call_id.strip_prefix("call_"))
-        .unwrap_or(call_id)
-}
-
-fn lookup_by_call_id_or_stem<'a, V>(map: &'a HashMap<String, V>, call_id: &str) -> Option<&'a V> {
-    if let Some(v) = map.get(call_id) {
-        return Some(v);
-    }
-    let stem = normalize_tool_call_stem(call_id);
-    if let Some(v) = map.get(stem) {
-        return Some(v);
-    }
-    map.get(&format!("call_{stem}"))
-        .or_else(|| map.get(&format!("toolu_{stem}")))
-}
-
-impl ThoughtSignatureCache {
-    fn insert(&mut self, call_id: String, signature: String) {
-        if call_id.is_empty() || signature.is_empty() {
-            return;
-        }
-        if !self.by_call_id.contains_key(&call_id) {
-            if self.order.len() >= MAX_CACHED_THOUGHT_SIGNATURES
-                && let Some(evicted) = self.order.pop_front()
-            {
-                self.by_call_id.remove(&evicted);
-            }
-            self.order.push_back(call_id.clone());
-        }
-        self.by_call_id.insert(call_id, signature);
-    }
-
-    fn collect_for_messages(&self, messages: &[CanonicalMessage]) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        for msg in messages {
-            for part in &msg.parts {
-                if let CanonicalPart::ToolCall { call_id, .. } = part
-                    && let Some(sig) = lookup_by_call_id_or_stem(&self.by_call_id, call_id)
-                {
-                    out.insert(call_id.clone(), sig.clone());
-                }
-            }
-        }
-        out
-    }
-}
-
-#[derive(Debug, Default)]
-struct AnthropicThinkingCache {
-    order: VecDeque<String>,
-    by_call_id: HashMap<String, Vec<CanonicalPart>>,
-}
-
-impl AnthropicThinkingCache {
-    fn insert(&mut self, call_id: String, blocks: Vec<CanonicalPart>) {
-        if call_id.is_empty() || blocks.is_empty() {
-            return;
-        }
-        if !self.by_call_id.contains_key(&call_id) {
-            if self.order.len() >= MAX_CACHED_THOUGHT_SIGNATURES
-                && let Some(evicted) = self.order.pop_front()
-            {
-                self.by_call_id.remove(&evicted);
-            }
-            self.order.push_back(call_id.clone());
-        }
-        self.by_call_id.insert(call_id, blocks);
-    }
-
-    fn restore_into_messages(&self, messages: &mut [CanonicalMessage]) {
-        for msg in messages.iter_mut() {
-            if msg.role != CanonicalRole::Assistant {
-                continue;
-            }
-            let already_has_signed = msg.parts.iter().any(|p| {
-                matches!(
-                    p,
-                    CanonicalPart::SignedThinking { .. } | CanonicalPart::RedactedThinking { .. }
-                )
-            });
-            if already_has_signed {
-                continue;
-            }
-            let found = msg.parts.iter().find_map(|p| match p {
-                CanonicalPart::ToolCall { call_id, .. } => {
-                    lookup_by_call_id_or_stem(&self.by_call_id, call_id).cloned()
-                }
-                _ => None,
-            });
-            if let Some(mut blocks) = found {
-                blocks.append(&mut msg.parts);
-                msg.parts = blocks;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct StoredCredentialsFile {
-    #[serde(default)]
-    keys: BTreeMap<String, String>,
-}
-
-#[derive(Debug)]
-struct RegistryInner {
-    config: ProviderRegistryConfig,
-    credentials: BTreeMap<String, String>,
-    providers_path: Option<PathBuf>,
-    credentials_path: Option<PathBuf>,
-    default_proxy: Option<ProxyUrl>,
-}
-
-/// Resolved per-request provider profile, capabilities, optimization policy, and runtime secret.
-#[derive(Clone, Debug)]
-pub struct ResolvedRequestProvider {
-    pub profile: ProviderProfileConfig,
-    pub capabilities: ProviderCapabilities,
-    pub optimization: OptimizationPolicy,
-    pub api_key: Option<String>,
-    pub effective_proxy: Option<ProxyUrl>,
-}
-
-/// Thread-safe multi-provider configuration and mode-0600 credential registry.
+/// Gateway-side provider registry: the persisted [`ProviderRegistry`] (profiles, credentials,
+/// session pins, continuation stores) plus runtime-only resources owned by this process — the
+/// warm stateful-dialect session pool — and live connectivity probes.
+///
+/// Dereferences to [`ProviderRegistry`] so control-plane calls read the same either way.
 pub struct ProviderRuntimeRegistry {
-    inner: RwLock<RegistryInner>,
-    continuations: Mutex<ResponseContinuationCache>,
-    session_affinity: Mutex<SessionProviderAffinityCache>,
-    thought_signatures: Mutex<ThoughtSignatureCache>,
-    anthropic_thinking: Mutex<AnthropicThinkingCache>,
+    core: ProviderRegistry,
     stateful_pool: StatefulSessionPool,
 }
 
@@ -573,68 +102,103 @@ impl std::fmt::Debug for ProviderRuntimeRegistry {
 
 impl Default for ProviderRuntimeRegistry {
     fn default() -> Self {
-        Self::in_memory(ProviderRegistryConfig::default(), None)
+        Self::from_registry(ProviderRegistry::default())
+    }
+}
+
+impl std::ops::Deref for ProviderRuntimeRegistry {
+    type Target = ProviderRegistry;
+
+    fn deref(&self) -> &ProviderRegistry {
+        &self.core
+    }
+}
+
+/// Outcome of a live provider connectivity probe (`lg provider test`, dashboard "Test").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderProbeReport {
+    pub ok: bool,
+    pub provider_id: String,
+    pub driver: ProviderDriverKind,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_discovered: Option<usize>,
+}
+
+/// Why a provider connectivity probe failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderProbeError {
+    #[error(transparent)]
+    Registry(#[from] ProviderRegistryError),
+
+    #[error("provider `{provider_id}` has no HTTP endpoint configured")]
+    MissingEndpoint { provider_id: String },
+
+    #[error("executable `{binary}` for provider `{provider_id}` was not found in PATH")]
+    BinaryNotFound { provider_id: String, binary: String },
+
+    #[error("provider `{provider_id}` failed the connectivity probe")]
+    Upstream {
+        provider_id: String,
+        #[source]
+        source: PlatformApiError,
+    },
+}
+
+impl ProviderProbeError {
+    /// Stable machine-readable tag for API clients and the dashboard.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Registry(ProviderRegistryError::UnknownProvider { .. }) => "unknown_provider",
+            Self::Registry(
+                ProviderRegistryError::ProviderDisabled { .. }
+                | ProviderRegistryError::ActiveProviderCannotBeDisabled { .. },
+            ) => "provider_disabled",
+            Self::Registry(_) => "provider_state_error",
+            Self::MissingEndpoint { .. } => "missing_endpoint",
+            Self::BinaryNotFound { .. } => "binary_not_found",
+            Self::Upstream { source, .. } => match source {
+                PlatformApiError::MissingCredentials { .. } => "missing_credentials",
+                PlatformApiError::AuthenticationFailed { .. } => "authentication_failed",
+                PlatformApiError::RateLimited { .. } => "rate_limited",
+                PlatformApiError::QuotaExhausted { .. } => "quota_exhausted",
+                PlatformApiError::Timeout { .. } => "timeout",
+                PlatformApiError::NotFound { .. } => "not_found",
+                PlatformApiError::InvalidUrl { .. } => "invalid_endpoint",
+                PlatformApiError::InvalidRequest { .. } => "invalid_request",
+                PlatformApiError::UpstreamServer { .. } => "upstream_error",
+                PlatformApiError::Transport { .. } => "unreachable",
+                PlatformApiError::Protocol { .. } => "protocol_error",
+            },
+        }
     }
 }
 
 impl ProviderRuntimeRegistry {
     #[must_use]
     pub fn in_memory(config: ProviderRegistryConfig, default_proxy: Option<ProxyUrl>) -> Self {
-        Self {
-            inner: RwLock::new(RegistryInner {
-                config: config.normalized(),
-                credentials: BTreeMap::new(),
-                providers_path: None,
-                credentials_path: None,
-                default_proxy,
-            }),
-            continuations: Mutex::new(ResponseContinuationCache::default()),
-            session_affinity: Mutex::new(SessionProviderAffinityCache::default()),
-            thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
-            anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
-            stateful_pool: StatefulSessionPool::default(),
-        }
+        Self::from_registry(ProviderRegistry::in_memory(config, default_proxy))
     }
 
-    /// Loads `providers.json` and `credentials.json` from `state_dir` (creating defaults in memory if absent).
-    #[must_use]
+    /// Loads `providers.json` / `credentials.json` from `state_dir`; a corrupt file is an error.
     pub fn load_from_dir(
         state_dir: &Path,
         fallback_agy_model: &ModelId,
         default_proxy: Option<ProxyUrl>,
-    ) -> Self {
-        let providers_path = state_dir.join("providers.json");
-        let credentials_path = state_dir.join("credentials.json");
-        let continuations_path = state_dir.join("continuations.json");
-        let session_affinity_path = state_dir.join("session-affinity.json");
-        let mut cfg = read_json_file::<ProviderRegistryConfig>(&providers_path)
-            .unwrap_or_default()
-            .normalized();
-        if !providers_path.exists()
-            && let Some(agy) = cfg.get_mut(&ProviderId::agy())
-        {
-            agy.default_model = fallback_agy_model.clone();
-        }
-        let creds = read_json_file::<StoredCredentialsFile>(&credentials_path)
-            .unwrap_or_default()
-            .keys;
+    ) -> Result<Self, ProviderRegistryError> {
+        ProviderRegistry::load_from_dir(state_dir, fallback_agy_model, default_proxy)
+            .map(Self::from_registry)
+    }
 
+    #[must_use]
+    pub fn from_registry(core: ProviderRegistry) -> Self {
         Self {
-            inner: RwLock::new(RegistryInner {
-                config: cfg,
-                credentials: creds,
-                providers_path: Some(providers_path),
-                credentials_path: Some(credentials_path),
-                default_proxy,
-            }),
-            continuations: Mutex::new(ResponseContinuationCache::load_from_path(
-                continuations_path,
-            )),
-            session_affinity: Mutex::new(SessionProviderAffinityCache::load_from_path(
-                session_affinity_path,
-            )),
-            thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
-            anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+            core,
             stateful_pool: StatefulSessionPool::default(),
         }
     }
@@ -644,251 +208,7 @@ impl ProviderRuntimeRegistry {
         &self.stateful_pool
     }
 
-    fn restore_continuation_into_request(
-        &self,
-        req: &mut NormalizedTurnRequest,
-    ) -> Result<(), GatewayError> {
-        if req.auxiliary_task.is_some() {
-            return Ok(());
-        }
-        let Some(prev_id) = req
-            .previous_response_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(());
-        };
-        let prior_opt = match self.continuations.lock() {
-            Ok(guard) => guard.get(prev_id),
-            Err(poisoned) => poisoned.into_inner().get(prev_id),
-        };
-        let Some(prior) = prior_opt else {
-            if is_self_contained_continuation_fallback(req) {
-                return Ok(());
-            }
-            return Err(GatewayError::PreviousResponseNotFound {
-                response_id: prev_id.to_owned(),
-            });
-        };
-        let already_has_full_history = is_self_contained_continuation_fallback(req)
-            && req.messages.iter().any(|m| {
-                m.role == CanonicalRole::User
-                    && m.parts.iter().any(|p| matches!(p, CanonicalPart::Text(_)))
-            });
-        if !already_has_full_history {
-            let has_prior_base_dev = !prior.developer_slots.is_empty()
-                || prior.messages.iter().any(|m| {
-                    m.parts.iter().any(|p| {
-                        matches!(p, CanonicalPart::Text(t) if t.contains("<developer_instructions>"))
-                    })
-                });
-            if has_prior_base_dev {
-                req.system_instructions = None;
-            }
-            req.prepend_history_with_slots(prior.messages, prior.developer_slots);
-        }
-        if req.client_tools.is_empty() && !prior.client_tools.is_empty() {
-            req.client_tools = prior.client_tools;
-        }
-        if req.detected_harness.is_none() {
-            req.detected_harness = prior.detected_harness;
-        }
-        Ok(())
-    }
-
-    fn save_continuation(&self, response_id: String, entry: StoredResponseContinuation) {
-        match self.continuations.lock() {
-            Ok(mut guard) => guard.insert(response_id, entry),
-            Err(poisoned) => poisoned.into_inner().insert(response_id, entry),
-        }
-    }
-
-    fn save_thought_signature(&self, call_id: String, signature: String) {
-        match self.thought_signatures.lock() {
-            Ok(mut guard) => guard.insert(call_id, signature),
-            Err(poisoned) => poisoned.into_inner().insert(call_id, signature),
-        }
-    }
-
-    fn collect_thought_signatures(&self, messages: &[CanonicalMessage]) -> HashMap<String, String> {
-        match self.thought_signatures.lock() {
-            Ok(guard) => guard.collect_for_messages(messages),
-            Err(poisoned) => poisoned.into_inner().collect_for_messages(messages),
-        }
-    }
-
-    fn save_anthropic_thinking(&self, call_id: String, blocks: Vec<CanonicalPart>) {
-        match self.anthropic_thinking.lock() {
-            Ok(mut guard) => guard.insert(call_id, blocks),
-            Err(poisoned) => poisoned.into_inner().insert(call_id, blocks),
-        }
-    }
-
-    fn restore_anthropic_thinking(&self, messages: &mut [CanonicalMessage]) {
-        match self.anthropic_thinking.lock() {
-            Ok(guard) => guard.restore_into_messages(messages),
-            Err(poisoned) => poisoned.into_inner().restore_into_messages(messages),
-        }
-    }
-
-    fn read_guard(&self) -> std::sync::RwLockReadGuard<'_, RegistryInner> {
-        match self.inner.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    fn write_guard(&self) -> std::sync::RwLockWriteGuard<'_, RegistryInner> {
-        match self.inner.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    /// Reloads `providers.json` and `credentials.json` from disk after CLI changes.
-    pub fn reload_from_disk(&self) -> bool {
-        let mut guard = self.write_guard();
-        let Some(ref prov_path) = guard.providers_path else {
-            return false;
-        };
-        if let Some(cfg) = read_json_file::<ProviderRegistryConfig>(prov_path) {
-            guard.config = cfg.normalized();
-        }
-        if let Some(ref cred_path) = guard.credentials_path
-            && let Some(creds) = read_json_file::<StoredCredentialsFile>(cred_path)
-        {
-            guard.credentials = creds.keys;
-        }
-        true
-    }
-
-    #[must_use]
-    pub fn config_snapshot(&self) -> ProviderRegistryConfig {
-        self.read_guard().config.clone()
-    }
-
-    /// Updates the global active default provider and persists `providers.json` if backed by disk.
-    pub fn set_active_provider(&self, id: ProviderId) -> Result<(), String> {
-        let to_write = {
-            let mut guard = self.write_guard();
-            if guard.config.get(&id).is_none() {
-                return Err(format!("unknown provider `{id}`"));
-            }
-            guard.config.active_provider = id;
-            guard
-                .providers_path
-                .clone()
-                .map(|p| (p, guard.config.clone()))
-        };
-        if let Some((path, cfg)) = to_write {
-            write_json_private(&path, &cfg)?;
-        }
-        Ok(())
-    }
-
-    /// Updates the global optimization policy (`Optimized` / `Passthrough` / `Custom`) and persists.
-    pub fn set_optimization_policy(&self, policy: OptimizationPolicy) -> Result<(), String> {
-        let to_write = {
-            let mut guard = self.write_guard();
-            guard.config.optimization = policy;
-            guard
-                .providers_path
-                .clone()
-                .map(|p| (p, guard.config.clone()))
-        };
-        if let Some((path, cfg)) = to_write {
-            write_json_private(&path, &cfg)?;
-        }
-        Ok(())
-    }
-
-    /// Inserts or updates a provider profile and optional stored API secret.
-    pub fn upsert_provider(
-        &self,
-        profile: ProviderProfileConfig,
-        secret_key: Option<String>,
-    ) -> Result<(), String> {
-        let (prov_write, cred_write) = {
-            let mut guard = self.write_guard();
-            let id_str = profile.id.as_str().to_owned();
-            guard.config.upsert(profile);
-            let cw = if let Some(sec) = secret_key {
-                let trimmed = sec.trim().to_owned();
-                if trimmed.is_empty() {
-                    guard.credentials.remove(&id_str);
-                } else {
-                    guard.credentials.insert(id_str, trimmed);
-                }
-                guard.credentials_path.clone().map(|p| {
-                    (
-                        p,
-                        StoredCredentialsFile {
-                            keys: guard.credentials.clone(),
-                        },
-                    )
-                })
-            } else {
-                None
-            };
-            let pw = guard
-                .providers_path
-                .clone()
-                .map(|p| (p, guard.config.clone()));
-            (pw, cw)
-        };
-        if let Some((path, creds)) = cred_write {
-            write_json_private(&path, &creds)?;
-        }
-        if let Some((path, cfg)) = prov_write {
-            write_json_private(&path, &cfg)?;
-        }
-        Ok(())
-    }
-
-    /// Removes a custom provider or resets a built-in provider to its factory defaults,
-    /// clearing any stored API secret from `credentials.json`.
-    pub fn remove_provider(&self, id: &ProviderId) -> Result<bool, String> {
-        let (existed, prov_write, cred_write) = {
-            let mut guard = self.write_guard();
-            let id_str = id.as_str().to_owned();
-            let had_cred = guard.credentials.remove(&id_str).is_some();
-            let before_len = guard.config.providers.len();
-            guard.config.providers.retain(|p| &p.id != id);
-            let removed_profile = guard.config.providers.len() != before_len;
-            guard.config = guard.config.clone().normalized();
-            if &guard.config.active_provider == id
-                && !ProviderId::is_builtin_id_or_alias(id.as_str())
-            {
-                guard.config.active_provider = ProviderId::agy();
-            }
-            if !removed_profile && !had_cred {
-                return Ok(false);
-            }
-            let cw = guard.credentials_path.clone().map(|p| {
-                (
-                    p,
-                    StoredCredentialsFile {
-                        keys: guard.credentials.clone(),
-                    },
-                )
-            });
-            let pw = guard
-                .providers_path
-                .clone()
-                .map(|p| (p, guard.config.clone()));
-            (true, pw, cw)
-        };
-        if let Some((path, creds)) = cred_write {
-            write_json_private(&path, &creds)?;
-        }
-        if let Some((path, cfg)) = prov_write {
-            write_json_private(&path, &cfg)?;
-        }
-        Ok(existed)
-    }
-
-    /// Resolves the target provider and optimization policy for an incoming HTTP request.
+    /// Resolves the provider for a non-turn request (model catalogs, token counting).
     pub fn resolve_for_request(
         &self,
         uri_path: &str,
@@ -898,9 +218,9 @@ impl ProviderRuntimeRegistry {
         Ok(resolved)
     }
 
-    /// Resolves the target provider and optimization policy for an incoming turn request,
-    /// honoring explicit `/p/<spec>` or `x-liftgate-provider` overrides first, then any
-    /// pinned caller-session affinity across all supported harnesses, and finally `active_provider`.
+    /// Resolves the provider for a turn: explicit `/p/<spec>` or `x-liftgate-provider` overrides
+    /// first, then the provider the caller session is pinned to, then the active provider.
+    /// The flag is `true` when the caller chose the provider explicitly.
     pub fn resolve_for_turn_request(
         &self,
         uri_path: &str,
@@ -909,299 +229,73 @@ impl ProviderRuntimeRegistry {
         previous_response_id: Option<&str>,
         conv_anchor: Option<&str>,
     ) -> Result<(ResolvedRequestProvider, bool), GatewayError> {
-        let url_spec = extract_url_provider_spec(uri_path);
-        let header_prov = headers
-            .get(HEADER_PROVIDER_ID)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let header_opt = headers
-            .get(HEADER_OPTIMIZATION_MODE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(OptimizationPolicy::from_slug);
-
-        let guard = self.read_guard();
-        let (target_id, route_opt, is_explicit_override) = if let Some(spec) = url_spec {
-            let (id, opt) =
-                parse_route_provider_spec(spec).ok_or_else(|| GatewayError::NotFound {
-                    resource: format!("provider:{spec}"),
-                })?;
-            (id, opt, true)
-        } else if let Some(hp) = header_prov {
-            let id = ProviderId::try_new(hp).map_err(|_| GatewayError::NotFound {
-                resource: format!("provider:{hp}"),
-            })?;
-            (id, None, true)
-        } else {
-            let lookup_keys = collect_all_session_lookup_keys(
-                headers,
-                body_session_keys,
-                previous_response_id,
-                conv_anchor,
-            );
-            let pinned = if lookup_keys.is_empty() {
-                None
-            } else {
-                match self.session_affinity.lock() {
-                    Ok(mut aff) => aff.lookup(&lookup_keys),
-                    Err(poisoned) => poisoned.into_inner().lookup(&lookup_keys),
-                }
-            };
-            if let Some((pinned_id, pinned_opt)) = pinned
-                && guard
-                    .config
-                    .get(&pinned_id)
-                    .is_some_and(|prof| prof.enabled)
-            {
-                (pinned_id, Some(pinned_opt), false)
-            } else {
-                (guard.config.active_provider.clone(), None, false)
-            }
+        let session_keys = collect_all_session_lookup_keys(
+            headers,
+            body_session_keys,
+            previous_response_id,
+            conv_anchor,
+        );
+        let header_value = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         };
-
-        let profile =
-            guard
-                .config
-                .get(&target_id)
-                .cloned()
-                .ok_or_else(|| GatewayError::NotFound {
-                    resource: format!("provider:{target_id}"),
-                })?;
-        if !profile.enabled {
-            return Err(GatewayError::ProviderDisabled {
-                provider_id: profile.id.as_str().to_owned(),
-            });
-        }
-
-        let optimization = header_opt
-            .or(route_opt)
-            .or_else(|| profile.optimization.clone())
-            .unwrap_or_else(|| guard.config.optimization.clone());
-        let capabilities = profile.capabilities();
-        let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials);
-        let effective_proxy = if profile.force_direct_proxy {
-            None
-        } else {
-            profile
-                .proxy
-                .clone()
-                .or_else(|| guard.default_proxy.clone())
+        let hints = RouteHints {
+            url_spec: extract_url_provider_spec(uri_path),
+            provider_header: header_value(HEADER_PROVIDER_ID),
+            optimization_header: header_value(HEADER_OPTIMIZATION_MODE),
+            session_keys: &session_keys,
         };
-
-        Ok((
-            ResolvedRequestProvider {
-                profile,
-                capabilities,
-                optimization,
-                api_key,
-                effective_proxy,
-            },
-            is_explicit_override,
-        ))
+        Ok(self.core.resolve(&hints)?)
     }
 
-    /// Binds caller session keys to `resolved` so subsequent turns in the same user session
-    /// remain routed to this provider even if `active_provider` is changed globally.
-    pub fn record_session_affinity(
-        &self,
-        keys: &[String],
-        resolved: &ResolvedRequestProvider,
-        overwrite_existing: bool,
-    ) {
-        if keys.is_empty() {
-            return;
-        }
-        let to_write = match self.session_affinity.lock() {
-            Ok(mut aff) => aff.bind_keys(
-                keys,
-                &resolved.profile.id,
-                &resolved.optimization,
-                overwrite_existing,
-            ),
-            Err(poisoned) => poisoned.into_inner().bind_keys(
-                keys,
-                &resolved.profile.id,
-                &resolved.optimization,
-                overwrite_existing,
-            ),
-        };
-        if let Some((path, snapshot)) = to_write {
-            let _ = write_json_private(&path, &snapshot);
-        }
-    }
-
-    /// Returns `(default_model, available_models)` for `target_id`.
-    #[must_use]
-    pub fn models_for_provider(
-        &self,
-        target_id: &ProviderId,
-        agy_models: &[AvailableModel],
-        fallback_agy_default: &ModelId,
-    ) -> (ModelId, Vec<AvailableModel>) {
-        let guard = self.read_guard();
-        let Some(profile) = guard.config.get(target_id) else {
-            return (fallback_agy_default.clone(), agy_models.to_vec());
-        };
-        match profile.driver {
-            ProviderDriverKind::AgyAcp => {
-                let default_m = if target_id.as_str() == ProviderId::AGY {
-                    fallback_agy_default.clone()
-                } else {
-                    profile.default_model.clone()
-                };
-                if !agy_models.is_empty() {
-                    (default_m, agy_models.to_vec())
-                } else {
-                    let synthesized = profile
-                        .effective_models()
-                        .into_iter()
-                        .map(|m| AvailableModel {
-                            model_id: m.id,
-                            name: m.display_name,
-                        })
-                        .collect();
-                    (default_m, synthesized)
-                }
-            }
-            ProviderDriverKind::OpenAiResponses
-            | ProviderDriverKind::AnthropicMessages
-            | ProviderDriverKind::GoogleGemini
-            | ProviderDriverKind::CodexAppServer
-            | ProviderDriverKind::GrokAcp => {
-                let models = profile
-                    .effective_models()
-                    .into_iter()
-                    .map(|m| AvailableModel {
-                        model_id: m.id,
-                        name: m.display_name,
-                    })
-                    .collect();
-                (profile.default_model.clone(), models)
-            }
-        }
-    }
-
-    /// Builds redacted telemetry summaries for `GET /api/telemetry/snapshot`.
-    #[must_use]
-    pub fn snapshot_fields(
-        &self,
-    ) -> (
-        String,
-        OptimizationMode,
-        OptimizationPolicy,
-        Vec<ProviderTelemetrySummary>,
-    ) {
-        let guard = self.read_guard();
-        let active_id = guard.config.active_provider.as_str().to_owned();
-        let opt_policy = guard.config.optimization.clone();
-        let opt_mode = opt_policy.mode();
-
-        let summaries = guard
-            .config
-            .providers
-            .iter()
-            .map(|p| {
-                let caps = p.capabilities();
-                let eff_opt = p.optimization.as_ref().unwrap_or(&opt_policy);
-                let auth_configured = match &p.auth {
-                    ApiKeySource::None => true,
-                    ApiKeySource::Env { .. } | ApiKeySource::Stored => {
-                        resolve_api_key(&p.id, &p.auth, &guard.credentials).is_some()
-                    }
-                };
-                ProviderTelemetrySummary {
-                    id: p.id.as_str().to_owned(),
-                    display_name: if p.display_name.is_empty() {
-                        p.driver.display_name().to_owned()
-                    } else {
-                        p.display_name.clone()
-                    },
-                    driver: p.driver,
-                    family: caps.family,
-                    wire_protocol: caps.wire_protocol,
-                    tool_wire_mode: caps.tool_wire_mode,
-                    enabled: p.enabled,
-                    active: p.id == guard.config.active_provider,
-                    auth_configured,
-                    auth_source: p.auth.summary_label(),
-                    endpoint: p.effective_endpoint().map(str::to_owned),
-                    default_model: p.default_model.as_str().to_owned(),
-                    fast_model: p.fast_model.as_ref().map(|m| m.as_str().to_owned()),
-                    title_model: p.title_model.as_ref().map(|m| m.as_str().to_owned()),
-                    spill_enabled: caps.effective_spill_limit(eff_opt).is_some(),
-                }
-            })
-            .collect();
-
-        (active_id, opt_mode, opt_policy, summaries)
-    }
-
-    /// Live connectivity check invoked by `POST /api/telemetry/providers/test` and `lg provider test`.
+    /// Live connectivity check behind `POST /api/telemetry/providers/test` and `lg provider test`.
     pub async fn probe_provider<B: AcpBackend>(
         &self,
         provider_id: &ProviderId,
         agy_backend: &B,
-    ) -> Result<Value, String> {
-        let resolved = {
-            let guard = self.read_guard();
-            let profile = guard
-                .config
-                .get(provider_id)
-                .cloned()
-                .ok_or_else(|| format!("unknown provider `{provider_id}`"))?;
-            let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials);
-            let proxy = if profile.force_direct_proxy {
-                None
-            } else {
-                profile
-                    .proxy
-                    .clone()
-                    .or_else(|| guard.default_proxy.clone())
-            };
-            (profile, api_key, proxy)
-        };
-        let (profile, api_key, proxy) = resolved;
+    ) -> Result<ProviderProbeReport, ProviderProbeError> {
+        let (profile, api_key, proxy) = self.core.probe_target(provider_id)?;
         let started = Instant::now();
+        let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut report = ProviderProbeReport {
+            ok: true,
+            provider_id: profile.id.as_str().to_owned(),
+            driver: profile.driver,
+            latency_ms: 0,
+            endpoint: None,
+            binary: None,
+            models_discovered: None,
+        };
         match profile.driver {
             ProviderDriverKind::AgyAcp => {
                 let models = agy_backend.refresh_models_if_empty().await;
-                Ok(json!({
-                    "ok": true,
-                    "provider_id": profile.id.as_str(),
-                    "driver": profile.driver.as_str(),
-                    "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
-                    "models_discovered": models.len(),
-                }))
+                report.models_discovered = Some(models.len());
             }
             ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp => {
-                let bin_name = profile
+                let binary = profile
                     .command
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .or_else(|| profile.driver.default_binary_name().map(str::to_owned))
                     .unwrap_or_default();
-                let found = which_in_path(&bin_name);
-                if let Some(resolved_bin) = found {
-                    Ok(json!({
-                        "ok": true,
-                        "provider_id": profile.id.as_str(),
-                        "driver": profile.driver.as_str(),
-                        "binary": resolved_bin.display().to_string(),
-                        "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
-                    }))
-                } else {
-                    Err(format!(
-                        "executable `{bin_name}` not found in PATH for stateful provider `{}`",
-                        profile.id
-                    ))
-                }
+                let found =
+                    which_in_path(&binary).ok_or_else(|| ProviderProbeError::BinaryNotFound {
+                        provider_id: profile.id.as_str().to_owned(),
+                        binary: binary.clone(),
+                    })?;
+                report.binary = Some(found.display().to_string());
             }
             ProviderDriverKind::OpenAiResponses
             | ProviderDriverKind::AnthropicMessages
             | ProviderDriverKind::GoogleGemini => {
-                let endpoint = profile
-                    .effective_endpoint()
-                    .ok_or_else(|| "missing HTTP endpoint".to_owned())?;
+                let endpoint = profile.effective_endpoint().ok_or_else(|| {
+                    ProviderProbeError::MissingEndpoint {
+                        provider_id: profile.id.as_str().to_owned(),
+                    }
+                })?;
                 let count = probe_http_provider(
                     &DefaultHttpTransport,
                     profile.driver,
@@ -1211,17 +305,16 @@ impl ProviderRuntimeRegistry {
                     profile.force_direct_proxy,
                 )
                 .await
-                .map_err(|e| e.to_string())?;
-                Ok(json!({
-                    "ok": true,
-                    "provider_id": profile.id.as_str(),
-                    "driver": profile.driver.as_str(),
-                    "endpoint": endpoint,
-                    "latency_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
-                    "models_discovered": count,
-                }))
+                .map_err(|source| ProviderProbeError::Upstream {
+                    provider_id: profile.id.as_str().to_owned(),
+                    source,
+                })?;
+                report.endpoint = Some(endpoint.to_owned());
+                report.models_discovered = Some(count);
             }
         }
+        report.latency_ms = elapsed_ms();
+        Ok(report)
     }
 }
 
@@ -1232,98 +325,6 @@ pub fn extract_url_provider_spec(uri_path: &str) -> Option<&str> {
     let (spec, _) = rest.split_once('/')?;
     let trimmed = spec.trim();
     (!trimmed.is_empty()).then_some(trimmed)
-}
-
-fn resolve_api_key(
-    id: &ProviderId,
-    auth: &ApiKeySource,
-    stored: &BTreeMap<String, String>,
-) -> Option<String> {
-    match auth {
-        ApiKeySource::None => None,
-        ApiKeySource::Env { var } => std::env::var(var)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if var == "GEMINI_API_KEY" {
-                    std::env::var("GOOGLE_API_KEY")
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                }
-            }),
-        ApiKeySource::Stored => stored
-            .get(id.as_str())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()),
-    }
-}
-
-fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-/// Atomically writes JSON with `0600` owner-only permissions on Unix.
-pub fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    let tmp = path.with_extension("json.tmp");
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed opening {}: {e}", tmp.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp, &bytes).map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("failed renaming {}: {e}", path.display()))
-}
-
-fn which_in_path(bin: &str) -> Option<PathBuf> {
-    let trimmed = bin.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = Path::new(trimmed);
-    if candidate.components().count() > 1 && candidate.is_file() {
-        return Some(candidate.to_path_buf());
-    }
-    let path_os = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_os) {
-        let full = dir.join(trimmed);
-        if full.is_file() {
-            return Some(full);
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{trimmed}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Unified multi-provider turn dispatcher supporting both Camp A stateful sessions and Camp B stateless HTTP APIs.
@@ -1521,7 +522,7 @@ pub fn extract_header_session_keys(headers: &HeaderMap) -> Vec<String> {
         ("x-codex-parent-thread-id", "sess:thread:"),
     ] {
         if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
-            push_sanitized_affinity_key(&mut out, prefix, val);
+            push_affinity_key(&mut out, prefix, val);
         }
     }
     if let Some(raw_meta) = headers
@@ -1536,7 +537,7 @@ pub fn extract_header_session_keys(headers: &HeaderMap) -> Vec<String> {
             ("session_id", "sess:id:"),
         ] {
             if let Some(s) = map.get(field).and_then(Value::as_str) {
-                push_sanitized_affinity_key(&mut out, prefix, s);
+                push_affinity_key(&mut out, prefix, s);
             }
         }
     }
@@ -1556,7 +557,7 @@ pub fn extract_header_session_keys(headers: &HeaderMap) -> Vec<String> {
         ("x-conversation-id", "sess:id:"),
     ] {
         if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
-            push_sanitized_affinity_key(&mut out, prefix, val);
+            push_affinity_key(&mut out, prefix, val);
         }
     }
     out
@@ -1642,7 +643,7 @@ fn collect_all_session_lookup_keys(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        push_sanitized_affinity_key(&mut out, "resp:", prev);
+        push_affinity_key(&mut out, "resp:", prev);
     }
     if let Some(anchor) = conv_anchor.map(str::trim).filter(|s| !s.is_empty()) {
         let owned = anchor.to_owned();
@@ -1651,17 +652,6 @@ fn collect_all_session_lookup_keys(
         }
     }
     out
-}
-
-fn push_sanitized_affinity_key(out: &mut Vec<String>, prefix: &str, raw: &str) {
-    let trimmed = raw.trim();
-    if trimmed.len() < 4 || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
-        return;
-    }
-    let key = format!("{prefix}{trimmed}");
-    if !out.contains(&key) {
-        out.push(key);
-    }
 }
 
 fn resolve_non_agy_model(profile: &ProviderProfileConfig, req: &NormalizedTurnRequest) -> ModelId {
@@ -3013,7 +2003,10 @@ fn execute_stateful_dialect_turn(
     let spawn_cfg = StdioSpawnConfig {
         program,
         args,
-        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        cwd: cfg
+            .isolated_session_cwd
+            .clone()
+            .unwrap_or_else(std::env::temp_dir),
         env,
         max_line_bytes: cfg.limits.max_line_bytes().get(),
     };

@@ -1736,10 +1736,12 @@ fn handle_top_key(
             if let Some(snap) = &app.data.telemetry
                 && !snap.providers.is_empty()
             {
+                // Only cycle through providers that can serve a request right now (enabled and
+                // holding credentials), so a keypress never routes new sessions into a 401.
                 let enabled: Vec<&str> = snap
                     .providers
                     .iter()
-                    .filter(|p| p.enabled)
+                    .filter(|p| p.status.is_ready() || p.active)
                     .map(|p| p.id.as_str())
                     .collect();
                 if !enabled.is_empty() {
@@ -3091,7 +3093,7 @@ fn draw_help_modal(frame: &mut Frame<'_>) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Cycle active default upstream Provider"),
+            Span::raw("Cycle the default provider (ready ones only)"),
         ]),
         Line::from(vec![
             Span::styled(
@@ -3100,7 +3102,7 @@ fn draw_help_modal(frame: &mut Frame<'_>) {
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Toggle Optimization Mode (`optimized` vs `passthrough` observe-only)"),
+            Span::raw("Toggle optimization (`optimized` / `passthrough`)"),
         ]),
         Line::from(vec![
             Span::styled(

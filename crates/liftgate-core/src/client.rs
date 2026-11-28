@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 pub use liftgate_harness::DiscoveredModel;
+use liftgate_server::provider_runtime::ProviderProbeReport;
 use liftgate_server::routes::ADMIN_SHUTDOWN_HEADER;
 use liftgate_types::{config::GatewayEndpoint, telemetry::GatewayTelemetrySnapshot};
 use serde::Deserialize;
@@ -15,6 +16,17 @@ use crate::error::{CliError, GatewayTransportError};
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Provider probes can wait on a slow upstream `/models` call.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Typed failure body of `POST /api/telemetry/providers/test`.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ProviderProbeFailure {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub error: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct DiscoveredModelList {
@@ -258,12 +270,35 @@ impl GatewayClient {
         self.post_json("/api/telemetry/optimization", payload).await
     }
 
-    pub async fn test_provider(&self, provider_id: &str) -> Result<serde_json::Value, CliError> {
-        self.post_json(
-            "/api/telemetry/providers/test",
-            &serde_json::json!({ "provider_id": provider_id }),
-        )
-        .await
+    /// Runs a live provider probe on the gateway. The outer `Err` is a transport/HTTP failure;
+    /// the inner `Err` is the gateway's typed probe failure (`kind` + message).
+    pub async fn probe_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Result<ProviderProbeReport, ProviderProbeFailure>, CliError> {
+        let path = "/api/telemetry/providers/test";
+        let url = format!("{}{path}", self.base_url());
+        let payload = serde_json::to_vec(&serde_json::json!({ "provider_id": provider_id }))
+            .map_err(|source| CliError::GatewayBadJson {
+                url: url.clone(),
+                source,
+            })?;
+        let (status, body) = self
+            .authed_request_with_body("POST", path, Some(&payload), PROBE_TIMEOUT)
+            .await?;
+        if (200..300).contains(&status) {
+            return serde_json::from_slice(&body)
+                .map(Ok)
+                .map_err(|source| CliError::GatewayBadJson { url, source });
+        }
+        match serde_json::from_slice::<ProviderProbeFailure>(&body) {
+            Ok(failure) if status == 502 => Ok(Err(failure)),
+            _ => Err(CliError::GatewayHttpStatus {
+                url,
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            }),
+        }
     }
 
     pub async fn request_shutdown(&self, shutdown_token: &str) -> Result<(), CliError> {

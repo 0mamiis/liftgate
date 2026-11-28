@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use liftgate_provider_registry::ProviderRegistryError;
 use liftgate_types::{
     anthropic::{AnthropicErrorBody, AnthropicErrorEnvelope},
     error::{ProtocolError, format_error_chain},
@@ -185,6 +186,36 @@ pub enum GatewayError {
         anthropic_type: &'static str,
         message: String,
     },
+
+    /// Provider registry state could not be read or persisted (`providers.json`, `credentials.json`).
+    #[error("provider registry state error")]
+    ProviderState {
+        #[source]
+        source: ProviderRegistryError,
+    },
+}
+
+impl From<ProviderRegistryError> for GatewayError {
+    fn from(err: ProviderRegistryError) -> Self {
+        match err {
+            ProviderRegistryError::UnknownProvider { provider_id } => Self::NotFound {
+                resource: format!("provider:{provider_id}"),
+            },
+            ProviderRegistryError::InvalidRouteSpec { spec } => Self::NotFound {
+                resource: format!("provider:{spec}"),
+            },
+            ProviderRegistryError::ProviderDisabled { provider_id }
+            | ProviderRegistryError::ActiveProviderCannotBeDisabled { provider_id } => {
+                Self::ProviderDisabled { provider_id }
+            }
+            ProviderRegistryError::PreviousResponseNotFound { response_id } => {
+                Self::PreviousResponseNotFound { response_id }
+            }
+            source @ (ProviderRegistryError::CorruptStateFile { .. }
+            | ProviderRegistryError::ReadStateFile { .. }
+            | ProviderRegistryError::Persist(_)) => Self::ProviderState { source },
+        }
+    }
 }
 
 impl GatewayError {
@@ -201,6 +232,7 @@ impl GatewayError {
             Self::Acp { source } => Self::acp_status(source),
             Self::SharedAcp { source } => Self::acp_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
+            Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -222,6 +254,7 @@ impl GatewayError {
             Self::Acp { source } => Self::acp_anthropic_status(source),
             Self::SharedAcp { source } => Self::acp_anthropic_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
+            Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -296,6 +329,7 @@ impl GatewayError {
                 openai_code,
                 ..
             } => (*openai_type, *openai_code),
+            Self::ProviderState { .. } => ("api_error", "provider_state_error"),
         }
     }
 
@@ -313,6 +347,7 @@ impl GatewayError {
             Self::Acp { source } => Self::acp_anthropic_error_type(source),
             Self::SharedAcp { source } => Self::acp_anthropic_error_type(source),
             Self::UpstreamProviderHttp { anthropic_type, .. } => anthropic_type,
+            Self::ProviderState { .. } => "api_error",
         }
     }
 
@@ -383,7 +418,8 @@ impl GatewayError {
             | Self::ProviderDisabled { .. }
             | Self::PreviousResponseNotFound { .. }
             | Self::InvalidBody { .. }
-            | Self::UpstreamProviderHttp { .. } => None,
+            | Self::UpstreamProviderHttp { .. }
+            | Self::ProviderState { .. } => None,
         }
     }
 
@@ -432,7 +468,7 @@ impl GatewayError {
             }
             Self::NotFound { resource } => format!("Resource `{resource}` was not found."),
             Self::ProviderDisabled { provider_id } => format!(
-                "Provider `{provider_id}` is disabled. Enable it via `lg providers` or `providers.json`."
+                "Provider `{provider_id}` is disabled. Enable it with `lg provider enable {provider_id}`."
             ),
             Self::PreviousResponseNotFound { response_id } => {
                 format!("Previous response with id '{response_id}' not found.")
@@ -451,6 +487,7 @@ impl GatewayError {
             Self::Acp { source } => format_error_chain(source),
             Self::SharedAcp { source } => format_error_chain(source.as_ref()),
             Self::UpstreamProviderHttp { message, .. } => message.clone(),
+            Self::ProviderState { source } => format_error_chain(source),
         }
     }
 

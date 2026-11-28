@@ -2,9 +2,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use liftgate_harness::HarnessError;
+use liftgate_server::provider_runtime::{ProviderProbeError, ProviderRegistryError};
 use liftgate_server::{error::AcpError, platform::SessionCwdError};
 use liftgate_types::config::AutoUpdateTarget;
 use liftgate_types::error::{ValidationError, format_error_chain};
+use liftgate_types::provider::ProviderIdError;
 use thiserror::Error;
 
 /// Structured validation failure for self-upgrade CLI arguments.
@@ -328,8 +330,51 @@ pub enum CliError {
     )]
     NoHomeDirectory,
 
-    #[error("{message}")]
-    ProviderConfig { message: String },
+    #[error("invalid provider id `{raw}`")]
+    InvalidProviderId {
+        raw: String,
+        #[source]
+        source: ProviderIdError,
+    },
+
+    #[error("unknown provider driver `{raw}`")]
+    UnknownProviderDriver { raw: String },
+
+    #[error("custom provider `{id}` needs a wire driver")]
+    CustomProviderNeedsDriver { id: String },
+
+    #[error("invalid optimization mode `{raw}`")]
+    InvalidOptimizationMode { raw: String },
+
+    #[error("invalid provider route `{spec}`")]
+    InvalidProviderRoute { spec: String },
+
+    #[error("no API key was provided")]
+    EmptyApiKey,
+
+    #[error("failed to read the API key from the terminal or standard input")]
+    ReadApiKey {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("provider registry error")]
+    ProviderRegistry {
+        #[source]
+        source: ProviderRegistryError,
+    },
+
+    #[error("providers are configured on the remote gateway at {url}")]
+    RemoteProviderConfig { url: String },
+
+    #[error("provider `{id}` signs in through its own CLI, not an API key")]
+    ProviderUsesCliLogin { id: String, command: &'static str },
+
+    #[error("provider connectivity test failed")]
+    ProviderProbe {
+        #[source]
+        source: ProviderProbeError,
+    },
 
     #[error("filesystem operation failed at `{}`", path.display())]
     StateIo {
@@ -646,8 +691,54 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
         CliError::UnknownAutoUpdateTarget { .. } => Some(format!(
             "Open `{bin} auto-update` for the interactive manager, or pass `lg`, `agy`, `codex`, `claude`, `opencode`, `omp`, or `--all`."
         )),
-        CliError::ProviderConfig { .. } => Some(format!(
-            "Run `{bin} provider list` to inspect providers, `{bin} provider add <id> ...` to configure one, or pass `--opt optimized|passthrough`."
+        CliError::InvalidProviderId { .. } => Some(format!(
+            "Run `{bin} provider` to list providers; ids are lowercase letters, digits, `-` and `_`."
+        )),
+        CliError::ProviderRegistry { source } => Some(match source {
+            ProviderRegistryError::UnknownProvider { .. }
+            | ProviderRegistryError::InvalidRouteSpec { .. } => format!(
+                "Run `{bin} provider` to list providers, or `{bin} provider add <id> --driver ...` to register one."
+            ),
+            ProviderRegistryError::ProviderDisabled { provider_id } => {
+                format!("Enable it first: `{bin} provider enable {provider_id}`.")
+            }
+            ProviderRegistryError::ActiveProviderCannotBeDisabled { .. } => {
+                format!("Switch the default first: `{bin} provider use <other-id>`.")
+            }
+            ProviderRegistryError::PreviousResponseNotFound { .. } => {
+                "Start a new conversation; the stored history has expired.".to_owned()
+            }
+            ProviderRegistryError::CorruptStateFile { .. }
+            | ProviderRegistryError::ReadStateFile { .. } => {
+                "Fix the JSON by hand, or move the file away to start from defaults.".to_owned()
+            }
+            ProviderRegistryError::Persist(_) => {
+                "Check permissions and free space of the Liftgate state directory (`~/.liftgate`)."
+                    .to_owned()
+            }
+        }),
+        CliError::UnknownProviderDriver { .. } | CliError::CustomProviderNeedsDriver { .. } => {
+            Some(format!(
+                "Pass `--driver openai|anthropic|gemini|codex-app-server|grok-acp|agy-acp`, e.g. `{bin} provider add my-vllm --driver openai --endpoint http://127.0.0.1:8000/v1`."
+            ))
+        }
+        CliError::InvalidOptimizationMode { .. } => {
+            Some("Use `optimized` (default) or `passthrough` (forward harness context verbatim).".to_owned())
+        }
+        CliError::InvalidProviderRoute { .. } => Some(format!(
+            "Use `--provider <id>` or `--provider <id>@optimized|passthrough`; `{bin} provider` lists ids."
+        )),
+        CliError::EmptyApiKey | CliError::ReadApiKey { .. } => Some(format!(
+            "Paste the key at the hidden prompt, pipe it (`printf %s \"$KEY\" | {bin} provider login <id>`), or bind an env var with `--env VAR`."
+        )),
+        CliError::RemoteProviderConfig { .. } => Some(format!(
+            "Provider profiles and keys live on the gateway host: run `{bin} provider ...` there, or `{bin} remote local` to manage this machine. `use` and `opt` work remotely."
+        )),
+        CliError::ProviderUsesCliLogin { command, .. } => {
+            Some(format!("Sign in with `{command}` instead."))
+        }
+        CliError::ProviderProbe { .. } => Some(format!(
+            "Check the key with `{bin} provider login <id>`, the endpoint with `{bin} provider show <id>`, or a proxy with `{bin} provider add <id> --proxy ...`."
         )),
         _ => None,
     }

@@ -200,6 +200,7 @@ fn build_test_router(
             vision_offload: Arc::new(AtomicBool::new(false)),
             mcp_tool_bridge: Arc::new(AtomicBool::new(true)),
             mcp_server: None,
+            isolated_session_cwd: None,
         },
         ui_dist_dir: None,
         embedded_ui: &[],
@@ -995,6 +996,7 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
             vision_offload: Arc::new(AtomicBool::new(false)),
             mcp_tool_bridge: Arc::new(AtomicBool::new(true)),
             mcp_server: Some(mcp_server),
+            isolated_session_cwd: None,
         },
         ui_dist_dir: None,
         embedded_ui: &[],
@@ -1888,7 +1890,8 @@ async fn custom_responses_base_url_downgrades_freeform_tools_persists_continuati
     custom_prof.auth = ApiKeySource::Stored;
 
     let fallback_m = ModelId::try_new("gemini-4-carbon-high").unwrap();
-    let reg1 = ProviderRuntimeRegistry::load_from_dir(&state_dir, &fallback_m, None);
+    let reg1 = ProviderRuntimeRegistry::load_from_dir(&state_dir, &fallback_m, None)
+        .expect("load provider registry");
     reg1.upsert_provider(custom_prof, Some("sk-custom-gw".to_owned()))
         .unwrap();
     let (router1, _) = build_test_router(reg1, None);
@@ -1946,7 +1949,8 @@ async fn custom_responses_base_url_downgrades_freeform_tools_persists_continuati
     );
 
     // Simulate gateway daemon restart by reloading ProviderRuntimeRegistry from state_dir
-    let reg2 = ProviderRuntimeRegistry::load_from_dir(&state_dir, &fallback_m, None);
+    let reg2 = ProviderRuntimeRegistry::load_from_dir(&state_dir, &fallback_m, None)
+        .expect("load provider registry");
     let (router2, _) = build_test_router(reg2, None);
 
     let r2 = router2
@@ -2286,6 +2290,7 @@ for raw in sys.stdin:
             vision_offload: Arc::new(AtomicBool::new(false)),
             mcp_tool_bridge: Arc::new(AtomicBool::new(true)),
             mcp_server: Some(mcp_server),
+            isolated_session_cwd: None,
         },
         ui_dist_dir: None,
         embedded_ui: &[],
@@ -2505,7 +2510,8 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
     p_beta.auth = ApiKeySource::Stored;
 
     let fallback_m = ModelId::try_new("gemini-4-carbon-high").unwrap();
-    let registry = ProviderRuntimeRegistry::load_from_dir(&tmp_dir, &fallback_m, None);
+    let registry = ProviderRuntimeRegistry::load_from_dir(&tmp_dir, &fallback_m, None)
+        .expect("load provider registry");
     registry
         .upsert_provider(p_alpha, Some("sk-alpha".to_owned()))
         .unwrap();
@@ -2513,7 +2519,7 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
         .upsert_provider(p_beta, Some("sk-beta".to_owned()))
         .unwrap();
     registry
-        .set_active_provider(ProviderId::try_new("prov-alpha").unwrap())
+        .set_active_provider(&ProviderId::try_new("prov-alpha").unwrap())
         .unwrap();
 
     let (app, telemetry1) = build_test_router(registry, None);
@@ -2650,9 +2656,10 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
     // 2. User switches global default provider from `prov-alpha` to `prov-beta` AND restarts gateway!
     telemetry1
         .provider_registry()
-        .set_active_provider(ProviderId::try_new("prov-beta").unwrap())
+        .set_active_provider(&ProviderId::try_new("prov-beta").unwrap())
         .unwrap();
-    let reloaded_registry = ProviderRuntimeRegistry::load_from_dir(&tmp_dir, &fallback_m, None);
+    let reloaded_registry = ProviderRuntimeRegistry::load_from_dir(&tmp_dir, &fallback_m, None)
+        .expect("load provider registry");
     let (app2, _telemetry2) = build_test_router(reloaded_registry, None);
 
     // 3. Brand-new sessions (including a brand-new Claude Desktop chat with the SAME "Hello"!)

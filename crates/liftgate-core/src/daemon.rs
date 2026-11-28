@@ -11,7 +11,7 @@ use liftgate_types::config::{
     AcpModeId, GatewayEndpoint, GatewayLimits, GatewayTargetMode, ModelId, ProxyUrl,
     is_endpoint_local_keyword,
 };
-use liftgate_types::provider::{OptimizationPolicy, ProviderId, parse_route_provider_spec};
+use liftgate_types::provider::{OptimizationPolicy, ProviderId, ProviderRouteSpec};
 use liftgate_types::telemetry::GatewayTelemetrySnapshot;
 use serde::Serialize;
 use uuid::Uuid;
@@ -671,50 +671,48 @@ pub async fn ensure_gateway_ready_for_target(
     .await
 }
 
-/// Parses and validates per-session `--provider` (`<id>` or `<id>@<opt>`) and `--opt` flags
-/// into an optional `/p/<route_spec>` slug and optional resolved [`ProviderId`].
+/// Parses per-session `--provider` (`<id>` or `<id>@<mode>`) and `--opt` flags into an optional
+/// `/p/<route_spec>` segment and the explicitly chosen provider.
+///
+/// `--opt` alone yields `@<mode>`: the gateway keeps the session's pinned (or active) provider
+/// and only overrides the optimization preset, which also holds for remote gateways whose
+/// providers this machine cannot see.
 pub fn resolve_session_route_spec(
-    state_paths: &StatePaths,
     raw_provider: Option<&str>,
     raw_opt: Option<&str>,
 ) -> Result<(Option<String>, Option<ProviderId>), CliError> {
     let explicit_opt = match raw_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(slug) => {
-            let pol =
-                OptimizationPolicy::from_slug(slug).ok_or_else(|| CliError::ProviderConfig {
-                    message: format!(
-                        "invalid optimization mode `{slug}`; expected `optimized` or `passthrough`"
-                    ),
-                })?;
-            Some(pol.mode())
-        }
+        Some(slug) => Some(OptimizationPolicy::from_slug(slug).ok_or_else(|| {
+            CliError::InvalidOptimizationMode {
+                raw: slug.to_owned(),
+            }
+        })?),
         None => None,
     };
-
-    let (explicit_prov, inline_opt) = match raw_provider.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => {
-            let (id, opt) =
-                parse_route_provider_spec(spec).ok_or_else(|| CliError::ProviderConfig {
-                    message: format!(
-                        "invalid provider specification `{spec}`; expected `<provider_id>` or `<provider_id>@<optimized|passthrough>`"
-                    ),
-                })?;
-            (Some(id), opt.map(|o| o.mode()))
+    let parsed =
+        match raw_provider.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(ProviderRouteSpec::parse(spec).ok_or_else(|| {
+                CliError::InvalidProviderRoute {
+                    spec: spec.to_owned(),
+                }
+            })?),
+            None => None,
+        };
+    let route = match (parsed, explicit_opt) {
+        (Some(mut spec), opt) => {
+            if opt.is_some() {
+                spec.optimization = opt;
+            }
+            Some(spec)
         }
-        None => (None, None),
-    };
-
-    let final_opt = explicit_opt.or(inline_opt);
-    let route_spec = match (&explicit_prov, final_opt) {
-        (Some(id), Some(mode)) => Some(format!("{}@{}", id.as_str(), mode.as_str())),
-        (Some(id), None) => Some(id.as_str().to_owned()),
-        (None, Some(mode)) => {
-            let active = state_paths.read_provider_registry().active_provider;
-            Some(format!("{}@{}", active.as_str(), mode.as_str()))
-        }
+        (None, Some(opt)) => Some(ProviderRouteSpec {
+            provider: None,
+            optimization: Some(opt),
+        }),
         (None, None) => None,
     };
-    Ok((route_spec, explicit_prov))
+    let explicit_provider = route.as_ref().and_then(|r| r.provider.clone());
+    Ok((route.map(|r| r.to_route_segment()), explicit_provider))
 }
 
 #[expect(
@@ -731,8 +729,7 @@ pub async fn ensure_gateway_ready_for_provider_target(
     raw_opt: Option<&str>,
     auto_start: bool,
 ) -> Result<ActiveGatewayTarget, CliError> {
-    let (route_spec, explicit_prov) =
-        resolve_session_route_spec(state_paths, raw_provider, raw_opt)?;
+    let (route_spec, explicit_prov) = resolve_session_route_spec(raw_provider, raw_opt)?;
     let reg_snapshot = state_paths.read_provider_registry();
     let target_prov_id = explicit_prov
         .clone()
@@ -2558,6 +2555,33 @@ fn force_kill_pid_if_needed(pid: u32) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_route_spec_combines_provider_and_opt_flags() {
+        assert_eq!(
+            resolve_session_route_spec(None, None).unwrap(),
+            (None, None)
+        );
+        let (route, prov) = resolve_session_route_spec(Some("openai"), None).unwrap();
+        assert_eq!(route.as_deref(), Some("openai"));
+        assert_eq!(prov, Some(ProviderId::openai()));
+        let (route, _) = resolve_session_route_spec(Some("claude@raw"), None).unwrap();
+        assert_eq!(route.as_deref(), Some("anthropic@passthrough"));
+        let (route, _) =
+            resolve_session_route_spec(Some("gemini@passthrough"), Some("optimized")).unwrap();
+        assert_eq!(route.as_deref(), Some("gemini@optimized"));
+        let (route, prov) = resolve_session_route_spec(None, Some("passthrough")).unwrap();
+        assert_eq!(route.as_deref(), Some("@passthrough"));
+        assert_eq!(prov, None);
+        assert!(matches!(
+            resolve_session_route_spec(Some("summarize the repo"), None),
+            Err(CliError::InvalidProviderRoute { .. })
+        ));
+        assert!(matches!(
+            resolve_session_route_spec(None, Some("turbo")),
+            Err(CliError::InvalidOptimizationMode { .. })
+        ));
+    }
 
     #[test]
     fn current_process_pid_is_detected_alive() {

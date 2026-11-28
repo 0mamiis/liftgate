@@ -19,12 +19,12 @@ pub struct ClaudeArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this session (`agy`, `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or `<id>@<opt>`).
-    #[arg(long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary model ID override for this session.
@@ -109,12 +109,12 @@ pub struct ClaudeDesktopArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this Claude Desktop session (`agy`, `openai`, `anthropic`, `gemini`, or `<id>@<opt>`).
-    #[arg(short = 'p', long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary model ID selected by default in Claude Desktop.
@@ -177,12 +177,12 @@ pub struct CodexArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this session (`agy`, `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or `<id>@<opt>`).
-    #[arg(long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary model ID override for this session.
@@ -277,12 +277,12 @@ pub struct CodexAppArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this Codex App session (`agy`, `openai`, `anthropic`, `gemini`, or `<id>@<opt>`).
-    #[arg(short = 'p', long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary model ID configured as default in Codex App.
@@ -387,12 +387,12 @@ pub struct OpencodeArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this OpenCode session (`agy`, `openai`, `anthropic`, `gemini`, or `<id>@<opt>`).
-    #[arg(short = 'p', long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary Antigravity model ID override for this session.
@@ -469,12 +469,12 @@ pub struct OmpArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Target upstream provider override for this Oh My Pi session (`agy`, `openai`, `anthropic`, `gemini`, or `<id>@<opt>`).
-    #[arg(short = 'p', long)]
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
     pub provider: Option<String>,
 
-    /// Context & tool optimization mode for this session (`optimized` or `passthrough`).
-    #[arg(long)]
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
     pub opt: Option<String>,
 
     /// Primary Antigravity model ID override for this session (`modelRoles.default`).

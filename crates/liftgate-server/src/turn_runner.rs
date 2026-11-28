@@ -202,6 +202,10 @@ pub struct GatewayRuntimeConfig {
     pub mcp_tool_bridge: Arc<AtomicBool>,
     /// Dedicated loopback-only (`127.0.0.1:0`) HTTP MCP server for native ACP tool suspension.
     pub mcp_server: Option<Arc<LoopbackMcpServer>>,
+    /// Empty, isolated working directory for stateful provider children (`codex app-server`,
+    /// `grok`), the same one `agy acp` sessions use; `None` falls back to the system temp dir.
+    /// Never the gateway's own working directory, which may be a user's project.
+    pub isolated_session_cwd: Option<std::path::PathBuf>,
 }
 
 /// Prepares an ACP session (reusing a matching multi-turn session when available, or creating
@@ -3140,7 +3144,8 @@ fn upgrade_gateway_error(err: GatewayError, model: &ModelId) -> GatewayError {
         | GatewayError::InvalidBody { .. }
         | GatewayError::Protocol { .. }
         | GatewayError::UpstreamProviderHttp { .. }
-        | GatewayError::PreviousResponseNotFound { .. } => err,
+        | GatewayError::PreviousResponseNotFound { .. }
+        | GatewayError::ProviderState { .. } => err,
     }
 }
 

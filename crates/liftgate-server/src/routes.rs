@@ -4485,8 +4485,12 @@ fn build_telemetry_snapshot<B: AcpBackend>(state: &AppState<B>) -> GatewayTeleme
     let (metrics, cache_telemetry, active_tasks, recent_tasks) = state.telemetry.snapshot_tasks();
     let elastic_io = state.telemetry.elastic_io_snapshot();
     let registry = state.telemetry.provider_registry();
-    let (active_provider, optimization_mode, optimization_policy, providers) =
-        registry.snapshot_fields();
+    let crate::provider_runtime::ProviderSnapshot {
+        active_provider,
+        optimization_mode,
+        optimization_policy,
+        providers,
+    } = registry.snapshot();
     let agy_models = state.backend.available_models();
     let active_prov_id =
         liftgate_types::provider::ProviderId::try_new(&active_provider).unwrap_or_default();
@@ -5517,15 +5521,7 @@ async fn handle_get_providers<B: AcpBackend>(
     if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
-    let (active_provider, optimization_mode, optimization_policy, providers) =
-        state.telemetry.provider_registry().snapshot_fields();
-    Json(json!({
-        "active_provider": active_provider,
-        "optimization_mode": optimization_mode,
-        "optimization_policy": optimization_policy,
-        "providers": providers,
-    }))
-    .into_response()
+    Json(state.telemetry.provider_registry().snapshot()).into_response()
 }
 
 async fn handle_set_active_provider<B: AcpBackend>(
@@ -5538,22 +5534,10 @@ async fn handle_set_active_provider<B: AcpBackend>(
             Err(err) => return err.into_openai_response(),
         };
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": "invalid provider_id" } })),
-        )
-            .into_response();
+        return invalid_provider_id_response();
     };
-    if let Err(msg) = state
-        .telemetry
-        .provider_registry()
-        .set_active_provider(id.clone())
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": msg } })),
-        )
-            .into_response();
+    if let Err(err) = state.telemetry.provider_registry().set_active_provider(&id) {
+        return registry_error_response(err);
     }
     state.telemetry.notify_change();
     Json(json!({ "ok": true, "active_provider": id.as_str() })).into_response()
@@ -5582,16 +5566,12 @@ async fn handle_set_optimization_policy<B: AcpBackend>(
             .into_response();
     };
     let mode = next_policy.mode();
-    if let Err(msg) = state
+    if let Err(err) = state
         .telemetry
         .provider_registry()
         .set_optimization_policy(next_policy.clone())
     {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": { "message": msg } })),
-        )
-            .into_response();
+        return registry_error_response(err);
     }
     state.telemetry.notify_change();
     Json(json!({
@@ -5611,20 +5591,24 @@ async fn handle_test_provider<B: AcpBackend>(
         Err(err) => return err.into_openai_response(),
     };
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": "invalid provider_id" } })),
-        )
-            .into_response();
+        return invalid_provider_id_response();
     };
     let registry = state.telemetry.provider_registry();
     match registry.probe_provider(&id, state.backend.as_ref()).await {
         Ok(report) => Json(report).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "provider_id": id.as_str(), "error": msg })),
-        )
-            .into_response(),
+        Err(err) => {
+            tracing::warn!(provider = %id, error = ?err, "provider connectivity probe failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "provider_id": id.as_str(),
+                    "kind": err.kind(),
+                    "error": liftgate_types::error::format_error_chain(&err),
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -5635,7 +5619,25 @@ async fn handle_reload_providers<B: AcpBackend>(
     if let Err(err) = check_auth(&headers, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
-    let reloaded = state.telemetry.provider_registry().reload_from_disk();
-    state.telemetry.notify_change();
-    Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
+    match state.telemetry.provider_registry().reload_from_disk() {
+        Ok(reloaded) => {
+            state.telemetry.notify_change();
+            Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
+        }
+        Err(err) => registry_error_response(err),
+    }
+}
+
+fn invalid_provider_id_response() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": { "type": "invalid_request_error", "code": "invalid_provider_id", "message": "invalid provider_id" } })),
+    )
+        .into_response()
+}
+
+/// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.
+fn registry_error_response(err: liftgate_provider_registry::ProviderRegistryError) -> Response {
+    tracing::warn!(error = ?err, "provider registry update failed");
+    GatewayError::from(err).into_openai_response()
 }
