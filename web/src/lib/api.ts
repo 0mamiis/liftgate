@@ -8,7 +8,11 @@ import type {
   LowCacheHitsResponse,
   LowCachePayloadDetailResponse,
   ModelPrice,
+  OptimizationMode,
+  OptimizationPolicy,
   PricingResponse,
+  ProviderProbeFailure,
+  ProviderProbeReport,
   SessionToolCatalog,
   TaskProtocol,
   ToolCallDetail,
@@ -52,6 +56,32 @@ export interface CacheConfigUpdate {
 }
 
 /** Everything the dashboard asks of a gateway; the dev-only demo backend implements it too. */
+/** Either a preset or a full policy; the gateway rejects anything else. */
+export type OptimizationUpdate = { mode: Exclude<OptimizationMode, "custom"> } | { policy: OptimizationPolicy };
+
+export interface OptimizationUpdateResult {
+  ok: boolean;
+  optimization_mode: OptimizationMode;
+  optimization_policy: OptimizationPolicy;
+}
+
+function parseProbeFailure(body: string): ProviderProbeFailure | null {
+  try {
+    const parsed = JSON.parse(body) as Partial<ProviderProbeFailure>;
+    if (parsed.ok === false && typeof parsed.error === "string") {
+      return {
+        ok: false,
+        provider_id: parsed.provider_id ?? "",
+        kind: parsed.kind ?? "error",
+        error: parsed.error,
+      };
+    }
+  } catch {
+    // Not a probe failure body; the caller rethrows the original error.
+  }
+  return null;
+}
+
 export interface GatewayClient {
   /** True when the data is synthetic (dev demo mode). */
   readonly demo: boolean;
@@ -69,6 +99,12 @@ export interface GatewayClient {
   closeSession(sessionId: string): Promise<boolean>;
   setVisionOffload(enabled: boolean): Promise<void>;
   setMcpToolBridge(enabled: boolean): Promise<void>;
+  /** Makes `providerId` the default for new sessions; running sessions keep their provider. */
+  setActiveProvider(providerId: string): Promise<{ ok: boolean; active_provider: string }>;
+  /** Applies a preset (`mode`) or a complete policy. */
+  setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult>;
+  /** Live connectivity probe; resolves with the failure body instead of throwing on HTTP 502. */
+  testProvider(providerId: string): Promise<ProviderProbeReport | ProviderProbeFailure>;
 
   /** Calls changed after `since` (every retained call when omitted). */
   toolCalls(since?: number): Promise<ToolCallsResponse>;
@@ -293,6 +329,30 @@ export class HttpGatewayClient implements GatewayClient {
 
   setModelPrice(key: string, price: ModelPrice | null): Promise<PricingResponse> {
     return this.request("/api/telemetry/pricing", { method: "POST", body: { key, price } });
+  }
+
+  setActiveProvider(providerId: string): Promise<{ ok: boolean; active_provider: string }> {
+    return this.request("/api/telemetry/providers/active", {
+      method: "POST",
+      body: { provider_id: providerId },
+    });
+  }
+
+  setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult> {
+    return this.request("/api/telemetry/optimization", { method: "POST", body: update });
+  }
+
+  async testProvider(providerId: string): Promise<ProviderProbeReport | ProviderProbeFailure> {
+    const resp = await fetch(`${this.base}/api/telemetry/providers/test`, {
+      method: "POST",
+      headers: this.headers(true),
+      body: JSON.stringify({ provider_id: providerId }),
+    });
+    const text = await resp.text();
+    if (resp.ok) return JSON.parse(text) as ProviderProbeReport;
+    const failure = parseProbeFailure(text);
+    if (failure) return failure;
+    throw new ApiError(resp.status, `HTTP ${resp.status}`);
   }
 
   async probe(protocol: TaskProtocol, model: string, prompt: string): Promise<string> {

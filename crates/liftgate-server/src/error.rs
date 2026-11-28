@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use liftgate_provider_registry::ProviderRegistryError;
 use liftgate_types::{
     anthropic::{AnthropicErrorBody, AnthropicErrorEnvelope},
     error::{ProtocolError, format_error_chain},
@@ -147,6 +148,12 @@ pub enum GatewayError {
     #[error("requested resource `{resource}` was not found")]
     NotFound { resource: String },
 
+    #[error("provider `{provider_id}` is disabled")]
+    ProviderDisabled { provider_id: String },
+
+    #[error("previous response `{response_id}` was not found")]
+    PreviousResponseNotFound { response_id: String },
+
     #[error("invalid HTTP request body")]
     InvalidBody {
         #[from]
@@ -170,6 +177,45 @@ pub enum GatewayError {
         #[source]
         source: Arc<AcpError>,
     },
+
+    #[error("upstream provider HTTP error ({status}): {message}")]
+    UpstreamProviderHttp {
+        status: StatusCode,
+        openai_type: &'static str,
+        openai_code: &'static str,
+        anthropic_type: &'static str,
+        message: String,
+    },
+
+    /// Provider registry state could not be read or persisted (`providers.json`, `credentials.json`).
+    #[error("provider registry state error")]
+    ProviderState {
+        #[source]
+        source: ProviderRegistryError,
+    },
+}
+
+impl From<ProviderRegistryError> for GatewayError {
+    fn from(err: ProviderRegistryError) -> Self {
+        match err {
+            ProviderRegistryError::UnknownProvider { provider_id } => Self::NotFound {
+                resource: format!("provider:{provider_id}"),
+            },
+            ProviderRegistryError::InvalidRouteSpec { spec } => Self::NotFound {
+                resource: format!("provider:{spec}"),
+            },
+            ProviderRegistryError::ProviderDisabled { provider_id }
+            | ProviderRegistryError::ActiveProviderCannotBeDisabled { provider_id } => {
+                Self::ProviderDisabled { provider_id }
+            }
+            ProviderRegistryError::PreviousResponseNotFound { response_id } => {
+                Self::PreviousResponseNotFound { response_id }
+            }
+            source @ (ProviderRegistryError::CorruptStateFile { .. }
+            | ProviderRegistryError::ReadStateFile { .. }
+            | ProviderRegistryError::Persist(_)) => Self::ProviderState { source },
+        }
+    }
 }
 
 impl GatewayError {
@@ -179,9 +225,14 @@ impl GatewayError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
-            Self::InvalidBody { .. } | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
             Self::Acp { source } => Self::acp_status(source),
             Self::SharedAcp { source } => Self::acp_status(source),
+            Self::UpstreamProviderHttp { status, .. } => *status,
+            Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -196,9 +247,14 @@ impl GatewayError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
-            Self::InvalidBody { .. } | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
             Self::Acp { source } => Self::acp_anthropic_status(source),
             Self::SharedAcp { source } => Self::acp_anthropic_status(source),
+            Self::UpstreamProviderHttp { status, .. } => *status,
+            Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -254,6 +310,10 @@ impl GatewayError {
             Self::Unauthorized => ("authentication_error", "invalid_api_key"),
             Self::PayloadTooLarge { .. } => ("invalid_request_error", "request_too_large"),
             Self::NotFound { .. } => ("not_found_error", "not_found"),
+            Self::ProviderDisabled { .. } => ("invalid_request_error", "provider_disabled"),
+            Self::PreviousResponseNotFound { .. } => {
+                ("invalid_request_error", "previous_response_not_found")
+            }
             Self::InvalidBody { .. } => ("invalid_request_error", "invalid_request"),
             Self::Protocol { source } => {
                 if source.context_overflow_bytes().is_some() {
@@ -264,6 +324,12 @@ impl GatewayError {
             }
             Self::Acp { source } => Self::acp_kind(source),
             Self::SharedAcp { source } => Self::acp_kind(source),
+            Self::UpstreamProviderHttp {
+                openai_type,
+                openai_code,
+                ..
+            } => (*openai_type, *openai_code),
+            Self::ProviderState { .. } => ("api_error", "provider_state_error"),
         }
     }
 
@@ -274,9 +340,14 @@ impl GatewayError {
             Self::Unauthorized => "authentication_error",
             Self::PayloadTooLarge { .. } => "request_too_large",
             Self::NotFound { .. } => "not_found_error",
-            Self::InvalidBody { .. } | Self::Protocol { .. } => "invalid_request_error",
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => "invalid_request_error",
             Self::Acp { source } => Self::acp_anthropic_error_type(source),
             Self::SharedAcp { source } => Self::acp_anthropic_error_type(source),
+            Self::UpstreamProviderHttp { anthropic_type, .. } => anthropic_type,
+            Self::ProviderState { .. } => "api_error",
         }
     }
 
@@ -344,7 +415,11 @@ impl GatewayError {
             Self::Unauthorized
             | Self::PayloadTooLarge { .. }
             | Self::NotFound { .. }
-            | Self::InvalidBody { .. } => None,
+            | Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::UpstreamProviderHttp { .. }
+            | Self::ProviderState { .. } => None,
         }
     }
 
@@ -375,7 +450,9 @@ impl GatewayError {
 
     #[must_use]
     pub fn openai_param(&self) -> Option<&'static str> {
-        if self.context_overflow_tokens().is_some() {
+        if matches!(self, Self::PreviousResponseNotFound { .. }) {
+            Some("previous_response_id")
+        } else if self.context_overflow_tokens().is_some() {
             Some("input")
         } else {
             None
@@ -390,6 +467,12 @@ impl GatewayError {
                 format!("Request body exceeds maximum allowed size ({max_bytes} bytes).")
             }
             Self::NotFound { resource } => format!("Resource `{resource}` was not found."),
+            Self::ProviderDisabled { provider_id } => format!(
+                "Provider `{provider_id}` is disabled. Enable it with `lg provider enable {provider_id}`."
+            ),
+            Self::PreviousResponseNotFound { response_id } => {
+                format!("Previous response with id '{response_id}' not found.")
+            }
             Self::InvalidBody { source } => match source {
                 RequestBodyError::MalformedJson { source: json_err } => {
                     format!("Malformed JSON request body: {json_err}")
@@ -403,6 +486,8 @@ impl GatewayError {
             Self::Protocol { source } => format_error_chain(source),
             Self::Acp { source } => format_error_chain(source),
             Self::SharedAcp { source } => format_error_chain(source.as_ref()),
+            Self::UpstreamProviderHttp { message, .. } => message.clone(),
+            Self::ProviderState { source } => format_error_chain(source),
         }
     }
 

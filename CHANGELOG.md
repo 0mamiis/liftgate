@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+## [0.3.0] - 2026-11-29
+
+Liftgate grows from "Antigravity behind standard APIs" into a gateway that runs
+any harness on any provider (`#33`, `#34`). See the new
+[providers guide](docs/providers.md).
+
+### Added
+- **Multiple upstream providers**: besides Google Antigravity (`agy acp`), turns can run on the OpenAI Platform (`/v1/responses`), Anthropic Platform (`/v1/messages`), Google Gemini API (`streamGenerateContent`), local `codex app-server` and `grok agent stdio` agents, and any OpenAI-, Anthropic- or Gemini-compatible endpoint (`lg provider add my-vllm --driver openai --endpoint …`). Ingress and upstream protocols are independent, with an isomorphic fast path when they match.
+- **Provider routing**: an explicit route (`lg cx -P openai`, a `/p/<id>[@mode]` base URL, or the `x-liftgate-provider` header) wins, then the provider the caller's session started on (session pins survive restarts for 7 days, so changing the default never moves a running session), then the default provider. `@passthrough` / `@optimized` and `x-liftgate-optimization` override the optimization preset per session.
+- **`lg provider`** (`pv`, `providers`): `list`, `show`, `add`, `login` (hidden-prompt API key entry that stores to an owner-only `0600` vault and tests the key), `logout`, `use`, `enable`, `disable`, `test [--all]`, `models`, `opt`, and `remove`, all with `--json` and recovery hints. Against a remote gateway (`lg remote`), listing and testing read through the gateway, `use` and `opt` apply remotely, and profile or key edits are refused with a pointer to the gateway host.
+- **Launcher flags** `-P/--provider <id>[@mode]` and `--opt <mode>` on `lg cx`, `lg cxa`, `lg cc`, `lg cd`, `lg oc` and `lg omp`, scoped to that one session; the harness's model picker shows that provider's catalog.
+- **Optimization modes**: `optimized` (prompt distillation, tool virtualization, Code Mode healing, billing-noise stripping, provider-aware spill) or `passthrough` (forward the harness context verbatim and only observe), plus any custom combination, globally (`lg provider opt`, dashboard, `O` in `lg top`), per provider, or per session.
+- **Native provider runtime**: OpenAI / Anthropic / Gemini streaming codecs with gateway-local 0-RTT continuation steps (tool search, `web_fetch`) on one client stream; `previous_response_id` history restored from `continuations.json`; Gemini thought signatures, Anthropic signed thinking and custom-tool output types preserved across tool continuations; Anthropic `cache_control` breakpoints aligned automatically; warm pooled `codex app-server` / `grok` sessions with client tools, images and parked tool calls.
+- **Dashboard**: a **Providers** view (routing rules, the default provider with undo, readiness-aware provider cards with connectivity tests and copyable launch commands / SDK base URLs, a full optimization policy editor, and a warning when the default provider cannot serve requests); a provider · mode chip in the top bar; per-provider usage and cost; provider filters and badges across requests, sessions, tool calls and contexts; and a three-stage "raw harness input → gateway optimization → upstream wire" summary on every full-context capture.
+- **`lg top`**: default provider and optimization mode in the header, a provider column and per-provider cost, `p` to cycle the default among ready providers, and `O` to toggle `optimized` / `passthrough`.
+- Pricing families for the new providers' models, kept separate where official prices differ (e.g. `gemini-2.5-flash-lite`, `o4-mini`).
+
+### Changed
+- Provider state moved into a new `liftgate-provider-registry` crate (`providers.json`, the credential vault, routing, session pins and continuation stores) with typed errors and atomic owner-only writes; the gateway wraps it with its stateful session pool and live probes.
+- Provider telemetry now carries a `status` (`ready`, `missing_credentials`, `disabled`), and drivers / wire protocols serialize as their canonical slugs (`openai_responses`; the old `open_ai_responses` spelling is still read).
+- `POST /api/telemetry/providers/test` returns `502` with a stable `kind` (`missing_credentials`, `authentication_failed`, `unreachable`, `binary_not_found`, …) on failure.
+- The active provider cannot be disabled, and a disabled provider cannot become the default.
+
+### Fixed
+- Launchers no longer swallow the harness's own `-p` (Codex `--profile`, Claude Code / Oh My Pi `--print`, OpenCode `--prompt`): providers use uppercase `-P`.
+- `--opt` without `--provider` no longer reads the local `providers.json` to guess the active provider (wrong for remote gateways); it routes as `/p/@<mode>`.
+- A `providers.json` or `credentials.json` that fails to parse is reported instead of being silently replaced with defaults on the next change.
+- `lg provider opt` sends the policy in the shape the gateway accepts instead of relying on a reload fallback.
+
+### Security
+- `codex app-server` and `grok` children run in the isolated empty session directory used for `agy`, never in the gateway's working directory.
+- API keys are only read from environment variables or the `0600` vault, reach `curl` through `stdin` rather than `argv`, and are never returned by the API; upstream chunks, SSE frames and buffered probe responses are size-bounded, and streams that end without a terminal event fail instead of producing truncated answers or half-formed tool calls.
+
 ## [0.2.24] - 2026-11-28
 
 ### Added

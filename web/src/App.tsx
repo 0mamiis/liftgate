@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   Library,
   Menu,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -25,6 +26,7 @@ import { Button, Dot, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { type ViewId, useHashRoute } from "@/hooks/useHashRoute";
 import { useI18n } from "@/lib/i18n";
+import { providerMeta, providerReadiness } from "@/lib/provider";
 import { isFailure } from "@/lib/toolcalls";
 import { CacheView } from "@/views/Cache";
 import { CatalogView } from "@/views/Catalog";
@@ -32,6 +34,7 @@ import { ContextView } from "@/views/Context";
 import { DiagnosticsView } from "@/views/Diagnostics";
 import { ModelsView } from "@/views/Models";
 import { OverviewView } from "@/views/Overview";
+import { ProvidersView } from "@/views/Providers";
 import { SessionsView } from "@/views/Sessions";
 import { ToolCallsView } from "@/views/ToolCalls";
 import { UsageView } from "@/views/Usage";
@@ -58,6 +61,7 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
   {
     group: "infra",
     items: [
+      { id: "providers", icon: Network },
       { id: "sessions", icon: Layers },
       { id: "models", icon: Sparkles },
       { id: "diagnostics", icon: Terminal },
@@ -94,6 +98,9 @@ export function App(): React.JSX.Element {
   const [probeModel, setProbeModel] = useState("");
 
   const acp = snapshot?.acp_process;
+  const providers = snapshot?.providers ?? [];
+  const activeProvider = providers.find((p) => p.active) ?? null;
+  const optMode = snapshot?.optimization_mode ?? "optimized";
   const defaultModel = acp?.default_model ?? "";
   useEffect(() => {
     if (probeModel === "" && defaultModel !== "") setProbeModel(defaultModel);
@@ -143,10 +150,18 @@ export function App(): React.JSX.Element {
     },
     sessions: { text: String(snapshot?.session_pool.sessions.length ?? 0) },
     models: { text: String(snapshot?.available_models.length ?? 0) },
+    providers:
+      providers.length > 0
+        ? {
+            text: String(providers.filter((p) => providerReadiness(p) === "ready").length),
+            title: providers.map((p) => `${p.id}: ${providerReadiness(p)}`).join("\n"),
+          }
+        : undefined,
     diagnostics: stderrLines > 0 ? { text: String(stderrLines), tone: "err" } : undefined,
   };
 
-  // One status, worst news first: no stream, then a dead ACP process, then live.
+  // One status, worst news first: no stream, then a dead ACP process (only when the default
+  // provider runs on `agy`; HTTP-only setups never start one), then live.
   const st = m.shell.status;
   const status: { tone: "ok" | "warn" | "err"; label: string; title: string } = client.demo
     ? { tone: "ok", label: st.demo, title: st.demoTitle }
@@ -156,7 +171,7 @@ export function App(): React.JSX.Element {
           label: connectionState === "connecting" ? st.connecting : st.reconnecting,
           title: st.connectingTitle,
         }
-      : acp && !acp.connected
+      : acp && !acp.connected && (activeProvider === null || activeProvider.driver === "agy_acp")
         ? { tone: "err", label: st.acpDown, title: st.acpDownTitle }
         : { tone: "ok", label: st.live, title: st.liveTitle };
 
@@ -239,6 +254,24 @@ export function App(): React.JSX.Element {
               <Dot tone={status.tone} live={status.tone !== "ok"} />
               <span className="max-sm:hidden">{status.label}</span>
             </span>
+            {activeProvider && (
+              <button
+                type="button"
+                className="lg-provider-chip max-md:hidden"
+                data-mode={optMode}
+                aria-current={view === "providers" ? "page" : undefined}
+                title={m.shell.providerChip(activeProvider.id, m.shell.optShort[optMode])}
+                onClick={() => navigate("providers")}
+              >
+                <span
+                  className="lg-swatch"
+                  style={{ background: providerMeta(activeProvider.id).color }}
+                  aria-hidden="true"
+                />
+                <span className="lg-num">{activeProvider.id}</span>
+                <span className="lg-provider-chip-mode">{m.shell.optShort[optMode]}</span>
+              </button>
+            )}
             <Button aria-label={m.shell.probe} onClick={() => openProbe()}>
               <Play />
               <span className="max-sm:hidden">{m.shell.probe}</span>
@@ -272,7 +305,8 @@ export function App(): React.JSX.Element {
           {view === "cache" && <CacheView arg={arg} navigate={navigate} />}
           {view === "sessions" && <SessionsView arg={arg} navigate={navigate} />}
           {view === "models" && <ModelsView onProbe={openProbe} onEditPrices={() => navigate("usage")} />}
-          {view === "diagnostics" && <DiagnosticsView />}
+          {view === "providers" && <ProvidersView />}
+          {view === "diagnostics" && <DiagnosticsView onOpenProviders={() => navigate("providers")} />}
         </main>
       </div>
 

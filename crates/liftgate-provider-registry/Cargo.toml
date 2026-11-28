@@ -1,0 +1,18 @@
+[package]
+name = "liftgate-provider-registry"
+description = "Multi-provider registry, owner-only credential vault, session affinity and response continuation stores for Liftgate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

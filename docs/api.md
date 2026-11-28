@@ -2,7 +2,8 @@
 
 Liftgate answers the OpenAI Responses and Anthropic Messages APIs on one
 address (default `http://127.0.0.1:8787`). Every `/v1/...` route also answers
-without the `/v1` prefix.
+without the `/v1` prefix, and every client route also answers under
+`/p/<spec>/...` to pin a provider (see [Providers](#providers)).
 
 | Route | Purpose |
 | --- | --- |
@@ -27,7 +28,32 @@ without the `/v1` prefix.
 | `GET /api/telemetry/usage/series?bounds=<t0,t1,…>` | usage per interval between consecutive bounds (2 to 400 strictly ascending unix-ms instants): calls, tokens, cost, cache savings, and unpriced calls. Usage is kept in quarter-hour buckets counted toward the interval their start falls in, so passing local midnights yields local days in any time zone; `history_from_unix_ms` says where bucketed history starts |
 | `GET /api/telemetry/pricing`, `POST /api/telemetry/pricing` | per-1M-token prices of every model family (shipped defaults, scheduled changes, custom prices, and the catalog models each covers); post `{"key", "price": {"input", "cached_input", "cache_write", "output"}}` to set a custom price or `"price": null` to restore the default |
 | `POST /api/telemetry/context-capture`, `POST /api/telemetry/context-captures/clear` | toggle full-context capture and set its quota (`{"enabled", "max_records", "max_total_mib"}`), or delete every capture |
+| `GET /api/telemetry/providers` | every provider with readiness (`ready` / `missing_credentials` / `disabled`), driver, default models and credential source (never the key), plus the active provider and optimization policy |
+| `POST /api/telemetry/providers/active` | `{"provider_id"}`: default provider for new sessions (rejects unknown or disabled providers; running sessions keep theirs) |
+| `POST /api/telemetry/providers/test` | `{"provider_id"}`: live probe; `200` with `latency_ms`, `models_discovered`, `endpoint` or `binary`, or `502` with a stable `kind` (`missing_credentials`, `authentication_failed`, `unreachable`, `binary_not_found`, …) and `error` |
+| `POST /api/telemetry/optimization` | `{"mode": "optimized" \| "passthrough"}` or `{"policy": {…}}`: global optimization policy |
+| `POST /api/admin/providers/reload` | re-read `providers.json` / `credentials.json` after an out-of-process edit (`lg provider` calls it) |
 | `POST /api/admin/shutdown` | graceful shutdown for managed background daemons (requires `x-liftgate-shutdown-token`) |
+
+## Providers
+
+Requests run on the provider chosen in this order: an explicit route, the
+provider the caller's session is pinned to, then the active provider
+([guide](providers.md)).
+
+| Selector | Example | Effect |
+| --- | --- | --- |
+| Route prefix | `POST /p/openai/v1/responses` | provider `openai` with its default optimization |
+| Route prefix with mode | `POST /p/anthropic@passthrough/v1/messages` | provider and optimization preset |
+| Mode only | `POST /p/@passthrough/v1/responses` | pinned or active provider, `passthrough` |
+| Header | `x-liftgate-provider: gemini` | same as a route prefix |
+| Header | `x-liftgate-optimization: passthrough` | overrides any route mode |
+
+An unknown provider or malformed spec returns `404`; a disabled provider
+`400` (`provider_disabled`). Upstream `429`s are returned as `429` on the
+requested model; Liftgate never retries on another provider or model.
+`/p/<spec>/v1/models` and `/p/<spec>/v1/codex-models` list that provider's
+models.
 
 ## Authentication
 

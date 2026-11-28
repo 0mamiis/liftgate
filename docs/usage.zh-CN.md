@@ -143,6 +143,23 @@ lg claude-desktop --restore                 # 手动立即执行回滚日志恢�
 - 默认开启全自动免确认模式（Codex 传 `--dangerously-bypass-approvals-and-sandbox`，Claude Code 传 `--dangerously-skip-permissions`）；加 `--no-bypass`（或显式传入权限/沙箱参数）即可保留常规权限确认。
 - 原生子命令与选项无需额外写 `--`：本地管理/查询类子命令（如 `lg cx queue|archive|delete|mcp|plugin|features|-V`、`lg cx resume --help`、`lg cc logs|attach|stop|rm|mcp|plugin|purge|-v`、`lg cc agents --json`）会保持原生子命令位置并直接离线秒开（无需拉起网关）；Liftgate 自身参数（`-m`、`--no-bypass`、`--no-code-mode`、`--code-mode-only` 等）放在原生子命令前或后均可识别。如需完全禁用别名转换并原样透传参数（如查看完整原生帮助 `lg cx -- --help` / `lg cc -- --help`），显式加上 `--` 即可。
 
+## Provider（`lg provider`、`-P`）
+
+所有启动器默认使用默认 Provider；如需为单个会话指定，使用 `-P/--provider <id>[@optimized|passthrough]`
+（可再配合 `--opt <mode>`）。小写 `-p` 始终原样传给 Harness。
+
+```bash
+lg provider                      # 查看 Provider、就绪状态与默认项（★）
+lg provider login openai         # 隐藏输入保存密钥并测试连通
+lg cx -P openai                  # 本次 Codex 会话走 OpenAI
+lg cc -P anthropic@passthrough   # Claude Code 走 Anthropic，上下文原样透传
+lg oc --opt passthrough          # 使用默认 Provider，网关不做改写
+lg provider use anthropic        # 设为新会话的默认 Provider
+```
+
+SDK 通过 `/p/<id>` 形式的 base URL 固定 Provider（如 `http://127.0.0.1:8787/p/openai/v1`）。
+内置 Provider、自定义端点、凭据、路由规则与优化模式详见 [Provider 指南](providers.zh-CN.md)。
+
 ## 上下文窗口与单轮预算
 
 推荐通过 `lg cx` 或 `lg cc` 读取运行中网关的上下文策略。Liftgate 采用纯单轮 `session/prompt` 配合热 ACP 会话复用，由客户端提前触发压缩，不插入任何后台重放或合成预灌回合：
@@ -382,7 +399,7 @@ OpenAI Responses 客户端指向 `http://127.0.0.1:8787/v1`，Anthropic Messages
 
 ## 监控面板
 
-Liftgate 直接在 `http://127.0.0.1:8787/` 提供实时监控面板（Release 二进制已在编译期内置完整面板，也可直接执行 `liftgate ui` 打开）：展示进行中与最近完成的任务（含 Token 与缓存命中率）、每一次工具调用的完整输入输出（CodeMode 脚本高亮、补丁以 Diff 展示，网关本地 0-RTT 应答与预检拒绝也会记录）、各会话的工具目录（客户端工具如何虚拟化挂载到 `lg`、客户端与 Wire 定义对照、上下文构成）、可选的完整上下文捕获、会话池（可手动释放空闲或 MCP 挂起会话，并在线热切换 MCP 原生工具桥接与 `>=300k` 视觉卸载）、实时模型目录以及 `agy` 最近的 stderr 日志。「用量与费用」页按模型 API 价格为每次调用计价（默认取各家官方标准价，可逐个模型修改），并按模型汇总 Token 与费用；可按今天、昨天、近 7 天、近 30 天、任意一天或全部查看，每日柱状图按浏览器所在时区划分日期。面板跟随系统语言显示中文或英文，也可在右上角切换。启用了 `--api-key` 时，`liftgate ui` 会自动携带密钥完成连接；也可通过 `--ui-listen <地址>` 额外监听独立前端端口，或用 `--ui-dir <目录>` 覆盖静态资源目录。
+Liftgate 直接在 `http://127.0.0.1:8787/` 提供实时监控面板（Release 二进制已在编译期内置完整面板，也可直接执行 `liftgate ui` 打开）：展示进行中与最近完成的任务（含 Token 与缓存命中率）、每一次工具调用的完整输入输出（CodeMode 脚本高亮、补丁以 Diff 展示，网关本地 0-RTT 应答与预检拒绝也会记录）、各会话的工具目录（客户端工具如何虚拟化挂载到 `lg`、客户端与 Wire 定义对照、上下文构成）、可选的完整上下文捕获、会话池（可手动释放空闲或 MCP 挂起会话，并在线热切换 MCP 原生工具桥接与 `>=300k` 视觉卸载）、实时模型目录、Provider 管理（就绪状态、连通性测试、默认 Provider 与优化策略）以及 `agy` 最近的 stderr 日志。「用量与费用」页按模型 API 价格为每次调用计价（默认取各家官方标准价，可逐个模型修改），并按模型汇总 Token 与费用；可按今天、昨天、近 7 天、近 30 天、任意一天或全部查看，每日柱状图按浏览器所在时区划分日期，并支持按 Provider 对比。在 `lg top` 中，`p` 键在就绪的 Provider 之间切换默认项，`O` 键在 `optimized` / `passthrough` 之间切换。面板跟随系统语言显示中文或英文，也可在右上角切换。启用了 `--api-key` 时，`liftgate ui` 会自动携带密钥完成连接；也可通过 `--ui-listen <地址>` 额外监听独立前端端口，或用 `--ui-dir <目录>` 覆盖静态资源目录。
 
 ## 参数与环境变量
 

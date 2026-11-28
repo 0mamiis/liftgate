@@ -5,7 +5,7 @@
 <h1 align="center">Liftgate</h1>
 
 <p align="center">
-  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>Lift Antigravity into every agent.</em>
+  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>Lift any model into every agent.</em>
 </p>
 
 <p align="center">
@@ -23,11 +23,15 @@
 > Liftgate is pre-1.0: flags, endpoints and defaults can change without
 > notice. Bug reports and feedback are welcome.
 
-Liftgate puts Google Antigravity behind standard OpenAI Responses and Anthropic
-Messages APIs on your machine. Keep using Codex CLI, Codex App, Claude Code,
-Claude Desktop, OpenCode, Oh My Pi (`omp`), or your own SDK code unchanged —
-Liftgate answers them locally and runs every turn exclusively through the
-official `agy acp` interface.
+Liftgate is a local, harness-aware gateway between your coding agents and the
+models behind them. Keep using Codex CLI, Codex App, Claude Code, Claude
+Desktop, OpenCode, Oh My Pi (`omp`), or your own SDK code unchanged: they talk
+standard OpenAI Responses or Anthropic Messages to Liftgate, and Liftgate runs
+each turn on the provider you pick — Google Antigravity through the official
+`agy acp` interface, the OpenAI, Anthropic and Gemini platform APIs, local
+`codex app-server` / `grok` agents, or any compatible endpoint — while
+reshaping the harness's context for that provider and showing you exactly what
+went over the wire.
 
 Run it from the terminal with **`lg`** / **`liftgate`** (CLI + full-screen TUI +
 embedded Web observability dashboard).
@@ -47,6 +51,20 @@ embedded Web observability dashboard).
 
 Any other harness that speaks either API connects the same way
 ([API](docs/api.md)).
+
+## Runs on
+
+| Provider | How Liftgate reaches it | Pick it with |
+| --- | --- | --- |
+| **Google Antigravity** (default) | official `agy acp` (stdio ACP), warm session pool | `lg agy login` |
+| **OpenAI Platform** | `/v1/responses` | `lg cx -P openai` |
+| **Anthropic Platform** | `/v1/messages`, cache breakpoints aligned | `lg cc -P anthropic` |
+| **Google Gemini API** | `streamGenerateContent` | `lg oc -P gemini` |
+| **Codex App-Server** / **Grok** | official `codex app-server` / `grok agent stdio` | `-P codex-app-server`, `-P grok-acp` |
+| **Anything compatible** (vLLM, LM Studio, proxies) | your endpoint, your key | `lg provider add my-llm --driver openai --endpoint …` |
+
+Any harness runs on any provider, one session at a time, without touching
+global configs ([providers guide](docs/providers.md)).
 
 ## Install
 
@@ -111,6 +129,16 @@ lg omp                                  # launch Oh My Pi (`omp`) in current dir
 lg omp -c                               # continue latest `omp` session (`-r`, `--full-code-mode`, `models`)
 ```
 
+Bring other providers (optional) — keys go to an owner-only vault, never argv:
+
+```bash
+lg provider                             # providers, readiness, the default (★)
+lg provider login openai                # store a key (hidden prompt) and test it
+lg cx -P openai                         # this Codex session on OpenAI; nothing global changes
+lg cc -P anthropic@passthrough          # Claude Code on Anthropic, context forwarded verbatim
+lg provider use anthropic               # default for new sessions (running ones stay put)
+```
+
 Monitor live traffic, hot-switch models, or sync persistent configs from anywhere:
 
 ```bash
@@ -131,16 +159,28 @@ well. Full command reference and SDK examples:
 
 ## What it does
 
-- **Official interface only** — talks to Antigravity only through `agy acp`,
-  the Agent Client Protocol the CLI ships for editors. Login, tokens, quota and
-  TLS stay inside `agy` ([why ACP](docs/architecture.md#why-acp)).
+- **Official interfaces only** — talks to Antigravity only through `agy acp`,
+  the Agent Client Protocol the CLI ships for editors, so login, tokens, quota
+  and TLS stay inside `agy` ([why ACP](docs/architecture.md#why-acp)); other
+  providers are reached through their public APIs with your own keys or their
+  official CLIs.
+- **Any harness on any provider** — pick a provider per session (`-P`), per
+  SDK base URL (`/p/<id>`), or as the default; running sessions stay pinned to
+  the provider they started on, and `429`s are never "fixed" by silently
+  switching providers or models ([providers](docs/providers.md)).
+- **Optimized or verbatim** — by default Liftgate distills bulky harness system
+  prompts, folds oversized tool catalogs behind 0-RTT search and heals Code Mode
+  scripts for the target provider; `passthrough` forwards the harness context
+  untouched so you can compare, and every capture shows raw input → gateway
+  optimization → final upstream wire.
 - **Built-in `agy` setup, proxy & idle auto-update** — install `agy` with
   `lg agy install` (SHA-512 verified), sign in with `lg agy login`, optionally
   force an outbound proxy into `agy` with `lg proxy <port|url>` (default:
   direct, no proxy), and keep `agy` automatically updated while the gateway is
   idle (`lg agy auto-update`).
 - **Two standard APIs** — OpenAI Responses and Anthropic Messages, streamed,
-  with tool calls, thinking, images and token counting ([API](docs/api.md)).
+  with tool calls, thinking, images and token counting, on any upstream
+  ([API](docs/api.md)).
 - **Your agent keeps the tools** — ACP sessions run in an empty directory with
   no host workspace access, so file edits and shell commands stay in Codex,
   Claude Code, OpenCode, or Oh My Pi (`omp`); web search and an SSRF-safe web
@@ -160,10 +200,10 @@ well. Full command reference and SDK examples:
   titles, recaps and Auto Mode classifiers use the fastest
   Flash model without touching your main session ([model routing](docs/architecture.md#model-routing)).
 - **Web & terminal dashboards** — inspect live turns, evict pooled sessions,
-  switch models and tail `agy` logs either in the browser
-  (`http://127.0.0.1:8787/`, in Chinese or English, with per-model and
-  per-day usage and USD cost) or right inside your terminal with `lg top`
-  ([dashboard](docs/usage.md#dashboard)).
+  switch models, providers and optimization, and tail `agy` logs either in the
+  browser (`http://127.0.0.1:8787/`, in Chinese or English, with per-model,
+  per-provider and per-day usage and USD cost) or right inside your terminal
+  with `lg top` ([dashboard](docs/usage.md#dashboard)).
 
 ## How it works
 
@@ -173,15 +213,19 @@ well. Full command reference and SDK examples:
 </picture>
 
 Standard LLM APIs are stateless: every request carries the whole
-conversation. ACP is a stateful editor session. Liftgate keeps one
-`agy acp` process per session, forwards only what is new, and streams ACP
-updates back as OpenAI or Anthropic events. See [architecture](docs/architecture.md).
+conversation. Liftgate normalizes each request once, picks the provider
+(explicit route → session pin → default), reshapes the context for that
+provider, and then either keeps a warm stateful session (`agy acp`,
+`codex app-server`, `grok`) and forwards only what is new, or calls the
+provider's HTTP API and replays the state it needs (response history, thought
+signatures). Every upstream event streams back as OpenAI or Anthropic events.
+See [architecture](docs/architecture.md).
 
 ## Documentation
 
 | | |
 | --- | --- |
-| **Use** | [Usage guide](docs/usage.md) · [Remote gateway](docs/remote.md) · [Codex CLI](docs/usage.md#codex-cli) · [Claude Code](docs/usage.md#claude-code) · [OpenCode](docs/usage.md#opencode) · [Oh My Pi](docs/usage.md#oh-my-pi-omp) · [Dashboard](docs/usage.md#dashboard) · [Flags](docs/usage.md#flags-and-environment) |
+| **Use** | [Usage guide](docs/usage.md) · [Providers](docs/providers.md) · [Remote gateway](docs/remote.md) · [Codex CLI](docs/usage.md#codex-cli) · [Claude Code](docs/usage.md#claude-code) · [OpenCode](docs/usage.md#opencode) · [Oh My Pi](docs/usage.md#oh-my-pi-omp) · [Dashboard](docs/usage.md#dashboard) · [Flags](docs/usage.md#flags-and-environment) |
 | **Reference** | [API](docs/api.md) · [Architecture](docs/architecture.md) |
 | **Project** | [Changelog](CHANGELOG.md) · [Rust standard](docs/2026-11-09-RUST.md) · [AGENTS.md](AGENTS.md) |
 

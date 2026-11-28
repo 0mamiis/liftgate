@@ -4,6 +4,7 @@ import common from "./common";
 import context from "./context";
 import infra from "./infra";
 import overview from "./overview";
+import providers from "./providers";
 import shell from "./shell";
 import tools from "./tools";
 import usage from "./usage";
@@ -19,6 +20,7 @@ const zh = {
   context: context.zh,
   cache: cache.zh,
   infra: infra.zh,
+  providers: providers.zh,
 };
 
 export type Messages = typeof zh;
@@ -33,6 +35,7 @@ const en: Messages = {
   context: context.en,
   cache: cache.en,
   infra: infra.en,
+  providers: providers.en,
 };
 
 export const catalogs: Record<"zh" | "en", Messages> = { zh, en };

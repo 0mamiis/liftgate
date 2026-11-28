@@ -63,14 +63,14 @@ pub enum AuxiliaryTaskKind {
 }
 
 /// Canonical role across OpenAI Responses and Anthropic Messages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CanonicalRole {
     User,
     Assistant,
 }
 
 /// Canonical content item within a normalized conversation message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CanonicalPart {
     Text(String),
     ImageBase64 {
@@ -78,6 +78,13 @@ pub enum CanonicalPart {
         data: String,
     },
     Reasoning(String),
+    SignedThinking {
+        thinking: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
     ToolCall {
         call_id: String,
         name: String,
@@ -97,6 +104,11 @@ impl CanonicalPart {
     pub fn estimated_heap_bytes(&self) -> usize {
         match self {
             Self::Text(s) | Self::Reasoning(s) => s.len(),
+            Self::SignedThinking {
+                thinking,
+                signature,
+            } => thinking.len().saturating_add(signature.len()),
+            Self::RedactedThinking { data } => data.len(),
             Self::ImageBase64 { media_type, data } => media_type.len().saturating_add(data.len()),
             Self::ToolCall {
                 call_id,
@@ -117,7 +129,7 @@ impl CanonicalPart {
 }
 
 /// Single normalized conversation turn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalMessage {
     pub role: CanonicalRole,
     pub parts: Vec<CanonicalPart>,
@@ -139,14 +151,14 @@ impl CanonicalMessage {
 }
 
 /// Kind of client-declared tool.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CanonicalToolKind {
     Function { parameters_json: String },
     Custom { format_json: Option<String> },
 }
 
 /// Normalized client tool definition passed by the harness (e.g. Codex or Claude Code).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalToolSpec {
     pub name: String,
     pub description: Option<String>,
@@ -182,7 +194,7 @@ pub struct MarkdownLinkSpan {
 /// Recording exact protocol slot coordinates ensures outbound prompt distillation transforms only
 /// genuine top-level `instructions`/`system` and `role: "developer" | "system"` items — never
 /// conversational `user` or `assistant` messages that quote literal `<developer_instructions>` text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtocolDeveloperSlotKind {
     /// Primary top-level `instructions` / `system_instructions` slot.
     PrimaryBase,
@@ -197,7 +209,7 @@ pub enum ProtocolDeveloperSlotKind {
 
 /// Coordinates of a protocol-originated developer/system text part within
 /// [`NormalizedTurnRequest::messages`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolDeveloperSlot {
     pub msg_index: usize,
     pub part_index: usize,

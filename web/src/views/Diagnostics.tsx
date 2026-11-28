@@ -1,13 +1,13 @@
 import * as React from "react";
 import { useMemo } from "react";
-import { CircleCheck } from "lucide-react";
+import { CircleCheck, Network } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
-import { Card, Note } from "@/components/ui";
+import { Button, Card, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { formatClock } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 
-export function DiagnosticsView(): React.JSX.Element {
+export function DiagnosticsView({ onOpenProviders }: { onOpenProviders: () => void }): React.JSX.Element {
   const { client, snapshot, apiKey } = useGateway();
   const { m } = useI18n();
   const t = m.infra.diagnostics;
@@ -70,6 +70,12 @@ claude`;
       <Card
         title={t.harness}
         sub={t.harnessSub}
+        actions={
+          <Button size="sm" onClick={onOpenProviders}>
+            <Network />
+            {t.providersLink}
+          </Button>
+        }
       >
         <ul className="m-0 grid list-none grid-cols-2 gap-2 p-0 sm:grid-cols-3 xl:grid-cols-6">
           {launchers.map(([command, target]) => (

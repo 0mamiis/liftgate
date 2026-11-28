@@ -158,6 +158,10 @@ pub enum Commands {
     /// Inspect, install, sign in, update, or run Antigravity CLI (`agy`) with Liftgate's proxy & auto-update policy.
     Agy(AgyArgs),
 
+    /// Manage upstream providers: list, add, log in, switch the default, test, and tune optimization.
+    #[command(visible_aliases = ["pv", "providers"])]
+    Provider(ProviderArgs),
+
     /// View, set (`lg proxy 7890`), or clear (`lg proxy off`) the outbound proxy forced into `agy` (default: none).
     #[command(visible_alias = "px")]
     Proxy(ProxyArgs),
@@ -1134,6 +1138,186 @@ impl Default for UpgradeArgs {
             base_url,
         }
     }
+}
+
+#[derive(Clone, Debug, Args)]
+#[command(after_help = "Examples:
+  lg provider                          List providers, readiness and the active default
+  lg provider login openai             Store an API key (hidden prompt) and test it
+  lg provider use anthropic            Make a provider the default for new sessions
+  lg provider add my-vllm --driver openai --endpoint http://127.0.0.1:8000/v1 -m qwen3-coder
+  lg cx -P openai                      Run one Codex session on a provider (no global change)
+  lg cc -P anthropic@passthrough       ...and forward the harness context verbatim")]
+pub struct ProviderArgs {
+    #[command(subcommand)]
+    pub action: Option<ProviderCommand>,
+
+    /// Emit machine-readable JSON (applies to every subcommand).
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// List providers with readiness, default model, credentials and the active default.
+    #[command(visible_alias = "ls")]
+    List,
+
+    /// Show one provider in detail: capabilities, models, credentials and how to route to it.
+    #[command(visible_alias = "info")]
+    Show(ProviderIdArg),
+
+    /// Register a custom provider or reconfigure a built-in one.
+    #[command(visible_alias = "set")]
+    Add(Box<ProviderAddArgs>),
+
+    /// Store an API key in the owner-only vault (hidden prompt, or stdin when piped) and test it.
+    #[command(visible_alias = "key")]
+    Login(ProviderLoginArgs),
+
+    /// Forget the API key stored for a provider.
+    Logout(ProviderIdArg),
+
+    /// Make a provider the default for sessions started without `--provider`.
+    #[command(visible_alias = "select")]
+    Use(ProviderIdArg),
+
+    /// Allow requests to a provider again.
+    Enable(ProviderIdArg),
+
+    /// Reject requests to a provider (the active provider cannot be disabled).
+    Disable(ProviderIdArg),
+
+    /// Check connectivity: HTTP `/models` reachability, credentials, or stdio binary presence.
+    Test(ProviderTestArgs),
+
+    /// List a provider's models and context windows.
+    Models(ProviderOptionalIdArg),
+
+    /// View or change how much the gateway rewrites harness context (`optimized` / `passthrough`).
+    #[command(visible_alias = "optimization")]
+    Opt(ProviderOptArgs),
+
+    /// Remove a custom provider, or reset a built-in one to defaults, and forget its stored key.
+    #[command(visible_aliases = ["rm", "delete"])]
+    Remove(ProviderIdArg),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderIdArg {
+    /// Provider id (`agy`, `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or a custom id).
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderOptionalIdArg {
+    /// Provider id (defaults to the active provider).
+    pub id: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderAddArgs {
+    /// Provider id slug (built-in `openai`, `anthropic`, `gemini`, `codex-app-server`, `grok-acp`, or a custom id such as `my-vllm`).
+    pub id: String,
+
+    /// Wire driver for custom ids: `openai` (Responses), `anthropic` (Messages), `gemini`, `codex-app-server`, `grok-acp`, or `agy-acp`.
+    #[arg(long)]
+    pub driver: Option<String>,
+
+    /// Friendly display name.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Base URL of an HTTP provider (e.g. `https://api.openai.com/v1` or an OpenAI-compatible server).
+    #[arg(long)]
+    pub endpoint: Option<String>,
+
+    /// Default model for sessions on this provider.
+    #[arg(short = 'm', long)]
+    pub default_model: Option<String>,
+
+    /// Fast model for auxiliary requests (titles, classifiers, web search); empty clears it.
+    #[arg(long)]
+    pub fast_model: Option<String>,
+
+    /// Session title model; empty clears it.
+    #[arg(long)]
+    pub title_model: Option<String>,
+
+    /// Read the API key from this environment variable at request time (e.g. `OPENAI_API_KEY`).
+    #[arg(long, conflicts_with_all = ["api_key_stdin", "clear_auth"])]
+    pub api_key_env: Option<String>,
+
+    /// Read the API key from standard input and store it in the owner-only (`0600`) vault (never argv).
+    #[arg(long, conflicts_with_all = ["api_key_env", "clear_auth"])]
+    pub api_key_stdin: bool,
+
+    /// Send requests without an API key and forget any stored key.
+    #[arg(long, conflicts_with_all = ["api_key_env", "api_key_stdin"])]
+    pub clear_auth: bool,
+
+    /// Outbound proxy for this provider (`http://…`, `socks5://…`, a port such as `7890`, `direct`, or `inherit`).
+    #[arg(long)]
+    pub proxy: Option<String>,
+
+    /// Executable for stdio providers (`agy`, `codex`, `grok`).
+    #[arg(long)]
+    pub bin: Option<PathBuf>,
+
+    /// Optimization preset for this provider (`optimized`, `passthrough`, or `inherit` the global one).
+    #[arg(long)]
+    pub opt: Option<String>,
+
+    /// Also make this provider the default for new sessions.
+    #[arg(long = "use", visible_alias = "activate")]
+    pub make_active: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderLoginArgs {
+    /// Provider id to store a key for.
+    pub id: String,
+
+    /// Bind the key to an environment variable instead of storing it (e.g. `OPENAI_API_KEY`).
+    #[arg(long, value_name = "VAR")]
+    pub env: Option<String>,
+
+    /// Skip the connectivity test after storing the key.
+    #[arg(long)]
+    pub no_test: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderTestArgs {
+    /// Provider id to test (defaults to the active provider).
+    #[arg(conflicts_with = "all")]
+    pub id: Option<String>,
+
+    /// Test every enabled provider.
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ProviderOptArgs {
+    /// Preset to apply (`optimized` or `passthrough`); omit to show the current policy.
+    pub mode: Option<String>,
+
+    /// Distill harness system prompts into compact contracts.
+    #[arg(long, value_name = "BOOL")]
+    pub prompt_distillation: Option<bool>,
+    /// Fold large tool catalogs behind 0-RTT search and namespace hubs.
+    #[arg(long, value_name = "BOOL")]
+    pub tool_virtualization: Option<bool>,
+    /// Heal Code Mode scripts and steer orchestration.
+    #[arg(long, value_name = "BOOL")]
+    pub code_mode: Option<bool>,
+    /// Strip billing headers and terminal noise from prompts and tool output.
+    #[arg(long, value_name = "BOOL")]
+    pub strip_billing: Option<bool>,
+    /// Spill oversized tool output to disk (`true`/`false`; omit to follow the provider's limits).
+    #[arg(long, value_name = "BOOL")]
+    pub spill: Option<bool>,
 }
 
 #[derive(Clone, Debug, Args)]

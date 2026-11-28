@@ -35,6 +35,7 @@ import type {
   ModelPricingEntry,
   ModelUsage,
   PricingResponse,
+  ProviderTelemetrySummary,
   SessionSummary,
   SessionToolCatalog,
   TaskProtocol,
@@ -1172,6 +1173,22 @@ function buildPayload(session: DemoSession, turn: number, taskId: string): FullC
   return {
     task_id: taskId,
     recorded_at_unix_ms: NOW,
+    upstream_wire: {
+      provider_id: "agy",
+      driver: "agy_acp",
+      wire_protocol: "acp_session",
+      optimization_mode: "optimized",
+      isomorphic_wire: false,
+      raw_system_bytes: bytes(HARNESS_PROMPT),
+      forwarded_system_bytes: bytes(DEV_INSTRUCTIONS),
+      raw_tool_count: catalog.tools.length,
+      raw_tool_bytes: catalog.client_tools_bytes,
+      forwarded_tool_count: catalog.wire_tools.length,
+      forwarded_tool_bytes: catalog.wire_budget_bytes,
+      spill_enabled: true,
+      cache_breakpoints_aligned: 0,
+      zero_rtt_continuations: 1,
+    },
     acp_system_append: turn === 1 ? [catalog.bridge_rules_prompt, catalog.orchestrator_contract_prompt].filter(Boolean).join("\n\n") : null,
     tools_delta_xml: null,
     outbound_acp_prompt_blocks: [{ type: "text", bytes: bytes(promptText), text: promptText || session.prompt }],
@@ -1300,6 +1317,15 @@ export function createDemoClient(): GatewayClient {
   let usageSince = 0;
   let visionOffload = false;
   let mcpBridge = true;
+  let activeProvider = "agy";
+  let optPolicy = {
+    prompt_distillation: true,
+    tool_virtualization: true,
+    code_mode_enhancements: true,
+    strip_billing_noise: true,
+    spill_truncation: null as boolean | null,
+  };
+  let optMode: "optimized" | "passthrough" | "custom" = "optimized";
   let closed = new Set<string>();
   let pendingId: string | null = null;
   let pendingDraft: Draft | null = null;
@@ -1625,7 +1651,19 @@ export function createDemoClient(): GatewayClient {
       if (row.cost_usd === null) summary.unpriced_calls += row.calls;
       else summary.cost_usd += row.cost_usd;
     }
-    return { summary, models };
+    const providers = [
+      {
+        provider_id: "agy",
+        calls: summary.calls,
+        auxiliary_calls: 0,
+        tokens: summary.tokens,
+        cost_usd: summary.cost_usd,
+        cache_savings_usd: savings,
+        unpriced_calls: summary.unpriced_calls,
+      },
+    ];
+    summary.by_provider = providers;
+    return { summary, models, providers };
   };
 
   const usageSeries = (bounds: readonly number[]): UsageSeriesResponse => {
@@ -1694,6 +1732,117 @@ export function createDemoClient(): GatewayClient {
     return { revision: priceRevision, currency: "USD", defaults_as_of: "2026-11-27", entries };
   };
 
+  const DEMO_PROVIDERS: ProviderTelemetrySummary[] = [
+    {
+      id: "agy",
+      display_name: "Google Antigravity (agy acp)",
+      driver: "agy_acp",
+      family: "stateful_session",
+      wire_protocol: "acp_session",
+      tool_wire_mode: "acp_loopback_mcp",
+      enabled: true,
+      active: false,
+      status: "ready",
+      auth_configured: true,
+      auth_source: "cli/none",
+      endpoint: null,
+      default_model: "gemini-4-carbon-high",
+      fast_model: "gemini-4-hydrogen-low",
+      title_model: "gemini-4-hydrogen-low",
+      spill_enabled: true,
+    },
+    {
+      id: "openai",
+      display_name: "OpenAI Platform (/v1/responses)",
+      driver: "openai_responses",
+      family: "stateless_http",
+      wire_protocol: "openai_responses",
+      tool_wire_mode: "native_api_tools",
+      enabled: true,
+      active: false,
+      status: "ready",
+      auth_configured: true,
+      auth_source: "stored:vault",
+      endpoint: "https://api.openai.com/v1",
+      default_model: "gpt-6.2-astra",
+      fast_model: "gpt-6-luna",
+      title_model: "gpt-6-luna",
+      spill_enabled: false,
+    },
+    {
+      id: "anthropic",
+      display_name: "Anthropic Platform (/v1/messages)",
+      driver: "anthropic_messages",
+      family: "stateless_http",
+      wire_protocol: "anthropic_messages",
+      tool_wire_mode: "native_api_tools",
+      enabled: true,
+      active: false,
+      status: "ready",
+      auth_configured: true,
+      auth_source: "env:ANTHROPIC_API_KEY",
+      endpoint: "https://api.anthropic.com",
+      default_model: "claude-opus-5-5",
+      fast_model: "claude-haiku-5-5",
+      title_model: "claude-haiku-5-5",
+      spill_enabled: false,
+    },
+    {
+      id: "gemini",
+      display_name: "Google Gemini API (streamGenerateContent)",
+      driver: "google_gemini",
+      family: "stateless_http",
+      wire_protocol: "google_generate_content",
+      tool_wire_mode: "native_api_tools",
+      enabled: true,
+      active: false,
+      status: "missing_credentials",
+      auth_configured: false,
+      auth_source: "env:GEMINI_API_KEY",
+      endpoint: "https://generativelanguage.googleapis.com",
+      default_model: "gemini-4-carbon",
+      fast_model: "gemini-3.5-flash-lite",
+      title_model: "gemini-3.5-flash-lite",
+      spill_enabled: false,
+    },
+    {
+      id: "codex-app-server",
+      display_name: "OpenAI Codex App-Server (stdio)",
+      driver: "codex_app_server",
+      family: "stateful_session",
+      wire_protocol: "app_server_session",
+      tool_wire_mode: "native_api_tools",
+      enabled: true,
+      active: false,
+      status: "ready",
+      auth_configured: true,
+      auth_source: "cli/none",
+      endpoint: null,
+      default_model: "gpt-6.2-astra",
+      fast_model: "gpt-6-luna",
+      title_model: "gpt-6-luna",
+      spill_enabled: false,
+    },
+    {
+      id: "my-vllm",
+      display_name: "Local vLLM (OpenAI-compatible)",
+      driver: "openai_responses",
+      family: "stateless_http",
+      wire_protocol: "openai_responses",
+      tool_wire_mode: "native_api_tools",
+      enabled: false,
+      active: false,
+      status: "disabled",
+      auth_configured: true,
+      auth_source: "cli/none",
+      endpoint: "http://127.0.0.1:8000/v1",
+      default_model: "qwen3-coder",
+      fast_model: null,
+      title_model: null,
+      spill_enabled: false,
+    },
+  ];
+
   const snapshot = (): GatewayTelemetrySnapshot => {
     const all = [...details.values()];
     const active = tasks.filter((t) => t.phase !== "completed");
@@ -1701,6 +1850,10 @@ export function createDemoClient(): GatewayClient {
     return {
       generated_at_unix_ms: Date.now(),
       gateway_version: "0.3.0-demo",
+      active_provider: activeProvider,
+      optimization_mode: optMode,
+      optimization_policy: { ...optPolicy },
+      providers: DEMO_PROVIDERS.map((p) => ({ ...p, active: p.id === activeProvider })),
       vision_offload_enabled: visionOffload,
       mcp_tool_bridge_enabled: mcpBridge,
       acp_process: {
@@ -1887,6 +2040,66 @@ export function createDemoClient(): GatewayClient {
     setMcpToolBridge(enabled: boolean): Promise<void> {
       mcpBridge = enabled;
       return wait(undefined);
+    },
+    setActiveProvider(providerId: string) {
+      activeProvider = providerId;
+      return wait({ ok: true, active_provider: activeProvider });
+    },
+    setOptimizationPolicy(update) {
+      if ("policy" in update) {
+        optPolicy = { ...update.policy, spill_truncation: update.policy.spill_truncation ?? null };
+        const p = optPolicy;
+        const all = p.prompt_distillation && p.tool_virtualization && p.code_mode_enhancements && p.strip_billing_noise;
+        const none = !p.prompt_distillation && !p.tool_virtualization && !p.code_mode_enhancements && !p.strip_billing_noise;
+        optMode =
+          all && (p.spill_truncation ?? null) === null
+            ? "optimized"
+            : none && p.spill_truncation !== true
+              ? "passthrough"
+              : "custom";
+      } else if (update.mode === "passthrough") {
+        optMode = "passthrough";
+        optPolicy = {
+          prompt_distillation: false,
+          tool_virtualization: false,
+          code_mode_enhancements: false,
+          strip_billing_noise: false,
+          spill_truncation: false,
+        };
+      } else {
+        optMode = "optimized";
+        optPolicy = {
+          prompt_distillation: true,
+          tool_virtualization: true,
+          code_mode_enhancements: true,
+          strip_billing_noise: true,
+          spill_truncation: null,
+        };
+      }
+      return wait({ ok: true, optimization_mode: optMode, optimization_policy: { ...optPolicy } });
+    },
+    testProvider(providerId: string) {
+      if (providerId === "gemini") {
+        return wait(
+          {
+            ok: false as const,
+            provider_id: providerId,
+            kind: "missing_credentials",
+            error: "missing credentials for provider `gemini`: set GEMINI_API_KEY or run `lg provider login gemini`",
+          },
+          420,
+        );
+      }
+      return wait(
+        {
+          ok: true as const,
+          provider_id: providerId,
+          driver: providerId === "agy" ? "agy_acp" : "openai_responses",
+          latency_ms: providerId === "agy" ? 38 : 412,
+          models_discovered: providerId === "agy" ? 7 : 31,
+        },
+        420,
+      );
     },
 
     toolCalls: (since?: number): Promise<ToolCallsResponse> =>

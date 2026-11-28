@@ -95,6 +95,7 @@ const zh = {
   diagnostics: {
     stderr: (n: number) => `agy acp stderr · ${n} 行`,
     clean: "stderr 是干净的，没有告警输出。",
+    providersLink: "在其他 Provider 上运行",
     harness: "接入 Harness",
     harnessSub: "lg 启动器只把网关配置注入子进程，退出后还原，不改全局配置。",
     codexDesktop: "Codex 桌面端",
@@ -204,6 +205,7 @@ const en: InfraMessages = {
   diagnostics: {
     stderr: (n) => `agy acp stderr · ${n} lines`,
     clean: "stderr is clean; no warnings.",
+    providersLink: "Run on another provider",
     harness: "Connect a harness",
     harnessSub:
       "lg launchers inject the gateway settings into the child process only and restore everything on exit; global config is never touched.",

@@ -9,14 +9,15 @@ must keep. Start with the [usage guide](usage.md); contributor rules are in
 | Page | Covers |
 | --- | --- |
 | [Usage guide](usage.md) · [中文](usage.zh-CN.md) | running the gateway, launchers, Codex CLI and Claude Code setup, dashboard, flags, troubleshooting |
+| [Providers](providers.md) · [中文](providers.zh-CN.md) | running any harness on Antigravity, OpenAI, Anthropic, Gemini, Codex app-server, Grok or a compatible endpoint: routing, `lg provider`, credentials, optimization modes |
 | [Remote gateway](remote.md) · [中文](remote.zh-CN.md) | running Liftgate on a remote server and connecting local `cx`, `omp`, `cc`, and `oc` via `lg remote` or copy-paste manual configs |
-| [API](api.md) | routes, authentication, OpenAI Responses and Anthropic Messages support, models |
+| [API](api.md) | routes, provider selection (`/p/<spec>`, headers), authentication, OpenAI Responses and Anthropic Messages support, models |
 
 ## Design
 
 | Page | Covers |
 | --- | --- |
-| [Architecture](architecture.md) | why ACP, the request path, session reuse, model routing, process supervision, workspace layout |
+| [Architecture](architecture.md) | why ACP, provider routing, the request path for stateful sessions and HTTP APIs, session reuse, model routing, process supervision, workspace layout |
 | [MCP tool virtualization](mcp-tool-virtualization.md) | `agy acp` Eager tool budget adaptation, namespace action hubs, 0-RTT gateway-local `search_client_tools`, preflight self-healing |
 | [`agy acp` 1.5.18 verification & elastic I/O plan](agy-acp-optimization-plan.md) | empirical `agy acp 1.5.18` protocol benchmarks, budget recalibration, and Bash-first / orchestrator-first read-write design |
 | [Harness readability evolution (中文)](harness-readability-evolution.zh-CN.md) | stage-by-stage system prompt & wire protocol evolution across Codex CLI, Stage-2 comparisons (`Antigravity`, `omp`), Claude Code, Code Mode `~0-RTT` `update_plan`, and gateway streaming/hash optimizations (with animated GIFs) |

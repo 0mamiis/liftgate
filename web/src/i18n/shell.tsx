@@ -14,6 +14,7 @@ const zh = {
     cache: "缓存",
     sessions: "会话池",
     models: "模型",
+    providers: "Provider",
     diagnostics: "诊断与接入",
   },
   capturing: "捕获中",
@@ -35,6 +36,8 @@ const zh = {
   probe: "拨测",
   connection: "连接",
   connectionSettings: "连接设置",
+  providerChip: (id: string, mode: string) => `默认 Provider ${id} · ${mode}，点击管理`,
+  optShort: { optimized: "优化", passthrough: "透传", custom: "自定义" },
   demoNote: (code: React.ReactNode): React.ReactNode => (
     <>演示数据，未连接网关。去掉地址里的 {code} 即连接真实网关。</>
   ),
@@ -82,6 +85,7 @@ const en: ShellMessages = {
     cache: "Cache",
     sessions: "Session pool",
     models: "Models",
+    providers: "Providers",
     diagnostics: "Diagnostics",
   },
   capturing: "On",
@@ -103,6 +107,8 @@ const en: ShellMessages = {
   probe: "Probe",
   connection: "Connection",
   connectionSettings: "Connection settings",
+  providerChip: (id, mode) => `Default provider ${id} · ${mode}; click to manage`,
+  optShort: { optimized: "Optimized", passthrough: "Passthrough", custom: "Custom" },
   demoNote: (code) => <>Demo data; no gateway connected. Remove {code} from the address to connect to a real gateway.</>,
   unreachable: (error, start) => (
     <>

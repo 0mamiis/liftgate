@@ -133,6 +133,80 @@ fn claude_and_codex_forward_native_flags_without_requiring_double_dash() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
+
+    let cx_provider = parse_strs(&["lg", "cx", "-P", "openai", "exec", "cargo check"]);
+    match cx_provider.command {
+        Some(Commands::Codex(c)) => {
+            assert_eq!(c.provider.as_deref(), Some("openai"));
+            assert_eq!(c.passthrough_args, vec!["exec", "cargo check"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // `-p` always belongs to the harness: Codex `--profile`, even when it looks like a provider id.
+    let cx_profile = parse_strs(&["lg", "cx", "-p", "openai"]);
+    match cx_profile.command {
+        Some(Commands::Codex(c)) => {
+            assert_eq!(c.provider, None);
+            assert_eq!(c.passthrough_args, vec!["-p", "openai"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cc_provider_and_prompt =
+        parse_strs(&["lg", "cc", "-P", "anthropic@passthrough", "-p", "openai"]);
+    match cc_provider_and_prompt.command {
+        Some(Commands::Claude(c)) => {
+            assert_eq!(c.provider.as_deref(), Some("anthropic@passthrough"));
+            assert_eq!(c.passthrough_args, vec!["-p", "openai"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let oc_provider_opt = parse_strs(&["lg", "oc", "--provider", "gemini", "--opt", "passthrough"]);
+    match oc_provider_opt.command {
+        Some(Commands::Opencode(c)) => {
+            assert_eq!(c.provider.as_deref(), Some("gemini"));
+            assert_eq!(c.opt.as_deref(), Some("passthrough"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // Oh My Pi / OpenCode keep their native `-p` (print / prompt) flags.
+    let omp_print = parse_strs(&["lg", "omp", "-P", "openai", "-p", "summarize repo"]);
+    match omp_print.command {
+        Some(Commands::Omp(c)) => {
+            assert_eq!(c.provider.as_deref(), Some("openai"));
+            assert_eq!(c.passthrough_args, vec!["-p", "summarize repo"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let pv_add = parse_strs(&[
+        "lg",
+        "pv",
+        "add",
+        "openai",
+        "--api-key-env",
+        "OPENAI_API_KEY",
+        "--use",
+    ]);
+    assert!(matches!(
+        pv_add.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Add(ref add)),
+            ..
+        })) if add.make_active
+    ));
+
+    let pv_login = parse_strs(&["lg", "pv", "login", "anthropic", "--json"]);
+    assert!(matches!(
+        pv_login.command,
+        Some(Commands::Provider(ProviderArgs {
+            action: Some(ProviderCommand::Login(_)),
+            json: true,
+        }))
+    ));
 }
 
 #[test]
