@@ -130,7 +130,9 @@ impl StdioRpcPeer {
             .current_dir(&cfg.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_PAGER", "cat");
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
@@ -272,12 +274,19 @@ impl StdioRpcPeer {
         }
     }
 
-    /// Sends a JSON-RPC 2.0 request and awaits the correlated response.
-    pub async fn request<P: Serialize, R: DeserializeOwned>(
+    /// Returns `true` when the underlying child stdin channel has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Dispatches a JSON-RPC 2.0 request and returns a `'static` response receiver so callers
+    /// can suspend an in-flight request (such as `session/prompt`) across HTTP turns.
+    pub async fn start_request<P: Serialize>(
         &self,
         method: &str,
         params: &P,
-    ) -> Result<R, StatefulRpcError> {
+    ) -> Result<oneshot::Receiver<Result<Value, StatefulRpcError>>, StatefulRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         match self.pending.lock() {
@@ -298,9 +307,26 @@ impl StdioRpcPeer {
         let mut encoded = serde_json::to_vec(&payload)?;
         encoded.push(b'\n');
         if self.tx.send(Bytes::from(encoded)).await.is_err() {
+            match self.pending.lock() {
+                Ok(mut map) => {
+                    map.remove(&id);
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().remove(&id);
+                }
+            }
             return Err(StatefulRpcError::ChannelClosed);
         }
+        Ok(rx)
+    }
 
+    /// Sends a JSON-RPC 2.0 request and awaits the correlated response.
+    pub async fn request<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, StatefulRpcError> {
+        let rx = self.start_request(method, params).await?;
         let raw_val = rx.await.map_err(|_| StatefulRpcError::ChannelClosed)??;
         serde_json::from_value(raw_val).map_err(StatefulRpcError::Json)
     }

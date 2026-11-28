@@ -168,7 +168,8 @@ impl ToolCallOutcome {
     pub fn from_client(raw: &str, is_error: bool) -> Self {
         let (text, sanitized) = readable_output(raw);
         let script_failed = reports_script_failure(&text);
-        let (status, error_kind) = if is_error || script_failed {
+        let patch_failed = reports_apply_patch_failure(&text);
+        let (status, error_kind) = if is_error || script_failed || patch_failed {
             let kind = if script_failed {
                 ToolCallErrorKind::ScriptException
             } else {
@@ -227,6 +228,229 @@ pub fn reports_script_failure(text: &str) -> bool {
         || head
             .get(..head.len().min(400))
             .is_some_and(|prefix| prefix.contains("\nScript error:"))
+}
+
+/// `true` when an `apply_patch` result payload reports verification or parse failure even if the
+/// wire protocol (`custom_tool_call_output` / `function_call_output`) omitted `is_error`.
+#[must_use]
+pub fn reports_apply_patch_failure(text: &str) -> bool {
+    let head = text.trim_start();
+    if head.starts_with("apply_patch verification failed:")
+        || head.starts_with("apply_patch failed:")
+        || head.starts_with("Failed to parse patch")
+        || head.starts_with("Invalid patch")
+    {
+        return true;
+    }
+    if let Some(rest) = head.strip_prefix("Exit code:") {
+        let code_tok = rest.lines().next().unwrap_or_default().trim();
+        if !code_tok.is_empty() && code_tok != "0" {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_LOCAL_PATCH_DIAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn clip_single_diag_line(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.get(..end).unwrap_or_default()
+}
+
+/// Compacts Codex's `apply_patch verification failed: Failed to find expected lines in <path>:\n...`
+/// output so the gateway never echoes tens of kilobytes of the model's own raw patch hunk (or
+/// middle-truncates the failure into `spills/`), and instead pinpoints the exact mismatched line
+/// and surrounding lines from `<path>` when accessible locally.
+#[must_use]
+pub fn diagnose_apply_patch_failure(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    let after_prefix = trimmed
+        .strip_prefix("apply_patch verification failed:")?
+        .trim_start();
+    let first_newline = after_prefix.find('\n')?;
+    let header_line = after_prefix.get(..first_newline)?.trim();
+    let body_raw = after_prefix.get(first_newline + 1..)?.trim_end();
+    let body = body_raw
+        .split_once("\n[Hint:")
+        .map_or(body_raw, |(before_hint, _)| before_hint.trim_end());
+    let path_str = header_line
+        .strip_prefix("Failed to find expected lines in ")
+        .and_then(|s| s.strip_suffix(':'))
+        .map(str::trim)?;
+    let expected_lines: Vec<&str> = body.lines().collect();
+    if expected_lines.is_empty() {
+        return None;
+    }
+
+    let mut out = format!(
+        "apply_patch verification failed: Failed to find expected lines in {path_str} (atomic: no files were modified; expected hunk had {} line(s)).\n",
+        expected_lines.len()
+    );
+
+    if let Some(pinpoint) = pinpoint_local_hunk_mismatch(path_str, &expected_lines) {
+        out.push_str(&pinpoint);
+    } else if expected_lines.len() > 12 {
+        out.push_str("Expected hunk anchor lines (middle omitted to avoid echoing raw patch):\n");
+        for ln in expected_lines.iter().take(5) {
+            out.push_str("  ");
+            out.push_str(clip_single_diag_line(ln, 200));
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "  ... ({} expected line(s) omitted) ...\n",
+            expected_lines.len().saturating_sub(10)
+        ));
+        let tail_start = expected_lines.len().saturating_sub(5);
+        for ln in expected_lines.get(tail_start..).unwrap_or(&[]) {
+            out.push_str("  ");
+            out.push_str(clip_single_diag_line(ln, 200));
+            out.push('\n');
+        }
+    } else {
+        for ln in &expected_lines {
+            out.push_str("  ");
+            out.push_str(clip_single_diag_line(ln, 200));
+            out.push('\n');
+        }
+    }
+
+    out.push_str(
+        "[Hint: Do NOT regenerate a large multi-hunk patch — re-read only the target line range if needed and submit a small surgical `@@` hunk (1-3 exact unchanged context lines) for the mismatched section.]",
+    );
+    Some(out)
+}
+
+fn pinpoint_local_hunk_mismatch(path_str: &str, expected: &[&str]) -> Option<String> {
+    let path = std::path::Path::new(path_str);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_PATCH_DIAG_FILE_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let file_lines: Vec<&str> = content.lines().collect();
+    if file_lines.is_empty() {
+        return None;
+    }
+
+    let exp_len = expected.len();
+    let mut candidate_starts: Vec<usize> = Vec::new();
+    let sample_steps = [
+        0usize,
+        exp_len / 4,
+        exp_len / 2,
+        (exp_len.saturating_mul(3)) / 4,
+        exp_len.saturating_sub(1),
+    ];
+    let mut anchors: Vec<(usize, &str)> = Vec::new();
+    for &base in &sample_steps {
+        for delta in 0..exp_len.min(8) {
+            let idx = (base + delta).min(exp_len.saturating_sub(1));
+            if let Some(&ln) = expected.get(idx) {
+                let t = ln.trim();
+                if t.len() >= 6 && t != "{" && t != "}" && t != "};" {
+                    if !anchors.iter().any(|(i, _)| *i == idx) {
+                        anchors.push((idx, t));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    for &(exp_idx, anchor_trimmed) in &anchors {
+        let mut hits_for_anchor = 0usize;
+        for (f_idx, &f_line) in file_lines.iter().enumerate() {
+            if f_line.trim() == anchor_trimmed {
+                let start = f_idx.saturating_sub(exp_idx);
+                candidate_starts.push(start);
+                hits_for_anchor += 1;
+                if hits_for_anchor >= 24 {
+                    break;
+                }
+            }
+        }
+    }
+    candidate_starts.sort_unstable();
+    candidate_starts.dedup();
+    if candidate_starts.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(usize, usize)> = None;
+    for start in candidate_starts {
+        let mut score = 0usize;
+        for (offset, &exp_ln) in expected.iter().enumerate() {
+            let Some(&act_ln) = file_lines.get(start + offset) else {
+                break;
+            };
+            if act_ln == exp_ln {
+                score += 3;
+            } else if !exp_ln.trim().is_empty() && act_ln.trim() == exp_ln.trim() {
+                score += 2;
+            }
+        }
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((start, score));
+        }
+    }
+
+    let (best_start, best_score) = best?;
+    if best_score < 3 {
+        return None;
+    }
+
+    let mut exact_matches = 0usize;
+    let mut first_diff_offset: Option<usize> = None;
+    for (offset, &exp_ln) in expected.iter().enumerate() {
+        match file_lines.get(best_start + offset) {
+            Some(&act_ln) if act_ln == exp_ln => {
+                exact_matches += 1;
+            }
+            _ => {
+                if first_diff_offset.is_none() {
+                    first_diff_offset = Some(offset);
+                }
+            }
+        }
+    }
+    let diff_off = first_diff_offset.unwrap_or(0);
+    let mismatch_file_line_1 = best_start + diff_off + 1;
+    let window_end_1 = (best_start + exp_len).min(file_lines.len());
+    let exp_mismatch = expected.get(diff_off).copied().unwrap_or("<end of hunk>");
+    let act_mismatch = file_lines
+        .get(best_start + diff_off)
+        .copied()
+        .unwrap_or("<EOF>");
+
+    let mut diag = format!(
+        "Closest match in file: lines {}..={window_end_1} ({exact_matches}/{exp_len} exact lines; first mismatch at hunk line {} / file line {mismatch_file_line_1}):\n  expected (in patch): `{}`\n  actual   (on disk) : `{}`\nActual file lines around line {mismatch_file_line_1}:\n",
+        best_start + 1,
+        diff_off + 1,
+        clip_single_diag_line(exp_mismatch, 220),
+        clip_single_diag_line(act_mismatch, 220),
+    );
+    let snippet_start = (best_start + diff_off).saturating_sub(3);
+    let snippet_end = (best_start + diff_off + 4).min(file_lines.len());
+    for (idx, &ln) in file_lines
+        .get(snippet_start..snippet_end)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let line_no = snippet_start + idx + 1;
+        diag.push_str(&format!(
+            "  {line_no:>5} | {}\n",
+            clip_single_diag_line(ln, 220)
+        ));
+    }
+    Some(diag)
 }
 
 fn looks_like_exception(text: &str) -> bool {

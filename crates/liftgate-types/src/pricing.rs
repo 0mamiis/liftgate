@@ -461,6 +461,13 @@ pub const DEFAULT_PRICING: &[PricingFamily] = &[
         source_url: GEMINI_PRICING_URL,
     },
     PricingFamily {
+        key: "grok-4.7-build-fast",
+        label: "Grok 4.7 Fast",
+        aliases: &["grok-4.7-fast"],
+        schedule: &[from_start(price(0.40, 0.10, 0.40, 1.20))],
+        source_url: XAI_PRICING_URL,
+    },
+    PricingFamily {
         key: "grok-4.7",
         label: "Grok 4.7",
         aliases: &["grok-4.6", "grok-4.5"],

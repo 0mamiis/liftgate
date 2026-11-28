@@ -1555,3 +1555,98 @@ fn elastic_io_contracts_for_codex_and_claude_eliminate_serial_mcp_antipatterns()
     assert!(claude_append.contains("`/rewind`"));
     assert!(!claude_append.contains("parallel `mcp_lg_*` calls"));
 }
+
+#[test]
+fn archival_apply_patch_summarizes_metadata_without_spilling_or_truncating_sibling_reads() {
+    let mut big_patch = String::from("*** Begin Patch\n*** Update File: src/runtime.rs\n@@\n");
+    for i in 0..2_200 {
+        big_patch.push_str(&format!(
+            "-    let old_line_{i} = {i};\n+    let new_line_{i} = {i} + 1;\n"
+        ));
+    }
+    big_patch.push_str("*** End Patch");
+    assert!(big_patch.len() > 90_000);
+
+    let exact_read_output = (1..=120)
+        .map(|i| format!("{i:>4}\t    pub fn exact_target_line_{i}() {{}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let history_messages = vec![
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("Read and update runtime.rs".to_owned())],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            parts: vec![CanonicalPart::ToolCall {
+                call_id: "call_read_1".to_owned(),
+                name: "exec".to_owned(),
+                arguments: "nl -ba src/runtime.rs".to_owned(),
+                is_custom: true,
+            }],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::ToolResult {
+                call_id: "call_read_1".to_owned(),
+                output: exact_read_output.clone(),
+                is_error: false,
+            }],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            parts: vec![CanonicalPart::ToolCall {
+                call_id: "call_patch_1".to_owned(),
+                name: "apply_patch".to_owned(),
+                arguments: big_patch,
+                is_custom: true,
+            }],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::ToolResult {
+                call_id: "call_patch_1".to_owned(),
+                output: "Success. Updated the following files:\nM src/runtime.rs".to_owned(),
+                is_error: false,
+            }],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            parts: vec![CanonicalPart::Text("Updated runtime.rs.".to_owned())],
+        },
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("Continue next step.".to_owned())],
+        },
+    ];
+
+    struct CountingSpill(usize);
+    impl TruncationSpillSink for CountingSpill {
+        fn spill_truncated_content(&mut self, _label: &str, _content: &str) -> Option<String> {
+            self.0 += 1;
+            Some("/tmp/should-not-spill.txt".to_owned())
+        }
+    }
+
+    let mut spill = CountingSpill(0);
+    let blocks =
+        build_acp_prompt_plan_with_spill(&history_messages, "nonce_1", true, None, &mut spill)
+            .expect("plan must succeed");
+    let rendered = blocks
+        .iter()
+        .filter_map(|b| match b {
+            AcpPromptBlock::Text { text } => Some(text.as_str()),
+            AcpPromptBlock::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert_eq!(
+        spill.0, 0,
+        "archival apply_patch summary must prevent spill truncation of both patch and sibling file reads"
+    );
+    assert!(rendered.contains("[Completed Tool Invocation id=call_patch_1 name=apply_patch]: V4A patch [Update src/runtime.rs; 1 hunk(s), +2200/-2200 lines]"));
+    assert!(!rendered.contains("let old_line_500"));
+    assert!(rendered.contains(exact_read_output.trim()));
+}

@@ -1257,31 +1257,98 @@ fn is_conversational_user_message(msg: &CanonicalMessage) -> bool {
     false
 }
 
+fn is_patch_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("apply_patch") || trimmed.eq_ignore_ascii_case("patch")
+}
+
+fn summarize_archival_apply_patch(patch_text: &str) -> String {
+    let mut files: Vec<String> = Vec::new();
+    let mut hunks = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in patch_text.lines() {
+        if let Some(p) = line.strip_prefix("*** Add File: ") {
+            files.push(format!("Add {}", p.trim()));
+        } else if let Some(p) = line.strip_prefix("*** Update File: ") {
+            files.push(format!("Update {}", p.trim()));
+        } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
+            files.push(format!("Delete {}", p.trim()));
+        } else if line.trim_end() == "@@" || line.starts_with("@@ ") {
+            hunks += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    if files.is_empty() {
+        return format!("V4A patch ({} bytes)", patch_text.len());
+    }
+    let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
+    let more = files.len().saturating_sub(shown.len());
+    let files_label = if more > 0 {
+        format!("{} (+{more} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    };
+    format!("V4A patch [{files_label}; {hunks} hunk(s), +{added}/-{removed} lines]")
+}
+
+fn compact_archival_patch_failure_output(trimmed_output: &str) -> Option<String> {
+    let rest = trimmed_output.strip_prefix("apply_patch verification failed:")?;
+    let first_line = rest.lines().next().unwrap_or_default().trim();
+    let expected_lines = rest.lines().skip(1).count();
+    Some(format!(
+        "apply_patch verification failed: {first_line} ({expected_lines} mismatched hunk line(s) omitted in archive)"
+    ))
+}
+
 fn estimate_raw_prompt_bytes(
     history_slice: &[CanonicalMessage],
     active_slice: &[CanonicalMessage],
 ) -> usize {
     let mut total: usize = if history_slice.is_empty() { 0 } else { 256 };
-    for msg in history_slice.iter().chain(active_slice.iter()) {
-        total = total.saturating_add(32);
-        for part in &msg.parts {
-            let part_len = match part {
-                CanonicalPart::Text(t) => t.len(),
-                CanonicalPart::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } => call_id.len() + name.len() + arguments.len() + 96,
-                CanonicalPart::ToolResult {
-                    call_id, output, ..
-                } => call_id.len() + output.len() + 80,
-                CanonicalPart::ImageBase64 { media_type, .. } => media_type.len() + 48,
-                CanonicalPart::Reasoning(_)
-                | CanonicalPart::SignedThinking { .. }
-                | CanonicalPart::RedactedThinking { .. } => 0,
-            };
-            total = total.saturating_add(part_len);
+    for (in_history, slice) in [(true, history_slice), (false, active_slice)] {
+        for msg in slice {
+            total = total.saturating_add(32);
+            for part in &msg.parts {
+                let part_len = match part {
+                    CanonicalPart::Text(t) => t.len(),
+                    CanonicalPart::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                        ..
+                    } => {
+                        let arg_len = if in_history && is_patch_tool_name(name) {
+                            200
+                        } else {
+                            arguments.len()
+                        };
+                        call_id.len() + name.len() + arg_len + 96
+                    }
+                    CanonicalPart::ToolResult {
+                        call_id, output, ..
+                    } => {
+                        let out_len = if in_history
+                            && output
+                                .trim_start()
+                                .starts_with("apply_patch verification failed:")
+                        {
+                            180
+                        } else {
+                            output.len()
+                        };
+                        call_id.len() + out_len + 80
+                    }
+                    CanonicalPart::ImageBase64 { media_type, .. } => media_type.len() + 48,
+                    CanonicalPart::Reasoning(_)
+                    | CanonicalPart::SignedThinking { .. }
+                    | CanonicalPart::RedactedThinking { .. } => 0,
+                };
+                total = total.saturating_add(part_len);
+            }
         }
     }
     total
@@ -1364,7 +1431,9 @@ fn render_parts_into<S: TruncationSpillSink>(
                     // so multi-turn cold replays never prime the model to continue generating fake
                     // tool results after its own closing `</agy_tool_call_...>` tag.
                     let trimmed_args = arguments.trim();
-                    let arg_summary = if trimmed_args.len() > limits.max_tool_call_bytes {
+                    let arg_summary = if is_patch_tool_name(name) {
+                        summarize_archival_apply_patch(trimmed_args)
+                    } else if trimmed_args.len() > limits.max_tool_call_bytes {
                         truncate_middle_utf8_bytes_with_spill(
                             trimmed_args,
                             limits.max_tool_call_bytes,
@@ -1406,7 +1475,11 @@ fn render_parts_into<S: TruncationSpillSink>(
                 let raw_trimmed = cleaned_output.trim();
                 let scrubbed = scrub_terminal_control_noise(raw_trimmed);
                 let trimmed_output = scrubbed.trim();
-                let rendered_output = if trimmed_output.len() > limits.max_tool_result_bytes {
+                let rendered_output = if mode.is_archival
+                    && let Some(compact_err) = compact_archival_patch_failure_output(trimmed_output)
+                {
+                    compact_err
+                } else if trimmed_output.len() > limits.max_tool_result_bytes {
                     let spilled =
                         spill.spill_truncated_content("archival tool output", raw_trimmed);
                     truncate_middle_utf8_bytes_pre_spilled(

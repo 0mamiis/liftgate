@@ -2,7 +2,7 @@
 //! alongside coexisting `<agy_tool_call_{nonce}>` XML tools.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
@@ -141,6 +141,7 @@ pub struct McpSessionHandle {
     slot_id: u64,
     server_config: McpServerConfig,
     catalog: McpSessionCatalog,
+    wire_aliases: HashMap<String, String>,
     routing: RwLock<Arc<McpRoutingTable>>,
     call_rx: tokio::sync::Mutex<mpsc::Receiver<IncomingMcpToolCall>>,
     registry: Arc<SessionRegistryMap>,
@@ -275,7 +276,11 @@ impl McpSessionHandle {
             };
             Arc::clone(&guard)
         };
-        match table.resolve_call(&incoming.mcp_name, &incoming.arguments, active_tools) {
+        let resolved_mcp_name = self
+            .wire_aliases
+            .get(&incoming.mcp_name)
+            .map_or(incoming.mcp_name.as_str(), String::as_str);
+        match table.resolve_call(resolved_mcp_name, &incoming.arguments, active_tools) {
             VirtualizedCallDecision::LocalReply {
                 text,
                 is_error,
@@ -447,6 +452,27 @@ impl LoopbackMcpServer {
     /// an RAII [`McpSessionHandle`] whose `Drop` unregisters the endpoint.
     #[must_use]
     pub fn register_session(&self, mut catalog: McpSessionCatalog) -> Arc<McpSessionHandle> {
+        self.register_session_internal(catalog.wire_tools.clone(), HashMap::new(), &mut catalog)
+    }
+
+    /// Registers a session whose `tools/list` names collapse `__` runs into single `_` so strict
+    /// `server__tool` MCP clients (`grok-build` `qualify_mcp_tool_name`) admit every hub and MCP tool.
+    #[must_use]
+    pub fn register_session_single_underscore_safe(
+        &self,
+        mut catalog: McpSessionCatalog,
+    ) -> Arc<McpSessionHandle> {
+        let (safe_wire_tools, wire_aliases) =
+            build_single_underscore_wire_tools(&catalog.wire_tools);
+        self.register_session_internal(safe_wire_tools, wire_aliases, &mut catalog)
+    }
+
+    fn register_session_internal(
+        &self,
+        wire_tools: Arc<[McpWireTool]>,
+        wire_aliases: HashMap<String, String>,
+        catalog: &mut McpSessionCatalog,
+    ) -> Arc<McpSessionHandle> {
         let routing = RwLock::new(Arc::clone(&catalog.routing_table));
         catalog.routing_table = Arc::new(McpRoutingTable::default());
         let slot_id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
@@ -460,7 +486,7 @@ impl LoopbackMcpServer {
         let (call_tx, call_rx) = mpsc::channel(self.channel_capacity.get().clamp(8, 64));
         let registered = Arc::new(RegisteredMcpSession {
             secret_hex,
-            wire_tools: Arc::clone(&catalog.wire_tools),
+            wire_tools,
             call_tx,
         });
         {
@@ -478,6 +504,7 @@ impl LoopbackMcpServer {
             name: LOOPBACK_MCP_SERVER_NAME.to_owned(),
             transport_type: Some("http".to_owned()),
             url: Some(url),
+            headers: Some(Vec::new()),
             command: None,
             args: Vec::new(),
         };
@@ -485,12 +512,85 @@ impl LoopbackMcpServer {
         Arc::new(McpSessionHandle {
             slot_id,
             server_config,
-            catalog,
+            catalog: catalog.clone(),
+            wire_aliases,
             routing,
             call_rx: tokio::sync::Mutex::new(call_rx),
             registry: Arc::clone(&self.registry),
             bridge_rules: OnceLock::new(),
         })
+    }
+}
+
+fn build_single_underscore_wire_tools(
+    orig: &Arc<[McpWireTool]>,
+) -> (Arc<[McpWireTool]>, HashMap<String, String>) {
+    if !orig
+        .iter()
+        .any(|t| t.name.contains("__") || t.name.len() > 64)
+    {
+        return (Arc::clone(orig), HashMap::new());
+    }
+    let mut used: HashSet<String> = HashSet::with_capacity(orig.len());
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut rewritten: Vec<McpWireTool> = Vec::with_capacity(orig.len());
+    for tool in orig.iter() {
+        let candidate = collapse_mcp_wire_name(&tool.name, &mut used);
+        if candidate != tool.name {
+            aliases.insert(candidate.clone(), tool.name.clone());
+        }
+        rewritten.push(McpWireTool {
+            name: candidate,
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+        });
+    }
+    (Arc::from(rewritten), aliases)
+}
+
+fn collapse_mcp_wire_name(raw: &str, used: &mut HashSet<String>) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '-' {
+            ch
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            if !prev_underscore {
+                collapsed.push('_');
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+            collapsed.push(mapped);
+        }
+    }
+    if collapsed.is_empty()
+        || !collapsed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        collapsed.insert(0, '_');
+    }
+    if collapsed.len() > 56 {
+        collapsed.truncate(56);
+        while collapsed.ends_with('_') && collapsed.len() > 1 {
+            collapsed.pop();
+        }
+    }
+    if used.insert(collapsed.clone()) {
+        return collapsed;
+    }
+    let mut seq = 2u32;
+    loop {
+        let candidate = format!("{collapsed}_{seq}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
     }
 }
 
@@ -845,5 +945,61 @@ mod tests {
         let handle = srv.register_session(cat);
         assert!(handle.has_virtualized_dispatch());
         assert!(handle.estimated_retained_bytes() >= desc.len() + params.len());
+    }
+
+    #[tokio::test]
+    async fn single_underscore_safe_session_collapses_double_underscores_and_resolves_hub_aliases()
+    {
+        let srv = LoopbackMcpServer::bind(
+            NonZeroUsize::new(1024 * 1024).expect("nonzero"),
+            NonZeroUsize::new(16).expect("nonzero"),
+        )
+        .await
+        .expect("bind loopback MCP server");
+        let mut tools = Vec::new();
+        for i in 0..60 {
+            tools.push(CanonicalToolSpec {
+                name: format!("mcp__codex_tui__action_{i}"),
+                description: Some(format!("TUI action {i}")),
+                kind: CanonicalToolKind::Function {
+                    parameters_json: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#.to_owned(),
+                },
+            });
+        }
+        let cat = partition_tools_for_mcp(&tools, &mut NoopSpillSink);
+        assert!(cat.wire_tools.iter().any(|wt| wt.name.contains("__")));
+
+        let handle = srv.register_session_single_underscore_safe(cat);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let resolved = handle.resolve_incoming_call(
+            IncomingMcpToolCall {
+                mcp_name: "ns_codex_tui".to_owned(),
+                arguments: json!({
+                    "action": "action_0",
+                    "args": { "id": "thr_1" }
+                }),
+                reply_tx,
+            },
+            &tools,
+        );
+        match resolved {
+            ResolvedMcpIncoming::ForwardToClient {
+                client_name,
+                arguments,
+                ..
+            } => {
+                assert_eq!(client_name, "mcp__codex_tui__action_0");
+                assert_eq!(arguments, r#"{"id":"thr_1"}"#);
+            }
+            other => panic!(
+                "expected ForwardToClient, got variant {}",
+                match other {
+                    ResolvedMcpIncoming::ImmediateLocalReply { .. } => "ImmediateLocalReply",
+                    ResolvedMcpIncoming::GatewayWebFetch { .. } => "GatewayWebFetch",
+                    ResolvedMcpIncoming::ReadContextSpill { .. } => "ReadContextSpill",
+                    ResolvedMcpIncoming::ForwardToClient { .. } => "ForwardToClient",
+                }
+            ),
+        }
     }
 }

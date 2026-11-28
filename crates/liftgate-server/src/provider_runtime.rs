@@ -14,10 +14,16 @@ use liftgate_provider_http::{
 };
 use liftgate_provider_stateful::{
     adapters::{
-        DynamicToolDisposition, StatefulClientToolSpec, StatefulDialect, StatefulInputImage,
-        StatefulStreamEvent, StatefulTurnInput, run_turn_on_spawned_peer_with_handler,
+        DialectTurnOutcome, DynamicToolDisposition, ResumedToolOutput, StatefulClientToolSpec,
+        StatefulDialect, StatefulInputImage, StatefulStreamEvent, StatefulTurnInput,
+        execute_session_turn_step, is_grok_cli_program, resume_suspended_session_step,
+        start_dialect_session_with_auth,
     },
-    stdio_rpc::{StatefulRpcError, StdioSpawnConfig},
+    pool::{
+        PooledDialectSession, StatefulCheckout, StatefulSessionPool, hash_conversation_prefix,
+        hash_system_instructions, hash_tool_specs,
+    },
+    stdio_rpc::{StatefulRpcError, StdioRpcPeer, StdioSpawnConfig},
 };
 use liftgate_tool_virtualizer::{
     LocalReplyKind, McpSessionCatalog, McpSessionOptions, ProtocolHint, VirtualizationTargetMode,
@@ -36,13 +42,12 @@ use liftgate_types::{
     provider::{
         ApiKeySource, OptimizationMode, OptimizationPolicy, PromptCacheSemantics,
         ProviderCapabilities, ProviderDriverKind, ProviderId, ProviderProfileConfig,
-        ProviderRegistryConfig, build_native_api_bridge_rules, parse_route_provider_spec,
+        ProviderRegistryConfig, build_codex_app_server_bridge_rules, build_grok_acp_bridge_rules,
+        build_native_api_bridge_rules, parse_route_provider_spec,
     },
     session_key::{
-        McpBridgePromptSpec, NoopSpillSink, WebToolBridgeConfig,
-        build_session_system_append_for_mcp_with_spill_sink, format_conversation_hash_hex,
-        hash_conversation_state, is_code_mode_orchestrator_tool, scrub_terminal_control_noise,
-        strip_billing_noise,
+        NoopSpillSink, WebToolBridgeConfig, format_conversation_hash_hex, hash_conversation_state,
+        is_code_mode_orchestrator_tool, scrub_terminal_control_noise, strip_billing_noise,
     },
     telemetry::{
         LowCacheRoutingStrategy, ProviderTelemetrySummary, TaskProtocol, ToolCallErrorKind,
@@ -51,7 +56,7 @@ use liftgate_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -71,33 +76,346 @@ pub const HEADER_PROVIDER_ID: &str = "x-liftgate-provider";
 pub const HEADER_OPTIMIZATION_MODE: &str = "x-liftgate-optimization";
 const MAX_LOCAL_CONTINUATION_STEPS: usize = 8;
 const MAX_CACHED_CONTINUATIONS: usize = 256;
+const MAX_PERSISTED_CONTINUATIONS: usize = 64;
+const MAX_PERSISTED_CONTINUATIONS_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PERSISTED_IMAGE_BASE64_BYTES: usize = 256 * 1024;
 const MAX_CACHED_THOUGHT_SIGNATURES: usize = 2_048;
+const MAX_SESSION_AFFINITY_ENTRIES: usize = 2_048;
+const SESSION_AFFINITY_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
-#[derive(Clone, Debug)]
+/// Persisted `(ProviderId, OptimizationPolicy)` binding for an active caller session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SessionAffinityEntry {
+    key: String,
+    provider_id: ProviderId,
+    optimization: OptimizationPolicy,
+    updated_at_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredSessionAffinityFile {
+    #[serde(default)]
+    entries: Vec<SessionAffinityEntry>,
+}
+
+/// Bounded LRU mapping caller-owned session identifiers (`session-id`, `thread-id`,
+/// `prompt_cache_key`, Claude Code `metadata.user_id`, `previous_response_id`, and
+/// `(User_1, Assistant_1)` conversation anchors) to the provider selected when that
+/// user session started, so changing `active_provider` never hijacks in-flight sessions.
+#[derive(Default)]
+struct SessionProviderAffinityCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, SessionAffinityEntry>,
+    disk_path: Option<PathBuf>,
+}
+
+impl SessionProviderAffinityCache {
+    fn load_from_path(path: PathBuf) -> Self {
+        let mut cache = Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            disk_path: Some(path.clone()),
+        };
+        let now = unix_now_secs();
+        if let Some(stored) = read_json_file::<StoredSessionAffinityFile>(&path) {
+            for entry in stored.entries {
+                if entry.key.is_empty()
+                    || now.saturating_sub(entry.updated_at_secs) > SESSION_AFFINITY_TTL_SECS
+                {
+                    continue;
+                }
+                cache.insert_in_memory(entry, true);
+            }
+        }
+        cache
+    }
+
+    fn lookup(&mut self, keys: &[String]) -> Option<(ProviderId, OptimizationPolicy)> {
+        let now = unix_now_secs();
+        for key in keys {
+            let expired = self
+                .entries
+                .get(key)
+                .is_some_and(|e| now.saturating_sub(e.updated_at_secs) > SESSION_AFFINITY_TTL_SECS);
+            if expired {
+                self.entries.remove(key);
+                self.order.retain(|k| k != key);
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.updated_at_secs = now;
+                let out = (entry.provider_id.clone(), entry.optimization.clone());
+                self.order.retain(|k| k != key);
+                self.order.push_back(key.clone());
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    fn bind_keys(
+        &mut self,
+        keys: &[String],
+        provider_id: &ProviderId,
+        optimization: &OptimizationPolicy,
+        overwrite_existing: bool,
+    ) -> Option<(PathBuf, StoredSessionAffinityFile)> {
+        let now = unix_now_secs();
+        let mut mutated = false;
+        for key in keys {
+            if key.is_empty() || key.len() > 320 {
+                continue;
+            }
+            if !overwrite_existing && self.entries.contains_key(key) {
+                if let Some(existing) = self.entries.get_mut(key) {
+                    existing.updated_at_secs = now;
+                }
+                continue;
+            }
+            let changed = self.entries.get(key).is_none_or(|prev| {
+                &prev.provider_id != provider_id || &prev.optimization != optimization
+            });
+            self.insert_in_memory(
+                SessionAffinityEntry {
+                    key: key.clone(),
+                    provider_id: provider_id.clone(),
+                    optimization: optimization.clone(),
+                    updated_at_secs: now,
+                },
+                overwrite_existing,
+            );
+            if changed {
+                mutated = true;
+            }
+        }
+        if !mutated {
+            return None;
+        }
+        let path = self.disk_path.clone()?;
+        let mut snapshot = Vec::with_capacity(self.order.len());
+        for key in &self.order {
+            if let Some(entry) = self.entries.get(key) {
+                snapshot.push(entry.clone());
+            }
+        }
+        Some((path, StoredSessionAffinityFile { entries: snapshot }))
+    }
+
+    fn insert_in_memory(&mut self, entry: SessionAffinityEntry, overwrite_existing: bool) {
+        if self.entries.contains_key(&entry.key) {
+            if !overwrite_existing {
+                return;
+            }
+            self.order.retain(|k| k != &entry.key);
+        } else if self.entries.len() >= MAX_SESSION_AFFINITY_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(entry.key.clone());
+        self.entries.insert(entry.key.clone(), entry);
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredResponseContinuation {
     messages: Vec<CanonicalMessage>,
+    #[serde(default)]
     developer_slots: Vec<ProtocolDeveloperSlot>,
+    #[serde(default)]
     client_tools: Vec<CanonicalToolSpec>,
+    #[serde(default)]
     detected_harness: Option<DetectedHarness>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedContinuationRecord {
+    response_id: String,
+    entry: StoredResponseContinuation,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredContinuationsFile {
+    #[serde(default)]
+    entries: Vec<PersistedContinuationRecord>,
+}
+
+fn scrub_continuation_for_disk(entry: &StoredResponseContinuation) -> StoredResponseContinuation {
+    let messages = entry
+        .messages
+        .iter()
+        .map(|msg| CanonicalMessage {
+            role: msg.role,
+            parts: msg
+                .parts
+                .iter()
+                .map(|part| match part {
+                    CanonicalPart::ImageBase64 { media_type, data }
+                        if data.len() > MAX_PERSISTED_IMAGE_BASE64_BYTES =>
+                    {
+                        CanonicalPart::Text(format!(
+                            "[omitted persisted image ({media_type}, {} bytes)]",
+                            data.len()
+                        ))
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    StoredResponseContinuation {
+        messages,
+        developer_slots: entry.developer_slots.clone(),
+        client_tools: entry.client_tools.clone(),
+        detected_harness: entry.detected_harness,
+    }
+}
+
+fn estimate_continuation_disk_bytes(entry: &StoredResponseContinuation) -> usize {
+    let msg_bytes: usize = entry
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .map(|p| match p {
+            CanonicalPart::Text(t) | CanonicalPart::Reasoning(t) => t.len(),
+            CanonicalPart::SignedThinking {
+                thinking,
+                signature,
+            } => thinking.len().saturating_add(signature.len()),
+            CanonicalPart::RedactedThinking { data } => data.len(),
+            CanonicalPart::ImageBase64 { media_type, data } => {
+                media_type.len().saturating_add(data.len())
+            }
+            CanonicalPart::ToolCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => call_id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(arguments.len()),
+            CanonicalPart::ToolResult {
+                call_id, output, ..
+            } => call_id.len().saturating_add(output.len()),
+        })
+        .sum();
+    let slot_bytes: usize = entry
+        .developer_slots
+        .iter()
+        .map(ProtocolDeveloperSlot::estimated_heap_bytes)
+        .sum();
+    msg_bytes.saturating_add(slot_bytes).saturating_add(256)
+}
+
+fn is_self_contained_continuation_fallback(req: &NormalizedTurnRequest) -> bool {
+    let mut has_assistant_turn = false;
+    let mut assistant_call_stems = std::collections::HashSet::new();
+    for msg in &req.messages {
+        if msg.role == CanonicalRole::Assistant {
+            has_assistant_turn = true;
+            for part in &msg.parts {
+                if let CanonicalPart::ToolCall { call_id, .. } = part {
+                    assistant_call_stems.insert(normalize_tool_call_stem(call_id).to_owned());
+                }
+            }
+        }
+    }
+    if !has_assistant_turn {
+        return false;
+    }
+    for msg in &req.messages {
+        for part in &msg.parts {
+            if let CanonicalPart::ToolResult { call_id, .. } = part
+                && !assistant_call_stems.contains(normalize_tool_call_stem(call_id))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Default)]
 struct ResponseContinuationCache {
     order: VecDeque<String>,
     by_id: HashMap<String, StoredResponseContinuation>,
+    persist_path: Option<PathBuf>,
 }
 
 impl ResponseContinuationCache {
-    fn insert(&mut self, response_id: String, entry: StoredResponseContinuation) {
-        if !self.by_id.contains_key(&response_id) {
-            if self.order.len() >= MAX_CACHED_CONTINUATIONS
-                && let Some(evicted) = self.order.pop_front()
-            {
-                self.by_id.remove(&evicted);
+    fn load_from_path(path: PathBuf) -> Self {
+        let mut cache = Self {
+            order: VecDeque::new(),
+            by_id: HashMap::new(),
+            persist_path: Some(path.clone()),
+        };
+        if let Some(stored) = read_json_file::<StoredContinuationsFile>(&path) {
+            for rec in stored.entries {
+                if rec.response_id.is_empty() {
+                    continue;
+                }
+                cache.order.retain(|existing| existing != &rec.response_id);
+                if cache.order.len() >= MAX_CACHED_CONTINUATIONS
+                    && let Some(evicted) = cache.order.pop_front()
+                {
+                    cache.by_id.remove(&evicted);
+                }
+                cache.order.push_back(rec.response_id.clone());
+                cache.by_id.insert(rec.response_id, rec.entry);
             }
-            self.order.push_back(response_id.clone());
         }
+        cache
+    }
+
+    fn insert(&mut self, response_id: String, entry: StoredResponseContinuation) {
+        if self.by_id.contains_key(&response_id) {
+            self.order.retain(|existing| existing != &response_id);
+        } else if self.order.len() >= MAX_CACHED_CONTINUATIONS
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.by_id.remove(&evicted);
+        }
+        self.order.push_back(response_id.clone());
         self.by_id.insert(response_id, entry);
+        self.persist_best_effort();
+    }
+
+    fn persist_best_effort(&self) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        let mut kept_rev = Vec::with_capacity(self.order.len().min(MAX_PERSISTED_CONTINUATIONS));
+        let mut total_bytes = 0usize;
+        for resp_id in self.order.iter().rev() {
+            if kept_rev.len() >= MAX_PERSISTED_CONTINUATIONS {
+                break;
+            }
+            let Some(entry) = self.by_id.get(resp_id) else {
+                continue;
+            };
+            let scrubbed = scrub_continuation_for_disk(entry);
+            let est = estimate_continuation_disk_bytes(&scrubbed).saturating_add(resp_id.len());
+            if !kept_rev.is_empty()
+                && total_bytes.saturating_add(est) > MAX_PERSISTED_CONTINUATIONS_BYTES
+            {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(est);
+            kept_rev.push(PersistedContinuationRecord {
+                response_id: resp_id.clone(),
+                entry: scrubbed,
+            });
+        }
+        kept_rev.reverse();
+        let snapshot = StoredContinuationsFile { entries: kept_rev };
+        let _ = write_json_private(path, &snapshot);
     }
 
     fn get(&self, response_id: &str) -> Option<StoredResponseContinuation> {
@@ -240,8 +558,10 @@ pub struct ResolvedRequestProvider {
 pub struct ProviderRuntimeRegistry {
     inner: RwLock<RegistryInner>,
     continuations: Mutex<ResponseContinuationCache>,
+    session_affinity: Mutex<SessionProviderAffinityCache>,
     thought_signatures: Mutex<ThoughtSignatureCache>,
     anthropic_thinking: Mutex<AnthropicThinkingCache>,
+    stateful_pool: StatefulSessionPool,
 }
 
 impl std::fmt::Debug for ProviderRuntimeRegistry {
@@ -269,8 +589,10 @@ impl ProviderRuntimeRegistry {
                 default_proxy,
             }),
             continuations: Mutex::new(ResponseContinuationCache::default()),
+            session_affinity: Mutex::new(SessionProviderAffinityCache::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+            stateful_pool: StatefulSessionPool::default(),
         }
     }
 
@@ -283,6 +605,8 @@ impl ProviderRuntimeRegistry {
     ) -> Self {
         let providers_path = state_dir.join("providers.json");
         let credentials_path = state_dir.join("credentials.json");
+        let continuations_path = state_dir.join("continuations.json");
+        let session_affinity_path = state_dir.join("session-affinity.json");
         let mut cfg = read_json_file::<ProviderRegistryConfig>(&providers_path)
             .unwrap_or_default()
             .normalized();
@@ -303,42 +627,74 @@ impl ProviderRuntimeRegistry {
                 credentials_path: Some(credentials_path),
                 default_proxy,
             }),
-            continuations: Mutex::new(ResponseContinuationCache::default()),
+            continuations: Mutex::new(ResponseContinuationCache::load_from_path(
+                continuations_path,
+            )),
+            session_affinity: Mutex::new(SessionProviderAffinityCache::load_from_path(
+                session_affinity_path,
+            )),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
+            stateful_pool: StatefulSessionPool::default(),
         }
     }
 
-    fn restore_continuation_into_request(&self, req: &mut NormalizedTurnRequest) {
+    #[must_use]
+    pub const fn stateful_pool(&self) -> &StatefulSessionPool {
+        &self.stateful_pool
+    }
+
+    fn restore_continuation_into_request(
+        &self,
+        req: &mut NormalizedTurnRequest,
+    ) -> Result<(), GatewayError> {
         if req.auxiliary_task.is_some() {
-            return;
+            return Ok(());
         }
-        let Some(prev_id) = req.previous_response_id.as_deref() else {
-            return;
+        let Some(prev_id) = req
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
         };
         let prior_opt = match self.continuations.lock() {
             Ok(guard) => guard.get(prev_id),
             Err(poisoned) => poisoned.into_inner().get(prev_id),
         };
         let Some(prior) = prior_opt else {
-            return;
-        };
-        let has_prior_base_dev = !prior.developer_slots.is_empty()
-            || prior.messages.iter().any(|m| {
-                m.parts.iter().any(|p| {
-                    matches!(p, CanonicalPart::Text(t) if t.contains("<developer_instructions>"))
-                })
+            if is_self_contained_continuation_fallback(req) {
+                return Ok(());
+            }
+            return Err(GatewayError::PreviousResponseNotFound {
+                response_id: prev_id.to_owned(),
             });
-        if has_prior_base_dev {
-            req.system_instructions = None;
+        };
+        let already_has_full_history = is_self_contained_continuation_fallback(req)
+            && req.messages.iter().any(|m| {
+                m.role == CanonicalRole::User
+                    && m.parts.iter().any(|p| matches!(p, CanonicalPart::Text(_)))
+            });
+        if !already_has_full_history {
+            let has_prior_base_dev = !prior.developer_slots.is_empty()
+                || prior.messages.iter().any(|m| {
+                    m.parts.iter().any(|p| {
+                        matches!(p, CanonicalPart::Text(t) if t.contains("<developer_instructions>"))
+                    })
+                });
+            if has_prior_base_dev {
+                req.system_instructions = None;
+            }
+            req.prepend_history_with_slots(prior.messages, prior.developer_slots);
         }
-        req.prepend_history_with_slots(prior.messages, prior.developer_slots);
         if req.client_tools.is_empty() && !prior.client_tools.is_empty() {
             req.client_tools = prior.client_tools;
         }
         if req.detected_harness.is_none() {
             req.detected_harness = prior.detected_harness;
         }
+        Ok(())
     }
 
     fn save_continuation(&self, response_id: String, entry: StoredResponseContinuation) {
@@ -538,6 +894,21 @@ impl ProviderRuntimeRegistry {
         uri_path: &str,
         headers: &HeaderMap,
     ) -> Result<ResolvedRequestProvider, GatewayError> {
+        let (resolved, _) = self.resolve_for_turn_request(uri_path, headers, &[], None, None)?;
+        Ok(resolved)
+    }
+
+    /// Resolves the target provider and optimization policy for an incoming turn request,
+    /// honoring explicit `/p/<spec>` or `x-liftgate-provider` overrides first, then any
+    /// pinned caller-session affinity across all supported harnesses, and finally `active_provider`.
+    pub fn resolve_for_turn_request(
+        &self,
+        uri_path: &str,
+        headers: &HeaderMap,
+        body_session_keys: &[String],
+        previous_response_id: Option<&str>,
+        conv_anchor: Option<&str>,
+    ) -> Result<(ResolvedRequestProvider, bool), GatewayError> {
         let url_spec = extract_url_provider_spec(uri_path);
         let header_prov = headers
             .get(HEADER_PROVIDER_ID)
@@ -550,17 +921,42 @@ impl ProviderRuntimeRegistry {
             .and_then(OptimizationPolicy::from_slug);
 
         let guard = self.read_guard();
-        let (target_id, route_opt) = if let Some(spec) = url_spec {
-            parse_route_provider_spec(spec).ok_or_else(|| GatewayError::NotFound {
-                resource: format!("provider:{spec}"),
-            })?
+        let (target_id, route_opt, is_explicit_override) = if let Some(spec) = url_spec {
+            let (id, opt) =
+                parse_route_provider_spec(spec).ok_or_else(|| GatewayError::NotFound {
+                    resource: format!("provider:{spec}"),
+                })?;
+            (id, opt, true)
         } else if let Some(hp) = header_prov {
             let id = ProviderId::try_new(hp).map_err(|_| GatewayError::NotFound {
                 resource: format!("provider:{hp}"),
             })?;
-            (id, None)
+            (id, None, true)
         } else {
-            (guard.config.active_provider.clone(), None)
+            let lookup_keys = collect_all_session_lookup_keys(
+                headers,
+                body_session_keys,
+                previous_response_id,
+                conv_anchor,
+            );
+            let pinned = if lookup_keys.is_empty() {
+                None
+            } else {
+                match self.session_affinity.lock() {
+                    Ok(mut aff) => aff.lookup(&lookup_keys),
+                    Err(poisoned) => poisoned.into_inner().lookup(&lookup_keys),
+                }
+            };
+            if let Some((pinned_id, pinned_opt)) = pinned
+                && guard
+                    .config
+                    .get(&pinned_id)
+                    .is_some_and(|prof| prof.enabled)
+            {
+                (pinned_id, Some(pinned_opt), false)
+            } else {
+                (guard.config.active_provider.clone(), None, false)
+            }
         };
 
         let profile =
@@ -577,8 +973,8 @@ impl ProviderRuntimeRegistry {
             });
         }
 
-        let optimization = route_opt
-            .or(header_opt)
+        let optimization = header_opt
+            .or(route_opt)
             .or_else(|| profile.optimization.clone())
             .unwrap_or_else(|| guard.config.optimization.clone());
         let capabilities = profile.capabilities();
@@ -592,13 +988,46 @@ impl ProviderRuntimeRegistry {
                 .or_else(|| guard.default_proxy.clone())
         };
 
-        Ok(ResolvedRequestProvider {
-            profile,
-            capabilities,
-            optimization,
-            api_key,
-            effective_proxy,
-        })
+        Ok((
+            ResolvedRequestProvider {
+                profile,
+                capabilities,
+                optimization,
+                api_key,
+                effective_proxy,
+            },
+            is_explicit_override,
+        ))
+    }
+
+    /// Binds caller session keys to `resolved` so subsequent turns in the same user session
+    /// remain routed to this provider even if `active_provider` is changed globally.
+    pub fn record_session_affinity(
+        &self,
+        keys: &[String],
+        resolved: &ResolvedRequestProvider,
+        overwrite_existing: bool,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let to_write = match self.session_affinity.lock() {
+            Ok(mut aff) => aff.bind_keys(
+                keys,
+                &resolved.profile.id,
+                &resolved.optimization,
+                overwrite_existing,
+            ),
+            Err(poisoned) => poisoned.into_inner().bind_keys(
+                keys,
+                &resolved.profile.id,
+                &resolved.optimization,
+                overwrite_existing,
+            ),
+        };
+        if let Some((path, snapshot)) = to_write {
+            let _ = write_json_private(&path, &snapshot);
+        }
     }
 
     /// Returns `(default_model, available_models)` for `target_id`.
@@ -909,13 +1338,79 @@ pub async fn execute_provider_aware_turn<B: AcpBackend>(
     cfg: &GatewayRuntimeConfig,
     resolved: ResolvedRequestProvider,
     protocol: TaskProtocol,
+    req: NormalizedTurnRequest,
+    response_id: String,
+) -> Result<ActiveTurnStream, GatewayError> {
+    execute_provider_aware_turn_with_affinity(
+        backend,
+        pool,
+        telemetry,
+        cfg,
+        resolved,
+        protocol,
+        req,
+        response_id,
+        &HeaderMap::new(),
+        &[],
+        None,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "top-level turn entrypoint binds per-session provider affinity before dispatching to the selected driver"
+)]
+pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
+    backend: Arc<B>,
+    pool: Arc<SessionPool>,
+    telemetry: &Arc<TelemetryHub>,
+    cfg: &GatewayRuntimeConfig,
+    resolved: ResolvedRequestProvider,
+    protocol: TaskProtocol,
     mut req: NormalizedTurnRequest,
     response_id: String,
+    req_headers: &HeaderMap,
+    body_session_keys: &[String],
+    conv_anchor: Option<&str>,
+    is_explicit_override: bool,
 ) -> Result<ActiveTurnStream, GatewayError> {
     if !resolved.optimization.prompt_distillation {
         req.allow_prompt_distillation = false;
     }
-    match resolved.profile.driver {
+
+    let mut client_keys = collect_all_session_lookup_keys(
+        req_headers,
+        body_session_keys,
+        req.previous_response_id.as_deref(),
+        conv_anchor,
+    );
+    let has_explicit_client_id = !client_keys.is_empty();
+    if matches!(protocol, TaskProtocol::OpenaiResponses) && !response_id.trim().is_empty() {
+        client_keys.push(format!("resp:{}", response_id.trim()));
+    }
+    if !client_keys.is_empty() {
+        telemetry.provider_registry().record_session_affinity(
+            &client_keys,
+            &resolved,
+            is_explicit_override,
+        );
+    }
+
+    // For stateless multi-turn harnesses that send neither session headers nor metadata IDs
+    // (e.g. Claude Desktop), capture `(User_1, Assistant_1)` at the end of Turn 1 so Turn 2+
+    // stays deterministically pinned to this session's provider.
+    let turn1_anchor_seed =
+        if !has_explicit_client_id && conv_anchor.is_none() && req.auxiliary_task.is_none() {
+            first_conversational_user_message(&req.messages)
+                .cloned()
+                .map(|u0| (req.detected_harness, u0, resolved.clone()))
+        } else {
+            None
+        };
+
+    let mut turn_stream = match resolved.profile.driver {
         ProviderDriverKind::AgyAcp => {
             execute_normalized_turn_with_provider(
                 backend,
@@ -938,6 +1433,234 @@ pub async fn execute_provider_aware_turn<B: AcpBackend>(
         ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp => {
             execute_stateful_dialect_turn(telemetry, cfg, resolved, protocol, req, response_id)
         }
+    }?;
+
+    if let Some((harness, first_user, pinned_resolved)) = turn1_anchor_seed {
+        let mut inner_rx = std::mem::replace(&mut turn_stream.rx, {
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        });
+        let (proxy_tx, proxy_rx) = mpsc::channel(cfg.limits.channel_capacity().get());
+        turn_stream.rx = proxy_rx;
+        let telemetry_ref = Arc::clone(telemetry);
+        tokio::spawn(async move {
+            let mut acc_text = String::new();
+            let mut acc_thought = String::new();
+            let mut acc_calls: Vec<CanonicalPart> = Vec::new();
+            while let Some(ev) = inner_rx.recv().await {
+                match &ev {
+                    TurnEvent::TextDelta(d) => acc_text.push_str(d),
+                    TurnEvent::ThoughtDelta(d) => acc_thought.push_str(d),
+                    TurnEvent::ClientToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                        is_custom,
+                    } => {
+                        acc_calls.push(CanonicalPart::ToolCall {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            is_custom: *is_custom,
+                        });
+                    }
+                    TurnEvent::Completed { .. } => {
+                        let mut parts = Vec::new();
+                        if !acc_thought.is_empty() {
+                            parts.push(CanonicalPart::Reasoning(std::mem::take(&mut acc_thought)));
+                        }
+                        if !acc_text.is_empty() {
+                            parts.push(CanonicalPart::Text(std::mem::take(&mut acc_text)));
+                        }
+                        parts.extend(std::mem::take(&mut acc_calls));
+                        if !parts.is_empty()
+                            && let Some(anchor) = compute_conversation_anchor_from_pair(
+                                harness,
+                                &first_user,
+                                &CanonicalMessage {
+                                    role: CanonicalRole::Assistant,
+                                    parts,
+                                },
+                            )
+                        {
+                            telemetry_ref.provider_registry().record_session_affinity(
+                                &[anchor],
+                                &pinned_resolved,
+                                is_explicit_override,
+                            );
+                        }
+                    }
+                    TurnEvent::ThoughtSignature(_)
+                    | TurnEvent::RedactedThinking(_)
+                    | TurnEvent::WebSearch { .. }
+                    | TurnEvent::WebFetchStart { .. }
+                    | TurnEvent::WebFetchComplete { .. }
+                    | TurnEvent::CommentaryBoundary
+                    | TurnEvent::ClientToolCallStart { .. }
+                    | TurnEvent::ClientToolCallDelta { .. }
+                    | TurnEvent::Failed(_) => {}
+                }
+                if proxy_tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    Ok(turn_stream)
+}
+
+/// Extracts ordered session/thread keys from HTTP request headers across Codex CLI/App,
+/// Claude Code, OpenCode, Oh My Pi (`omp`), and custom API clients.
+#[must_use]
+pub fn extract_header_session_keys(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for (hdr, prefix) in [
+        ("x-liftgate-session-id", "sess:id:"),
+        ("x-liftgate-session", "sess:id:"),
+        ("x-codex-parent-thread-id", "sess:thread:"),
+    ] {
+        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            push_sanitized_affinity_key(&mut out, prefix, val);
+        }
+    }
+    if let Some(raw_meta) = headers
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.to_str().ok())
+        && raw_meta.len() <= 16_384
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_meta)
+    {
+        for (field, prefix) in [
+            ("parent_thread_id", "sess:thread:"),
+            ("thread_id", "sess:thread:"),
+            ("session_id", "sess:id:"),
+        ] {
+            if let Some(s) = map.get(field).and_then(Value::as_str) {
+                push_sanitized_affinity_key(&mut out, prefix, s);
+            }
+        }
+    }
+    for (hdr, prefix) in [
+        ("thread-id", "sess:thread:"),
+        ("thread_id", "sess:thread:"),
+        ("session-id", "sess:id:"),
+        ("session_id", "sess:id:"),
+        ("x-opencode-session", "sess:id:"),
+        ("x-opencode-session-id", "sess:id:"),
+        ("x-omp-session", "sess:id:"),
+        ("x-omp-session-id", "sess:id:"),
+        ("x-claude-session-id", "sess:id:"),
+        ("x-session-id", "sess:id:"),
+        ("conversation-id", "sess:id:"),
+        ("conversation_id", "sess:id:"),
+        ("x-conversation-id", "sess:id:"),
+    ] {
+        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            push_sanitized_affinity_key(&mut out, prefix, val);
+        }
+    }
+    out
+}
+
+/// Computes a deterministic `(User_1, Assistant_1)` conversation anchor key when `messages`
+/// contains at least one prior assistant turn, binding headerless multi-turn clients (such as
+/// Claude Desktop) to their initial provider without colliding across distinct new chats.
+#[must_use]
+pub fn compute_conversation_anchor_key(
+    harness: Option<liftgate_types::harness_prompt::DetectedHarness>,
+    messages: &[CanonicalMessage],
+) -> Option<String> {
+    let (u0_idx, first_user) = messages
+        .iter()
+        .enumerate()
+        .find(|(_, m)| is_conversational_anchor_user_message(m))?;
+    let first_assistant = messages
+        .get(u0_idx + 1..)?
+        .iter()
+        .find(|m| m.role == CanonicalRole::Assistant && !m.parts.is_empty())?;
+    compute_conversation_anchor_from_pair(harness, first_user, first_assistant)
+}
+
+fn compute_conversation_anchor_from_pair(
+    harness: Option<liftgate_types::harness_prompt::DetectedHarness>,
+    first_user: &CanonicalMessage,
+    first_assistant: &CanonicalMessage,
+) -> Option<String> {
+    let harness_tag = match harness {
+        Some(liftgate_types::harness_prompt::DetectedHarness::Codex) => "anchor-codex",
+        Some(liftgate_types::harness_prompt::DetectedHarness::ClaudeCode) => "anchor-claude",
+        Some(liftgate_types::harness_prompt::DetectedHarness::OpenCode) => "anchor-opencode",
+        Some(liftgate_types::harness_prompt::DetectedHarness::Omp) => "anchor-omp",
+        Some(liftgate_types::harness_prompt::DetectedHarness::Generic) | None => "anchor-generic",
+    };
+    let tag_model = ModelId::try_new(harness_tag).ok()?;
+    let pair = [first_user.clone(), first_assistant.clone()];
+    let digest = liftgate_types::session_key::hash_dialogue_state(&tag_model, &pair);
+    Some(format!(
+        "conv:{}",
+        liftgate_types::session_key::format_conversation_hash_hex(&digest)
+    ))
+}
+
+fn first_conversational_user_message(messages: &[CanonicalMessage]) -> Option<&CanonicalMessage> {
+    messages
+        .iter()
+        .find(|m| is_conversational_anchor_user_message(m))
+}
+
+fn is_conversational_anchor_user_message(msg: &CanonicalMessage) -> bool {
+    if msg.role != CanonicalRole::User {
+        return false;
+    }
+    msg.parts.iter().any(|p| match p {
+        CanonicalPart::Text(t) => {
+            let trimmed = t.trim();
+            !trimmed.is_empty() && extract_pure_developer_block(trimmed).is_none()
+        }
+        CanonicalPart::ImageBase64 { .. } => true,
+        CanonicalPart::Reasoning(_)
+        | CanonicalPart::SignedThinking { .. }
+        | CanonicalPart::RedactedThinking { .. }
+        | CanonicalPart::ToolCall { .. }
+        | CanonicalPart::ToolResult { .. } => false,
+    })
+}
+
+fn collect_all_session_lookup_keys(
+    headers: &HeaderMap,
+    body_session_keys: &[String],
+    previous_response_id: Option<&str>,
+    conv_anchor: Option<&str>,
+) -> Vec<String> {
+    let mut out = extract_header_session_keys(headers);
+    for k in body_session_keys {
+        if !out.contains(k) {
+            out.push(k.clone());
+        }
+    }
+    if let Some(prev) = previous_response_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_sanitized_affinity_key(&mut out, "resp:", prev);
+    }
+    if let Some(anchor) = conv_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        let owned = anchor.to_owned();
+        if !out.contains(&owned) {
+            out.push(owned);
+        }
+    }
+    out
+}
+
+fn push_sanitized_affinity_key(out: &mut Vec<String>, prefix: &str, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return;
+    }
+    let key = format!("{prefix}{trimmed}");
+    if !out.contains(&key) {
+        out.push(key);
     }
 }
 
@@ -1082,10 +1805,13 @@ fn split_system_and_conversation_messages(
                     } else {
                         output.clone()
                     };
+                    let patch_failed = crate::tool_calls::reports_apply_patch_failure(&cleaned);
+                    let final_output = crate::tool_calls::diagnose_apply_patch_failure(&cleaned)
+                        .unwrap_or(cleaned);
                     kept_parts.push(CanonicalPart::ToolResult {
                         call_id: call_id.clone(),
-                        output: cleaned,
-                        is_error: *is_error,
+                        output: final_output,
+                        is_error: *is_error || patch_failed,
                     });
                 }
                 other => kept_parts.push(other.clone()),
@@ -1277,7 +2003,7 @@ async fn execute_stateless_http_turn(
     }
     telemetry
         .provider_registry()
-        .restore_continuation_into_request(&mut req);
+        .restore_continuation_into_request(&mut req)?;
     req.materialize_system_instructions();
 
     let endpoint = resolved
@@ -2052,7 +2778,7 @@ async fn execute_stateless_http_turn(
             });
         }
 
-        if req.auxiliary_task.is_none() {
+        if req.auxiliary_task.is_none() && req.retain_response_history {
             if !final_assistant_parts.is_empty() {
                 accumulated_messages.push(CanonicalMessage {
                     role: CanonicalRole::Assistant,
@@ -2172,7 +2898,7 @@ fn execute_stateful_dialect_turn(
     }
     telemetry
         .provider_registry()
-        .restore_continuation_into_request(&mut req);
+        .restore_continuation_into_request(&mut req)?;
     req.materialize_system_instructions();
 
     let dialect = match resolved.profile.driver {
@@ -2205,11 +2931,23 @@ fn execute_stateful_dialect_turn(
                     .unwrap_or("codex"),
             )
         });
-    let args = if resolved.profile.command_args.is_empty() {
-        dialect.default_args()
+    let mut args = if resolved.profile.command_args.is_empty() {
+        dialect.default_args_for_program(&program, req.enable_native_web_search)
     } else {
         resolved.profile.command_args.clone()
     };
+    if resolved.profile.command_args.is_empty()
+        && matches!(dialect, StatefulDialect::CodexAppServer)
+        && resolved
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+    {
+        // Store explicit provider API keys strictly in child memory (`AuthCredentialsStoreMode::Ephemeral`),
+        // never mutating the caller's `~/.codex/auth.json` or OS keyring.
+        args.push("-c".to_owned());
+        args.push("cli_auth_credentials_store=\"ephemeral\"".to_owned());
+    }
 
     let resolved_model = resolve_non_agy_model(&resolved.profile, &req);
     let requested_label = req
@@ -2246,62 +2984,26 @@ fn execute_stateful_dialect_turn(
         resolved.optimization.strip_billing_noise,
     );
 
-    let mut prompt_buf = String::with_capacity(1024);
-    let mut turn_images: Vec<StatefulInputImage> = Vec::new();
-    for m in &conv_msgs {
-        let tag = match m.role {
-            CanonicalRole::User => "user",
-            CanonicalRole::Assistant => "assistant",
-        };
-        for p in &m.parts {
-            match p {
-                CanonicalPart::Text(t) => {
-                    prompt_buf.push_str(&format!("<{tag}>\n{t}\n</{tag}>\n"));
-                }
-                CanonicalPart::Reasoning(r) | CanonicalPart::SignedThinking { thinking: r, .. } => {
-                    prompt_buf.push_str(&format!(
-                        "<{tag}>\n<thinking>\n{r}\n</thinking>\n</{tag}>\n"
-                    ));
-                }
-                CanonicalPart::RedactedThinking { .. } => {}
-                CanonicalPart::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } => {
-                    prompt_buf.push_str(&format!(
-                        "<assistant>\n<tool_call id=\"{call_id}\" name=\"{name}\">\n{arguments}\n</tool_call>\n</assistant>\n"
-                    ));
-                }
-                CanonicalPart::ToolResult {
-                    call_id,
-                    output,
-                    is_error,
-                } => {
-                    prompt_buf.push_str(&format!(
-                        "<user>\n<tool_result call_id=\"{call_id}\" is_error=\"{is_error}\">\n{output}\n</tool_result>\n</user>\n"
-                    ));
-                }
-                CanonicalPart::ImageBase64 { media_type, data } => {
-                    let img_idx = turn_images.len() + 1;
-                    turn_images.push(StatefulInputImage {
-                        media_type: media_type.clone(),
-                        data: data.clone(),
-                    });
-                    prompt_buf.push_str(&format!(
-                        "<{tag}>[image #{img_idx}: {media_type}]</{tag}>\n"
-                    ));
-                }
-            }
-        }
-    }
+    let (full_prompt_text, full_turn_images) = format_stateful_prompt_slice(&conv_msgs);
 
     let mut env = Vec::new();
-    if let Some(ref k) = resolved.api_key
-        && let Some(env_name) = resolved.profile.driver.default_api_key_env()
-    {
-        env.push((env_name.to_owned(), k.clone()));
+    if let Some(ref k) = resolved.api_key {
+        if let Some(env_name) = resolved.profile.driver.default_api_key_env() {
+            env.push((env_name.to_owned(), k.clone()));
+        } else if matches!(resolved.profile.driver, ProviderDriverKind::CodexAppServer) {
+            env.push(("OPENAI_API_KEY".to_owned(), k.clone()));
+            env.push(("CODEX_API_KEY".to_owned(), k.clone()));
+        }
+    }
+    if matches!(resolved.profile.driver, ProviderDriverKind::CodexAppServer) {
+        let upstream_base = resolved
+            .profile
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://api.openai.com/v1");
+        env.push(("OPENAI_BASE_URL".to_owned(), upstream_base.to_owned()));
     }
     if let Some(ref p) = resolved.effective_proxy {
         env.push(("HTTPS_PROXY".to_owned(), p.as_str().to_owned()));
@@ -2327,12 +3029,12 @@ fn execute_stateful_dialect_turn(
         && cfg.mcp_server.is_some();
 
     let mut noop_spill = NoopSpillSink;
-    let mut mcp_session_handle: Option<Arc<McpSessionHandle>> = None;
+    let mut fresh_mcp_catalog: Option<McpSessionCatalog> = None;
     let mut dynamic_catalog: Option<McpSessionCatalog> = None;
-    let mut mcp_servers = Vec::new();
     let mut dynamic_tools = Vec::new();
+    let mut bridge_rules_for_mcp: Option<String> = None;
 
-    if use_loopback_mcp && let Some(ref mcp_srv) = cfg.mcp_server {
+    if use_loopback_mcp {
         let catalog = partition_tools_with_config(
             proto_hint,
             &req.client_tools,
@@ -2349,27 +3051,19 @@ fn execute_stateful_dialect_turn(
             &mut noop_spill,
         );
         if !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough) {
-            let (append_str, _) = build_session_system_append_for_mcp_with_spill_sink(
-                None,
-                McpBridgePromptSpec {
-                    bridged_tools: &catalog.bridged_pairs,
-                    virtualized_hubs: &catalog.virtualized_hubs,
-                    has_virtualized_dispatch: catalog.has_virtualized_dispatch,
-                    has_gateway_web_fetch: catalog.has_gateway_web_fetch,
-                    has_context_spill_reader: catalog.has_context_spill_reader,
-                    orchestrator: catalog.orchestrator_contract(),
-                },
-                WebToolBridgeConfig::default(),
-                "stateful",
-                &mut noop_spill,
+            let rules = build_grok_acp_bridge_rules(
+                "lg",
+                catalog.orchestrator_contract(),
+                &catalog.virtualized_hubs,
+                catalog.has_virtualized_dispatch,
+                catalog.has_gateway_web_fetch,
             );
-            if !append_str.trim().is_empty() {
-                sys_blocks.push(append_str);
+            if !rules.trim().is_empty() {
+                bridge_rules_for_mcp = Some(rules.clone());
+                sys_blocks.push(rules);
             }
         }
-        let handle = mcp_srv.register_session(catalog);
-        mcp_servers.push(handle.server_config().clone());
-        mcp_session_handle = Some(handle);
+        fresh_mcp_catalog = Some(catalog);
     } else if !req.client_tools.is_empty() {
         if resolved.optimization.tool_virtualization || resolved.optimization.code_mode_enhancements
         {
@@ -2388,14 +3082,32 @@ fn execute_stateful_dialect_turn(
                 },
                 &mut noop_spill,
             );
-            if let Some(rules) = build_native_api_bridge_rules(
-                &resolved.capabilities,
-                cat.orchestrator_contract(),
-                &cat.virtualized_hubs,
-                cat.has_virtualized_dispatch,
-                cat.has_gateway_web_fetch,
-            ) {
-                sys_blocks.push(rules);
+            if !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough) {
+                match dialect {
+                    StatefulDialect::CodexAppServer => {
+                        let rules = build_codex_app_server_bridge_rules(
+                            &resolved.capabilities,
+                            cat.orchestrator_contract(),
+                            &cat.virtualized_hubs,
+                            cat.has_virtualized_dispatch,
+                            cat.has_gateway_web_fetch,
+                        );
+                        if !rules.trim().is_empty() {
+                            sys_blocks.push(rules);
+                        }
+                    }
+                    StatefulDialect::GrokAcp => {
+                        if let Some(rules) = build_native_api_bridge_rules(
+                            &resolved.capabilities,
+                            cat.orchestrator_contract(),
+                            &cat.virtualized_hubs,
+                            cat.has_virtualized_dispatch,
+                            cat.has_gateway_web_fetch,
+                        ) {
+                            sys_blocks.push(rules);
+                        }
+                    }
+                }
             }
             dynamic_tools = cat
                 .wire_tools
@@ -2442,13 +3154,13 @@ fn execute_stateful_dialect_turn(
         }
     }
 
-    let forwarded_tool_count = if let Some(ref h) = mcp_session_handle {
-        h.catalog().wire_tools.len()
+    let forwarded_tool_count = if let Some(ref c) = fresh_mcp_catalog {
+        c.wire_tools.len()
     } else {
         dynamic_tools.len()
     };
-    let forwarded_tool_bytes = if let Some(ref h) = mcp_session_handle {
-        h.catalog().wire_tool_bytes
+    let forwarded_tool_bytes = if let Some(ref c) = fresh_mcp_catalog {
+        c.wire_tool_bytes
     } else {
         dynamic_tools.iter().fold(0usize, |acc, t| {
             acc.saturating_add(t.name.len())
@@ -2456,33 +3168,51 @@ fn execute_stateful_dialect_turn(
                 .saturating_add(t.input_schema.to_string().len())
         })
     };
-    let harness_id = mcp_session_handle
+    let harness_id = fresh_mcp_catalog
         .as_ref()
-        .map(|h| h.catalog().profile_id)
+        .map(|c| c.profile_id)
         .or_else(|| dynamic_catalog.as_ref().map(|c| c.profile_id))
         .or_else(|| detected_harness.map(|h| h.id()))
         .unwrap_or("generic");
-    let orch_mode = mcp_session_handle
+    let orch_mode = fresh_mcp_catalog
         .as_ref()
-        .and_then(|h| h.catalog().orchestrator_contract().map(|o| o.mode_id()))
+        .and_then(|c| c.orchestrator_contract().map(|o| o.mode_id()))
         .or_else(|| {
             dynamic_catalog
                 .as_ref()
                 .and_then(|c| c.orchestrator_contract().map(|o| o.mode_id()))
         });
-    task_guard.set_tool_context(harness_id, orch_mode, 1);
 
-    let turn_input = StatefulTurnInput {
-        dialect,
-        model: resolved_model.as_str().to_owned(),
-        effort: req.reasoning_effort,
-        system_instructions: (!sys_blocks.is_empty()).then(|| sys_blocks.join("\n\n")),
-        prompt_text: prompt_buf,
-        images: turn_images,
-        cwd: spawn_cfg.cwd.clone(),
-        mcp_servers,
-        dynamic_tools,
+    let joined_system_instructions = (!sys_blocks.is_empty()).then(|| sys_blocks.join("\n\n"));
+    let system_fp = hash_system_instructions(joined_system_instructions.as_deref());
+    let tools_fp = hash_tool_specs(&dynamic_tools, forwarded_tool_count);
+    let checkout = if req.auxiliary_task.is_some() {
+        StatefulCheckout::ColdNew
+    } else {
+        telemetry.provider_registry().stateful_pool().checkout(
+            &provider_id_str,
+            dialect,
+            req.previous_response_id.as_deref(),
+            &conv_msgs,
+            system_fp,
+            tools_fp,
+        )
     };
+    let (initial_label, initial_reused, initial_turn_idx) = match &checkout {
+        StatefulCheckout::ResumedSuspended { session, .. }
+        | StatefulCheckout::WarmIdle { session, .. } => (
+            session.session_label.clone(),
+            true,
+            session.turn_count.saturating_add(1),
+        ),
+        StatefulCheckout::ColdNew => (sess_label.clone(), false, 1u64),
+    };
+    task_guard.bind_session(&initial_label, initial_reused, resolved_model.as_str());
+    task_guard.set_tool_context(harness_id, orch_mode, initial_turn_idx);
+
+    let mcp_server_for_worker = cfg.mcp_server.clone();
+    let enable_native_web_search = req.enable_native_web_search;
+    let is_grok_native = is_grok_cli_program(&spawn_cfg.program);
 
     let cap = cfg.limits.channel_capacity().get();
     let (events_tx, events_rx) = mpsc::channel::<TurnEvent>(cap);
@@ -2505,6 +3235,14 @@ fn execute_stateful_dialect_turn(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         let (st_tx, mut st_rx) =
             mpsc::channel::<Result<StatefulStreamEvent, StatefulRpcError>>(128);
+        let (mcp_suspend_tx, mcp_suspend_rx) = watch::channel(false);
+        let (mcp_gen_tx, mut mcp_gen_rx) = watch::channel(0u64);
+        let shared_mcp_handle: Arc<Mutex<Option<Arc<McpSessionHandle>>>> =
+            Arc::new(Mutex::new(None));
+        let shared_mcp_for_run = Arc::clone(&shared_mcp_handle);
+        let any_client_event_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let any_emitted_for_run = Arc::clone(&any_client_event_emitted);
+
         let dyn_cat_for_peer = dynamic_catalog.clone();
         let tools_for_peer = req.client_tools.clone();
         let allowed_for_peer = req.web_fetch_allowed_domains.clone();
@@ -2517,88 +3255,110 @@ fn execute_stateful_dialect_turn(
         let dyn_searches_c = Arc::clone(&dyn_searches);
         let dyn_heals_c = Arc::clone(&dyn_heals);
         let dyn_fetches_c = Arc::clone(&dyn_fetches);
+        let conv_msgs_for_run = conv_msgs.clone();
+        let provider_id_for_run = provider_id_str.clone();
+        let model_str_for_run = resolved_model_worker.as_str().to_owned();
+        let effort_for_run = req.reasoning_effort;
+        let custom_names_for_run = custom_tool_names.clone();
+
         let run_fut = async {
             let st_tx = st_tx;
+            let mut on_tool_call = |wire_name: String, args_val: Value| {
+                let dyn_cat = dyn_cat_for_peer.clone();
+                let tools = tools_for_peer.clone();
+                let allowed = allowed_for_peer.clone();
+                let blocked = blocked_for_peer.clone();
+                let proxy = proxy_for_peer.clone();
+                let spill = spill_for_peer.clone();
+                let searches = Arc::clone(&dyn_searches_c);
+                let heals = Arc::clone(&dyn_heals_c);
+                let fetches = Arc::clone(&dyn_fetches_c);
+                async move {
+                    if let Some(ref cat) = dyn_cat {
+                        match cat
+                            .routing_table
+                            .resolve_call(&wire_name, &args_val, &tools)
+                        {
+                            VirtualizedCallDecision::LocalReply {
+                                text,
+                                is_error,
+                                kind,
+                            } => {
+                                match kind {
+                                    LocalReplyKind::Search => {
+                                        searches.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    LocalReplyKind::PreflightError
+                                    | LocalReplyKind::DisabledTool => {
+                                        heals.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    LocalReplyKind::SpillRead => {}
+                                }
+                                return DynamicToolDisposition::LocalReply { text, is_error };
+                            }
+                            VirtualizedCallDecision::GatewayWebFetch { url, pattern } => {
+                                fetches.fetch_add(1, Ordering::Relaxed);
+                                let outcome = fetch_url_sanitized_with_options_and_pattern(
+                                    &url,
+                                    &allowed,
+                                    &blocked,
+                                    proxy.as_ref(),
+                                    spill.as_deref(),
+                                    pattern.as_deref(),
+                                )
+                                .await;
+                                let (text, is_error) = match outcome {
+                                    WebFetchOutcome::Success { content, .. } => (content, false),
+                                    WebFetchOutcome::Error {
+                                        error_code,
+                                        message,
+                                        ..
+                                    } => (format!("[{error_code}] {message}"), true),
+                                };
+                                return DynamicToolDisposition::LocalReply { text, is_error };
+                            }
+                            VirtualizedCallDecision::ReadContextSpill { path, .. } => {
+                                return DynamicToolDisposition::LocalReply {
+                                    text: format!("Spill file `{path}` unavailable."),
+                                    is_error: true,
+                                };
+                            }
+                            VirtualizedCallDecision::ForwardToClient { .. } => {}
+                        }
+                    }
+                    DynamicToolDisposition::SuspendToClient
+                }
+            };
+
             tokio::time::timeout_at(
                 deadline,
-                run_turn_on_spawned_peer_with_handler(
+                drive_stateful_session_step(
+                    checkout,
                     &spawn_cfg,
-                    &turn_input,
+                    dialect,
+                    &provider_id_for_run,
+                    &model_str_for_run,
+                    effort_for_run,
+                    joined_system_instructions.as_deref(),
+                    system_fp,
+                    tools_fp,
+                    &dynamic_tools,
+                    &custom_names_for_run,
+                    &conv_msgs_for_run,
+                    &full_prompt_text,
+                    &full_turn_images,
+                    enable_native_web_search,
+                    is_grok_native,
+                    &tools_for_peer,
+                    mcp_server_for_worker.as_ref(),
+                    fresh_mcp_catalog,
+                    bridge_rules_for_mcp.as_deref(),
+                    &shared_mcp_for_run,
+                    &mcp_gen_tx,
+                    mcp_suspend_rx,
+                    &any_emitted_for_run,
                     &st_tx,
-                    |wire_name, args_val| {
-                        let dyn_cat = dyn_cat_for_peer.clone();
-                        let tools = tools_for_peer.clone();
-                        let allowed = allowed_for_peer.clone();
-                        let blocked = blocked_for_peer.clone();
-                        let proxy = proxy_for_peer.clone();
-                        let spill = spill_for_peer.clone();
-                        let searches = Arc::clone(&dyn_searches_c);
-                        let heals = Arc::clone(&dyn_heals_c);
-                        let fetches = Arc::clone(&dyn_fetches_c);
-                        async move {
-                            if let Some(ref cat) = dyn_cat {
-                                match cat
-                                    .routing_table
-                                    .resolve_call(&wire_name, &args_val, &tools)
-                                {
-                                    VirtualizedCallDecision::LocalReply {
-                                        text,
-                                        is_error,
-                                        kind,
-                                    } => {
-                                        match kind {
-                                            LocalReplyKind::Search => {
-                                                searches.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            LocalReplyKind::PreflightError
-                                            | LocalReplyKind::DisabledTool => {
-                                                heals.fetch_add(1, Ordering::Relaxed);
-                                            }
-                                            LocalReplyKind::SpillRead => {}
-                                        }
-                                        return DynamicToolDisposition::LocalReply {
-                                            text,
-                                            is_error,
-                                        };
-                                    }
-                                    VirtualizedCallDecision::GatewayWebFetch { url, pattern } => {
-                                        fetches.fetch_add(1, Ordering::Relaxed);
-                                        let outcome = fetch_url_sanitized_with_options_and_pattern(
-                                            &url,
-                                            &allowed,
-                                            &blocked,
-                                            proxy.as_ref(),
-                                            spill.as_deref(),
-                                            pattern.as_deref(),
-                                        )
-                                        .await;
-                                        let (text, is_error) = match outcome {
-                                            WebFetchOutcome::Success { content, .. } => {
-                                                (content, false)
-                                            }
-                                            WebFetchOutcome::Error {
-                                                error_code,
-                                                message,
-                                                ..
-                                            } => (format!("[{error_code}] {message}"), true),
-                                        };
-                                        return DynamicToolDisposition::LocalReply {
-                                            text,
-                                            is_error,
-                                        };
-                                    }
-                                    VirtualizedCallDecision::ReadContextSpill { path, .. } => {
-                                        return DynamicToolDisposition::LocalReply {
-                                            text: format!("Spill file `{path}` unavailable."),
-                                            is_error: true,
-                                        };
-                                    }
-                                    VirtualizedCallDecision::ForwardToClient { .. } => {}
-                                }
-                            }
-                            DynamicToolDisposition::SuspendToClient
-                        }
-                    },
+                    &mut on_tool_call,
                 ),
             )
             .await
@@ -2609,18 +3369,30 @@ fn execute_stateful_dialect_turn(
         tokio::pin!(run_fut);
 
         let mut run_done = false;
+        let mut run_outcome: Option<StatefulStepCompletion> = None;
         let mut usage = AcpUsage::default();
         let mut stop_reason = "end_turn".to_owned();
         let mut rpc_err: Option<StatefulRpcError> = None;
         let mut assistant_reasoning = String::new();
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: Vec<CanonicalPart> = Vec::new();
+        let mut parked_mcp_calls: Vec<ParkedMcpCall> = Vec::new();
+        let mut mcp_coalesce_deadline: Option<tokio::time::Instant> = None;
+        let mut mcp_call_seq = 0u64;
         let mut zero_rtt_count = 0usize;
+        let resp_stem = response_id_for_store
+            .strip_prefix("resp_")
+            .unwrap_or(&response_id_for_store)
+            .to_owned();
 
         loop {
-            let has_mcp = mcp_session_handle.is_some();
+            let cur_mcp_handle = match shared_mcp_handle.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let has_mcp = cur_mcp_handle.is_some();
             let mcp_recv_fut = async {
-                match mcp_session_handle.as_ref() {
+                match cur_mcp_handle.as_ref() {
                     Some(handle) => {
                         let mut rx_guard = handle.call_rx().lock().await;
                         rx_guard.recv().await
@@ -2628,14 +3400,32 @@ fn execute_stateful_dialect_turn(
                     None => std::future::pending().await,
                 }
             };
+            let coalesce_sleep_fut = async {
+                match mcp_coalesce_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = cancel_child.cancelled() => return,
+                () = coalesce_sleep_fut, if mcp_coalesce_deadline.is_some() => {
+                    mcp_coalesce_deadline = None;
+                    let _ = mcp_suspend_tx.send(true);
+                }
+                Ok(()) = mcp_gen_rx.changed(), if !has_mcp && !run_done => {}
                 Some(incoming) = mcp_recv_fut, if has_mcp => {
-                    let Some(ref handle) = mcp_session_handle else { continue };
+                    let Some(ref handle) = cur_mcp_handle else { continue };
                     match handle.resolve_incoming_call(incoming, &req.client_tools) {
-                        ResolvedMcpIncoming::ImmediateLocalReply { reply_tx, reply, .. } => {
+                        ResolvedMcpIncoming::ImmediateLocalReply { reply_tx, reply, kind } => {
                             zero_rtt_count = zero_rtt_count.saturating_add(1);
+                            match kind {
+                                LocalReplyKind::Search => task_guard.record_zero_rtt_search(),
+                                LocalReplyKind::PreflightError | LocalReplyKind::DisabledTool => {
+                                    task_guard.record_zero_rtt_preflight_heal();
+                                }
+                                LocalReplyKind::SpillRead => {}
+                            }
                             let _ = reply_tx.send(reply);
                         }
                         ResolvedMcpIncoming::GatewayWebFetch { url, pattern, reply_tx } => {
@@ -2674,9 +3464,11 @@ fn execute_stateful_dialect_turn(
                             arguments,
                             is_custom,
                             patch_repaired,
-                            reply_tx: _,
+                            reply_tx,
                         } => {
-                            let call_id = format!("call_{}", unix_timestamp_ms());
+                            any_client_event_emitted.store(true, Ordering::Release);
+                            mcp_call_seq = mcp_call_seq.saturating_add(1);
+                            let call_id = format!("call_{resp_stem}_{mcp_call_seq}");
                             task_guard.record_client_tool(&client_name);
                             task_guard.begin_tool_call(ToolCallStart {
                                 call_id: call_id.clone(),
@@ -2695,6 +3487,11 @@ fn execute_stateful_dialect_turn(
                                 arguments: arguments.clone(),
                                 is_custom,
                             });
+                            parked_mcp_calls.push(ParkedMcpCall {
+                                call_id: call_id.clone(),
+                                tool_name: client_name.clone(),
+                                reply_tx,
+                            });
                             stop_reason = "tool_use".to_owned();
                             let _ = events_tx
                                 .send(TurnEvent::ClientToolCall {
@@ -2704,7 +3501,11 @@ fn execute_stateful_dialect_turn(
                                     is_custom,
                                 })
                                 .await;
-                            break;
+                            if mcp_coalesce_deadline.is_none() {
+                                mcp_coalesce_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_millis(15),
+                                );
+                            }
                         }
                     }
                 }
@@ -2712,11 +3513,13 @@ fn execute_stateful_dialect_turn(
                     match maybe_ev {
                         Some(Ok(ev)) => match ev {
                             StatefulStreamEvent::ReasoningDelta(d) => {
+                                any_client_event_emitted.store(true, Ordering::Release);
                                 assistant_reasoning.push_str(&d);
                                 task_guard.record_thought(&d);
                                 let _ = events_tx.send(TurnEvent::ThoughtDelta(d)).await;
                             }
                             StatefulStreamEvent::TextDelta(d) => {
+                                any_client_event_emitted.store(true, Ordering::Release);
                                 assistant_text.push_str(&d);
                                 task_guard.record_text(&d);
                                 let _ = events_tx.send(TurnEvent::TextDelta(d)).await;
@@ -2727,6 +3530,7 @@ fn execute_stateful_dialect_turn(
                                 arguments_json: raw_args,
                                 is_custom: raw_is_custom,
                             } => {
+                                any_client_event_emitted.store(true, Ordering::Release);
                                 let (client_name, client_args, is_custom, patch_repaired) =
                                     if let Some(ref cat) = dynamic_catalog {
                                         let parsed = if raw_is_custom {
@@ -2801,14 +3605,25 @@ fn execute_stateful_dialect_turn(
                             rpc_err = Some(e);
                             break;
                         }
-                        None => break,
+                        None => {
+                            if !run_done {
+                                match (&mut run_fut).await {
+                                    Ok(fin) => run_outcome = Some(fin),
+                                    Err(e) => rpc_err = Some(e),
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
                 res = &mut run_fut, if !run_done => {
                     run_done = true;
-                    if let Err(e) = res {
-                        rpc_err = Some(e);
-                        break;
+                    match res {
+                        Ok(fin) => run_outcome = Some(fin),
+                        Err(e) => {
+                            rpc_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -2843,16 +3658,25 @@ fn execute_stateful_dialect_turn(
             return;
         }
 
-        if req.auxiliary_task.is_none() {
+        let mut final_parts = Vec::new();
+        if !assistant_reasoning.is_empty() {
+            final_parts.push(CanonicalPart::Reasoning(assistant_reasoning));
+        }
+        if !assistant_text.is_empty() {
+            final_parts.push(CanonicalPart::Text(assistant_text));
+        }
+        final_parts.extend(assistant_tool_calls);
+
+        let mut committed_conv = conv_msgs.clone();
+        if !final_parts.is_empty() {
+            committed_conv.push(CanonicalMessage {
+                role: CanonicalRole::Assistant,
+                parts: final_parts.clone(),
+            });
+        }
+
+        if req.auxiliary_task.is_none() && req.retain_response_history {
             let mut accumulated = req.messages.clone();
-            let mut final_parts = Vec::new();
-            if !assistant_reasoning.is_empty() {
-                final_parts.push(CanonicalPart::Reasoning(assistant_reasoning));
-            }
-            if !assistant_text.is_empty() {
-                final_parts.push(CanonicalPart::Text(assistant_text));
-            }
-            final_parts.extend(assistant_tool_calls);
             if !final_parts.is_empty() {
                 accumulated.push(CanonicalMessage {
                     role: CanonicalRole::Assistant,
@@ -2860,7 +3684,7 @@ fn execute_stateful_dialect_turn(
                 });
             }
             telemetry_for_worker.provider_registry().save_continuation(
-                response_id_for_store,
+                response_id_for_store.clone(),
                 StoredResponseContinuation {
                     messages: accumulated,
                     developer_slots: req.developer_slots.clone(),
@@ -2868,6 +3692,66 @@ fn execute_stateful_dialect_turn(
                     detected_harness,
                 },
             );
+        }
+
+        let mut final_routing_strategy = LowCacheRoutingStrategy::ColdNewSession;
+        let mut final_delta_start = 0usize;
+        let mut final_turn_index = 1u64;
+        let mut final_idle_ms: Option<u64> = None;
+
+        if let Some(mut fin) = run_outcome {
+            final_delta_start = fin.delta_start;
+            final_idle_ms = fin.idle_ms;
+            if fin.reused {
+                final_routing_strategy = LowCacheRoutingStrategy::PrefixHash;
+            }
+            fin.session.turn_count = fin.session.turn_count.saturating_add(1);
+            final_turn_index = fin.session.turn_count;
+            task_guard.bind_session(
+                &fin.session.session_label,
+                fin.reused,
+                resolved_model_worker.as_str(),
+            );
+            task_guard.set_tool_context(harness_id, orch_mode, final_turn_index);
+
+            let mut pending_ids: Vec<String> = match &fin.outcome {
+                DialectTurnOutcome::CompletedIdle => Vec::new(),
+                DialectTurnOutcome::SuspendedCodexTools { pending } => {
+                    pending.iter().map(|p| p.call_id.clone()).collect()
+                }
+                DialectTurnOutcome::SuspendedAcpPrompt { pending_rpc, .. } => {
+                    pending_rpc.iter().map(|p| p.call_id.clone()).collect()
+                }
+            };
+            for pm in &parked_mcp_calls {
+                if !pending_ids.contains(&pm.call_id) {
+                    pending_ids.push(pm.call_id.clone());
+                }
+            }
+
+            let active_mcp = match shared_mcp_handle.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            fin.session.attached_state = active_mcp.map(|handle| {
+                Box::new(AttachedGrokMcpState {
+                    handle,
+                    parked_calls: parked_mcp_calls,
+                }) as Box<dyn std::any::Any + Send + Sync>
+            });
+            fin.session.tools_fingerprint = tools_fp;
+            fin.session.last_response_id = Some(response_id_for_store);
+            fin.session.pending_tool_call_ids = pending_ids;
+            fin.session.suspension = fin.outcome;
+            fin.session.conversation_len = committed_conv.len();
+            fin.session.conversation_hash = hash_conversation_prefix(&committed_conv);
+
+            if req.auxiliary_task.is_none() {
+                telemetry_for_worker
+                    .provider_registry()
+                    .stateful_pool()
+                    .checkin(fin.session);
+            }
         }
 
         let ds = dyn_searches.load(Ordering::Relaxed);
@@ -2910,10 +3794,10 @@ fn execute_stateful_dialect_turn(
             &req.messages,
         ));
         let diag = TurnCompletionDiagnostics {
-            routing_strategy: LowCacheRoutingStrategy::ColdNewSession,
-            delta_start_index: 0,
-            session_turn_index: 1,
-            session_idle_ms: None,
+            routing_strategy: final_routing_strategy,
+            delta_start_index: final_delta_start,
+            session_turn_index: final_turn_index,
+            session_idle_ms: final_idle_ms,
             previous_session_context_tokens: 0,
             model_switched: false,
             previous_model: None,
@@ -2943,4 +3827,444 @@ fn execute_stateful_dialect_turn(
         cancel_guard,
         worker,
     ))
+}
+
+struct ParkedMcpCall {
+    call_id: String,
+    tool_name: String,
+    reply_tx: oneshot::Sender<McpToolCallReply>,
+}
+
+struct AttachedGrokMcpState {
+    handle: Arc<McpSessionHandle>,
+    parked_calls: Vec<ParkedMcpCall>,
+}
+
+struct StatefulStepCompletion {
+    session: Box<PooledDialectSession>,
+    outcome: DialectTurnOutcome,
+    reused: bool,
+    delta_start: usize,
+    idle_ms: Option<u64>,
+}
+
+fn is_retryable_dead_peer_error(err: &StatefulRpcError) -> bool {
+    matches!(
+        err,
+        StatefulRpcError::ChannelClosed | StatefulRpcError::Spawn { .. }
+    )
+}
+
+fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<StatefulInputImage>) {
+    let mut turn_images: Vec<StatefulInputImage> = Vec::new();
+    if let [single] = msgs
+        && single.role == CanonicalRole::User
+        && single.parts.iter().all(|p| {
+            matches!(
+                p,
+                CanonicalPart::Text(_) | CanonicalPart::ImageBase64 { .. }
+            )
+        })
+    {
+        let mut text_blocks = Vec::new();
+        for part in &single.parts {
+            match part {
+                CanonicalPart::Text(t) if !t.is_empty() => text_blocks.push(t.as_str()),
+                CanonicalPart::ImageBase64 { media_type, data } => {
+                    turn_images.push(StatefulInputImage {
+                        media_type: media_type.clone(),
+                        data: data.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        return (text_blocks.join("\n\n"), turn_images);
+    }
+
+    let mut prompt_buf = String::with_capacity(1024);
+    for m in msgs {
+        let tag = match m.role {
+            CanonicalRole::User => "user",
+            CanonicalRole::Assistant => "assistant",
+        };
+        for p in &m.parts {
+            match p {
+                CanonicalPart::Text(t) => {
+                    prompt_buf.push_str(&format!("<{tag}>\n{t}\n</{tag}>\n"));
+                }
+                CanonicalPart::Reasoning(r) | CanonicalPart::SignedThinking { thinking: r, .. } => {
+                    prompt_buf.push_str(&format!(
+                        "<{tag}>\n<thinking>\n{r}\n</thinking>\n</{tag}>\n"
+                    ));
+                }
+                CanonicalPart::RedactedThinking { .. } => {}
+                CanonicalPart::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    let rendered_args: std::borrow::Cow<'_, str> = if (name
+                        .eq_ignore_ascii_case("apply_patch")
+                        || name.eq_ignore_ascii_case("patch"))
+                        && arguments.len() > 1_024
+                    {
+                        std::borrow::Cow::Owned(format!(
+                            "[completed V4A patch ({} bytes)]",
+                            arguments.len()
+                        ))
+                    } else {
+                        std::borrow::Cow::Borrowed(arguments.as_str())
+                    };
+                    prompt_buf.push_str(&format!(
+                        "<assistant>\n<tool_call id=\"{call_id}\" name=\"{name}\">\n{rendered_args}\n</tool_call>\n</assistant>\n"
+                    ));
+                }
+                CanonicalPart::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                } => {
+                    let effective_err =
+                        *is_error || crate::tool_calls::reports_apply_patch_failure(output);
+                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(output);
+                    let out_ref = compact_out.as_deref().unwrap_or(output.as_str());
+                    prompt_buf.push_str(&format!(
+                        "<user>\n<tool_result call_id=\"{call_id}\" is_error=\"{effective_err}\">\n{out_ref}\n</tool_result>\n</user>\n"
+                    ));
+                }
+                CanonicalPart::ImageBase64 { media_type, data } => {
+                    let img_idx = turn_images.len() + 1;
+                    turn_images.push(StatefulInputImage {
+                        media_type: media_type.clone(),
+                        data: data.clone(),
+                    });
+                    prompt_buf.push_str(&format!(
+                        "<{tag}>[image #{img_idx}: {media_type}]</{tag}>\n"
+                    ));
+                }
+            }
+        }
+    }
+    (prompt_buf, turn_images)
+}
+
+fn extract_resumed_tool_outputs(
+    delta_msgs: &[CanonicalMessage],
+) -> (Vec<ResumedToolOutput>, Option<String>) {
+    let mut outputs: Vec<ResumedToolOutput> = Vec::new();
+    let mut notes: Vec<&str> = Vec::new();
+    let mut trailing_images: Vec<StatefulInputImage> = Vec::new();
+
+    for msg in delta_msgs {
+        for part in &msg.parts {
+            match part {
+                CanonicalPart::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                } => {
+                    let effective_err =
+                        *is_error || crate::tool_calls::reports_apply_patch_failure(output);
+                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(output);
+                    let final_out = compact_out.unwrap_or_else(|| output.clone());
+                    outputs.push(ResumedToolOutput {
+                        call_id: call_id.clone(),
+                        output: final_out,
+                        is_error: effective_err,
+                        images: Vec::new(),
+                    });
+                }
+                CanonicalPart::Text(t)
+                    if msg.role == CanonicalRole::User && !t.trim().is_empty() =>
+                {
+                    notes.push(t.trim());
+                }
+                CanonicalPart::ImageBase64 { media_type, data }
+                    if msg.role == CanonicalRole::User =>
+                {
+                    trailing_images.push(StatefulInputImage {
+                        media_type: media_type.clone(),
+                        data: data.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if !trailing_images.is_empty()
+        && let Some(last) = outputs.last_mut()
+    {
+        last.images.extend(trailing_images);
+    }
+    let joined_note = (!notes.is_empty()).then(|| notes.join("\n\n"));
+    (outputs, joined_note)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateful session driver threads checkout, cold-spawn fallback, and loopback MCP handles"
+)]
+async fn drive_stateful_session_step<F, Fut>(
+    checkout: StatefulCheckout,
+    spawn_cfg: &StdioSpawnConfig,
+    dialect: StatefulDialect,
+    provider_id: &str,
+    model: &str,
+    effort: Option<liftgate_types::canonical::ReasoningEffort>,
+    system_instructions: Option<&str>,
+    system_fp: u64,
+    tools_fp: u64,
+    dynamic_tools: &[StatefulClientToolSpec],
+    custom_tool_names: &std::collections::HashSet<String>,
+    conv_msgs: &[CanonicalMessage],
+    full_prompt_text: &str,
+    full_turn_images: &[StatefulInputImage],
+    enable_native_web_search: bool,
+    is_grok_native: bool,
+    active_client_tools: &[CanonicalToolSpec],
+    mcp_server: Option<&Arc<crate::mcp_bridge::LoopbackMcpServer>>,
+    fresh_mcp_catalog: Option<McpSessionCatalog>,
+    bridge_rules_for_mcp: Option<&str>,
+    shared_mcp_handle: &Arc<Mutex<Option<Arc<McpSessionHandle>>>>,
+    mcp_gen_tx: &watch::Sender<u64>,
+    mut external_mcp_suspend: watch::Receiver<bool>,
+    any_client_event_emitted: &std::sync::atomic::AtomicBool,
+    st_tx: &mpsc::Sender<Result<StatefulStreamEvent, StatefulRpcError>>,
+    on_tool_call: &mut F,
+) -> Result<StatefulStepCompletion, StatefulRpcError>
+where
+    F: FnMut(String, Value) -> Fut + Send,
+    Fut: std::future::Future<Output = DynamicToolDisposition> + Send,
+{
+    match checkout {
+        StatefulCheckout::ResumedSuspended {
+            mut session,
+            delta_start,
+        } => {
+            let idle_ms =
+                u64::try_from(session.last_active.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let delta_slice = conv_msgs.get(delta_start..).unwrap_or(&[]);
+            let (tool_outputs, mut trailing_note) = extract_resumed_tool_outputs(delta_slice);
+
+            if let Some(attached) = session
+                .attached_state
+                .as_mut()
+                .and_then(|b| b.downcast_mut::<AttachedGrokMcpState>())
+            {
+                attached.handle.sync_client_tools(active_client_tools);
+                match shared_mcp_handle.lock() {
+                    Ok(mut g) => *g = Some(Arc::clone(&attached.handle)),
+                    Err(p) => *p.into_inner() = Some(Arc::clone(&attached.handle)),
+                }
+                mcp_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
+
+                let parked_len = attached.parked_calls.len();
+                for (idx, parked) in attached.parked_calls.drain(..).enumerate() {
+                    let target_stem = normalize_tool_call_stem(&parked.call_id);
+                    let matched = tool_outputs
+                        .iter()
+                        .find(|o| normalize_tool_call_stem(&o.call_id) == target_stem);
+                    let (mut text, is_error, imgs) = match matched {
+                        Some(o) => (o.output.clone(), o.is_error, o.images.as_slice()),
+                        None => (
+                            format!(
+                                "Tool call `{}` was not executed by caller.",
+                                parked.tool_name
+                            ),
+                            true,
+                            &[][..],
+                        ),
+                    };
+                    if idx + 1 == parked_len
+                        && let Some(note) = trailing_note.take()
+                    {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str("[User follow-up]: ");
+                        text.push_str(&note);
+                    }
+                    let mut content = Vec::with_capacity(1 + imgs.len());
+                    content.push(McpContentItem::Text { text });
+                    for img in imgs {
+                        content.push(McpContentItem::Image {
+                            data: img.data.clone(),
+                            mime_type: img.media_type.clone(),
+                        });
+                    }
+                    let _ = parked.reply_tx.send(McpToolCallReply { content, is_error });
+                }
+            }
+
+            let suspended =
+                std::mem::replace(&mut session.suspension, DialectTurnOutcome::CompletedIdle);
+            match resume_suspended_session_step(
+                &session.peer,
+                &session.custom_tool_names,
+                suspended,
+                &tool_outputs,
+                trailing_note.as_deref(),
+                st_tx,
+                &mut external_mcp_suspend,
+                on_tool_call,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    return Ok(StatefulStepCompletion {
+                        session,
+                        outcome,
+                        reused: true,
+                        delta_start,
+                        idle_ms: Some(idle_ms),
+                    });
+                }
+                Err(err)
+                    if !any_client_event_emitted.load(Ordering::Acquire)
+                        && is_retryable_dead_peer_error(&err) =>
+                {
+                    match shared_mcp_handle.lock() {
+                        Ok(mut g) => *g = None,
+                        Err(p) => *p.into_inner() = None,
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        StatefulCheckout::WarmIdle {
+            mut session,
+            delta_start,
+        } => {
+            let idle_ms =
+                u64::try_from(session.last_active.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(attached) = session
+                .attached_state
+                .as_ref()
+                .and_then(|b| b.downcast_ref::<AttachedGrokMcpState>())
+            {
+                attached.handle.sync_client_tools(active_client_tools);
+                match shared_mcp_handle.lock() {
+                    Ok(mut g) => *g = Some(Arc::clone(&attached.handle)),
+                    Err(p) => *p.into_inner() = Some(Arc::clone(&attached.handle)),
+                }
+                mcp_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+
+            let delta_slice = conv_msgs.get(delta_start..).unwrap_or(&[]);
+            let (delta_text, delta_images) = format_stateful_prompt_slice(delta_slice);
+            match execute_session_turn_step(
+                &session.peer,
+                &mut session.handle,
+                &session.custom_tool_names,
+                model,
+                effort,
+                None,
+                &delta_text,
+                &delta_images,
+                st_tx,
+                &mut external_mcp_suspend,
+                on_tool_call,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    return Ok(StatefulStepCompletion {
+                        session,
+                        outcome,
+                        reused: true,
+                        delta_start,
+                        idle_ms: Some(idle_ms),
+                    });
+                }
+                Err(err)
+                    if !any_client_event_emitted.load(Ordering::Acquire)
+                        && is_retryable_dead_peer_error(&err) =>
+                {
+                    match shared_mcp_handle.lock() {
+                        Ok(mut g) => *g = None,
+                        Err(p) => *p.into_inner() = None,
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        StatefulCheckout::ColdNew => {}
+    }
+
+    let mut mcp_servers = Vec::new();
+    if let (Some(mcp_srv), Some(cat)) = (mcp_server, fresh_mcp_catalog) {
+        let handle = match dialect {
+            StatefulDialect::GrokAcp => mcp_srv.register_session_single_underscore_safe(cat),
+            StatefulDialect::CodexAppServer => mcp_srv.register_session(cat),
+        };
+        if let Some(rules) = bridge_rules_for_mcp {
+            handle.record_bridge_rules(rules);
+        }
+        mcp_servers.push(handle.server_config().clone());
+        match shared_mcp_handle.lock() {
+            Ok(mut g) => *g = Some(handle),
+            Err(p) => *p.into_inner() = Some(handle),
+        }
+        mcp_gen_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    let turn_input = StatefulTurnInput {
+        dialect,
+        model: model.to_owned(),
+        effort,
+        system_instructions: system_instructions.map(str::to_owned),
+        prompt_text: full_prompt_text.to_owned(),
+        images: full_turn_images.to_vec(),
+        cwd: spawn_cfg.cwd.clone(),
+        mcp_servers,
+        dynamic_tools: dynamic_tools.to_vec(),
+    };
+
+    let peer = StdioRpcPeer::spawn(spawn_cfg)?;
+    let codex_api_key = spawn_cfg
+        .env
+        .iter()
+        .find_map(|(k, v)| (k == "CODEX_API_KEY").then_some(v.as_str()));
+    let mut handle = start_dialect_session_with_auth(
+        &peer,
+        &turn_input,
+        enable_native_web_search,
+        is_grok_native,
+        codex_api_key,
+    )
+    .await?;
+    let outcome = execute_session_turn_step(
+        &peer,
+        &mut handle,
+        custom_tool_names,
+        model,
+        effort,
+        system_instructions,
+        full_prompt_text,
+        full_turn_images,
+        st_tx,
+        &mut external_mcp_suspend,
+        on_tool_call,
+    )
+    .await?;
+
+    let session = Box::new(PooledDialectSession::new(
+        provider_id.to_owned(),
+        dialect,
+        peer,
+        handle,
+        system_fp,
+        tools_fp,
+        custom_tool_names.clone(),
+        None,
+    ));
+    Ok(StatefulStepCompletion {
+        session,
+        outcome,
+        reused: false,
+        delta_start: 0,
+        idle_ms: None,
+    })
 }

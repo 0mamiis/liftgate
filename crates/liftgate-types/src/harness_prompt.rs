@@ -85,7 +85,7 @@ pub enum ProtocolHint {
 ///
 /// Exhaustive `match` blocks without `_` wildcards ensure compile-time completeness across
 /// tool virtualization and system prompt distillation whenever a new harness is added.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DetectedHarness {
     Codex,
     ClaudeCode,

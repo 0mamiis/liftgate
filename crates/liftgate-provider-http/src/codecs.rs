@@ -9,7 +9,7 @@ use liftgate_types::{
     acp::AcpUsage,
     canonical::{CanonicalMessage, CanonicalPart, CanonicalRole, ReasoningEffort},
     config::ProxyUrl,
-    provider::ProviderDriverKind,
+    provider::{ProviderDriverKind, is_official_openai_endpoint},
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -126,12 +126,49 @@ pub async fn open_driver_sse_step<T: HttpSseTransport>(
     input: &NativeDriverInput,
 ) -> Result<OpenedDriverSseStep, PlatformApiError> {
     let (spec, metrics) = build_driver_http_request(input)?;
-    let sse_stream = transport.open_sse(spec).await?;
-    Ok(OpenedDriverSseStep {
-        driver: input.driver,
-        sse_stream,
-        metrics,
-    })
+    match transport.open_sse(spec).await {
+        Ok(sse_stream) => Ok(OpenedDriverSseStep {
+            driver: input.driver,
+            sse_stream,
+            metrics,
+        }),
+        Err(PlatformApiError::InvalidRequest {
+            status: 400,
+            ref message,
+        }) if matches!(input.driver, ProviderDriverKind::OpenAiResponses)
+            && !is_official_openai_endpoint(&input.endpoint)
+            && (input.enable_native_web_search
+                || input.prompt_cache_key.is_some()
+                || input.tools.iter().any(|t| t.is_custom_freeform))
+            && is_custom_endpoint_extension_rejection(message) =>
+        {
+            let mut sanitized = input.clone();
+            sanitized.enable_native_web_search = false;
+            sanitized.prompt_cache_key = None;
+            for tool in &mut sanitized.tools {
+                tool.is_custom_freeform = false;
+            }
+            let (retry_spec, retry_metrics) = build_driver_http_request(&sanitized)?;
+            let sse_stream = transport.open_sse(retry_spec).await?;
+            Ok(OpenedDriverSseStep {
+                driver: input.driver,
+                sse_stream,
+                metrics: retry_metrics,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_custom_endpoint_extension_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("custom")
+        || lower.contains("web_search")
+        || lower.contains("prompt_cache_key")
+        || lower.contains("unknown parameter")
+        || lower.contains("unrecognized")
+        || lower.contains("unsupported")
+        || lower.contains("invalid_value")
 }
 
 /// Pumps normalized [`NativeStreamEvent`]s from an already-opened [`OpenedDriverSseStep`] into `tx`.
@@ -179,10 +216,11 @@ pub async fn probe_http_provider<T: HttpSseTransport>(
     let base = endpoint.trim().trim_end_matches('/');
     let (url, mut headers) = match driver {
         ProviderDriverKind::OpenAiResponses => {
-            let url = if base.ends_with("/v1") {
-                format!("{base}/models")
+            let clean = base.trim_end_matches("/responses");
+            let url = if clean.ends_with("/v1") {
+                format!("{clean}/models")
             } else {
-                format!("{base}/v1/models")
+                format!("{clean}/v1/models")
             };
             let mut h = vec![("Accept".to_owned(), "application/json".to_owned())];
             if let Some(k) = api_key.filter(|s| !s.is_empty()) {
@@ -329,7 +367,11 @@ fn build_openai_responses_request(
                     is_custom,
                 } => {
                     flush_msg_parts(&mut msg_parts, &mut items);
-                    let emit_as_custom = *is_custom || custom_tool_names.contains(name.as_str());
+                    // Only emit proprietary `custom_tool_call` items when the outbound tool spec
+                    // is declared as `type: "custom"` on this endpoint; on custom Base URLs where
+                    // freeform tools were downgraded to standard JSON `function` tools, wrap raw
+                    // string inputs into a valid JSON object so stateless replay stays valid.
+                    let emit_as_custom = custom_tool_names.contains(name.as_str());
                     if emit_as_custom {
                         custom_call_ids.insert(call_id.clone());
                         items.push(json!({
@@ -339,11 +381,12 @@ fn build_openai_responses_request(
                             "input": arguments,
                         }));
                     } else {
+                        let fn_args = ensure_json_function_arguments(name, arguments, *is_custom);
                         items.push(json!({
                             "type": "function_call",
                             "call_id": call_id,
                             "name": name,
-                            "arguments": arguments,
+                            "arguments": fn_args,
                         }));
                     }
                 }
@@ -384,7 +427,12 @@ fn build_openai_responses_request(
             if let Some(ref fmt) = t.custom_format
                 && let Some(m) = obj.as_object_mut()
             {
-                m.insert("format".to_owned(), fmt.clone());
+                let sanitized_fmt = if fmt.get("type").and_then(Value::as_str) == Some("text") {
+                    json!({ "type": "text" })
+                } else {
+                    fmt.clone()
+                };
+                m.insert("format".to_owned(), sanitized_fmt);
             }
             tools_json.push(obj);
         } else {
@@ -440,8 +488,10 @@ fn build_openai_responses_request(
             Value::Number(max_tok.into()),
         );
     }
+    let official_openai = is_official_openai_endpoint(&input.endpoint);
     if let Some(ref cache_key) = input.prompt_cache_key
         && !cache_key.is_empty()
+        && official_openai
     {
         body.insert(
             "prompt_cache_key".to_owned(),
@@ -478,9 +528,41 @@ fn build_openai_responses_request(
         },
         PreparedWireMetrics {
             wire_body_bytes: wire_len,
-            cache_breakpoints_aligned: usize::from(input.prompt_cache_key.is_some()),
+            cache_breakpoints_aligned: usize::from(
+                official_openai
+                    && input
+                        .prompt_cache_key
+                        .as_deref()
+                        .is_some_and(|k| !k.is_empty()),
+            ),
         },
     ))
+}
+
+fn ensure_json_function_arguments(name: &str, raw: &str, is_custom: bool) -> String {
+    if !is_custom
+        && serde_json::from_str::<Value>(raw)
+            .ok()
+            .is_some_and(|v| v.is_object())
+    {
+        return raw.to_owned();
+    }
+    if serde_json::from_str::<Value>(raw)
+        .ok()
+        .is_some_and(|v| v.is_object())
+    {
+        return raw.to_owned();
+    }
+    let field = if name == "exec" || name.ends_with("__exec") {
+        "code"
+    } else if name == "apply_patch" || name.ends_with("__apply_patch") {
+        "patch"
+    } else {
+        "input"
+    };
+    let mut m = Map::new();
+    m.insert(field.to_owned(), Value::String(raw.to_owned()));
+    Value::Object(m).to_string()
 }
 
 #[derive(Default)]

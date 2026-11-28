@@ -49,7 +49,121 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub store: Option<bool>,
     #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
     pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+/// Extracts ordered, sanitized client session keys from a `/v1/responses` body across
+/// Codex, OpenCode, Oh My Pi (`omp`), and generic OpenAI Responses SDK callers.
+#[must_use]
+pub fn extract_openai_body_session_keys(req: &CreateResponseRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(meta) = &req.metadata {
+        for (field, prefix) in [
+            ("parent_thread_id", "sess:thread:"),
+            ("thread_id", "sess:thread:"),
+            ("session_id", "sess:id:"),
+            ("conversation_id", "sess:id:"),
+            ("opencode_session_id", "sess:id:"),
+            ("omp_session_id", "sess:id:"),
+        ] {
+            if let Some(raw) = meta.get(field).and_then(Value::as_str) {
+                push_clean_session_key(&mut out, prefix, raw);
+            }
+        }
+        if let Some(uid_val) = meta.get("user_id") {
+            push_user_id_session_key(&mut out, uid_val);
+        }
+    }
+    if let Some(pck) = req.prompt_cache_key.as_deref().map(str::trim)
+        && !pck.is_empty()
+    {
+        // Codex formats internal sub-requests as `<source>:<parent_thread_id>`; bind to the
+        // parent thread first so title/memory/compaction sub-requests inherit the parent session.
+        if let Some((_src, parent_id)) = pck.rsplit_once(':')
+            && parent_id.len() >= 8
+        {
+            push_clean_session_key(&mut out, "sess:thread:", parent_id);
+            push_clean_session_key(&mut out, "sess:pck:", parent_id);
+        }
+        push_clean_session_key(&mut out, "sess:pck:", pck);
+    }
+    if let Some(u) = req.user.as_deref()
+        && let Some(sid) = extract_embedded_session_id_from_str(u)
+    {
+        push_clean_session_key(&mut out, "sess:id:", &sid);
+    }
+    out
+}
+
+/// Extracts an embedded session identifier from strings such as Claude Code's
+/// `"user_<hash>_account_<uuid>_session_<uuid>"` or JSON `'{"session_id":"..."}'`.
+#[must_use]
+pub fn extract_embedded_session_id_from_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2_048 {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+    {
+        for key in ["session_id", "sessionId", "conversation_id", "thread_id"] {
+            if let Some(s) = map.get(key).and_then(Value::as_str) {
+                let clean = s.trim();
+                if !clean.is_empty() && clean.len() <= 256 {
+                    return Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    for marker in ["_session_", ":session:", "session=", "session:"] {
+        if let Some((_prefix, rest)) = trimmed.rsplit_once(marker) {
+            let candidate = rest
+                .split(['&', ';', ',', ' ', '\t', '\n'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if candidate.len() >= 6 && candidate.len() <= 256 {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn push_user_id_session_key(out: &mut Vec<String>, uid_val: &Value) {
+    match uid_val {
+        Value::String(s) => {
+            if let Some(sid) = extract_embedded_session_id_from_str(s) {
+                push_clean_session_key(out, "sess:id:", &sid);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["session_id", "sessionId", "conversation_id", "thread_id"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    push_clean_session_key(out, "sess:id:", s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn push_clean_session_key(out: &mut Vec<String>, prefix: &str, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.len() > 256 {
+        return;
+    }
+    if trimmed.chars().any(char::is_control) {
+        return;
+    }
+    let key = format!("{prefix}{trimmed}");
+    if !out.contains(&key) {
+        out.push(key);
+    }
 }
 
 #[derive(Debug, Deserialize)]

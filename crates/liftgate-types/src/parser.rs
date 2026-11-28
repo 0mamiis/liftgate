@@ -1615,7 +1615,8 @@ pub fn validate_apply_patch_preflight(patch: &str) -> Result<(), ApplyPatchPrefl
         if idx == 0 {
             continue;
         }
-        if idx == last_idx && line == "*** End Patch" {
+        let right_trimmed = line.trim_end();
+        if idx == last_idx && right_trimmed == "*** End Patch" {
             finalize_section(&section)?;
             break;
         }
@@ -1706,7 +1707,7 @@ pub fn validate_apply_patch_preflight(patch: &str) -> Result<(), ApplyPatchPrefl
                     *has_move = true;
                     continue;
                 }
-                if line == "*** End of File" {
+                if right_trimmed == "*** End of File" {
                     if *hunk_lines == 0 {
                         return Err(ApplyPatchPreflightError::EmptyUpdateFile {
                             path: (*path).to_owned(),
@@ -1715,11 +1716,12 @@ pub fn validate_apply_patch_preflight(patch: &str) -> Result<(), ApplyPatchPrefl
                     *saw_eof = true;
                     continue;
                 }
-                let valid_hunk_line = line == "@@"
+                let valid_hunk_line = right_trimmed == "@@"
                     || line.starts_with("@@ ")
                     || line.starts_with('+')
                     || line.starts_with('-')
-                    || line.starts_with(' ');
+                    || line.starts_with(' ')
+                    || line.is_empty();
                 if !valid_hunk_line {
                     return Err(ApplyPatchPreflightError::InvalidUpdateHunkLine {
                         line_no,

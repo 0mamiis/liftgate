@@ -400,7 +400,7 @@ impl ProviderDriverKind {
         match self {
             Self::AgyAcp => "gemini-4-hydrogen-low",
             Self::CodexAppServer => "gpt-6-luna",
-            Self::GrokAcp => "grok-4-1-fast-non-reasoning",
+            Self::GrokAcp => "grok-4.7-build-fast",
             Self::OpenAiResponses => "gpt-6-luna",
             Self::AnthropicMessages => "claude-haiku-5-5",
             Self::GoogleGemini => "gemini-3.5-flash-lite",
@@ -458,7 +458,7 @@ impl ProviderCapabilities {
             ProviderDriverKind::CodexAppServer => Self {
                 family: ProviderFamily::StatefulSession,
                 wire_protocol: UpstreamWireProtocol::AppServerSession,
-                tool_wire_mode: ToolWireMode::AcpLoopbackMcp,
+                tool_wire_mode: ToolWireMode::NativeApiTools,
                 tool_dispatch: ToolDispatchStyle::NativeParallel,
                 cache_semantics: PromptCacheSemantics::ImplicitPrefix,
                 single_turn_input_limit_bytes: None,
@@ -467,7 +467,7 @@ impl ProviderCapabilities {
                 supports_custom_freeform_tools: true,
                 supports_native_web_search: true,
                 supports_vision_inline: true,
-                default_context_window_tokens: 400_000,
+                default_context_window_tokens: 1_048_576,
             },
             ProviderDriverKind::GrokAcp => Self {
                 family: ProviderFamily::StatefulSession,
@@ -481,7 +481,7 @@ impl ProviderCapabilities {
                 supports_custom_freeform_tools: false,
                 supports_native_web_search: true,
                 supports_vision_inline: true,
-                default_context_window_tokens: 256_000,
+                default_context_window_tokens: 500_000,
             },
             ProviderDriverKind::OpenAiResponses => Self {
                 family: ProviderFamily::StatelessHttp,
@@ -1097,35 +1097,26 @@ pub fn builtin_models_for_driver(driver: ProviderDriverKind) -> Vec<ProviderMode
                 supports_vision: true,
             },
             ProviderModelEntry {
-                id: "grok-4.3".to_owned(),
-                display_name: "Grok 4.3 (ACP)".to_owned(),
-                context_window_tokens: 1_000_000,
-                auto_compact_token_limit: 850_000,
+                id: "grok-4.7-build-fast".to_owned(),
+                display_name: "Grok 4.7 Fast (ACP)".to_owned(),
+                context_window_tokens: 500_000,
+                auto_compact_token_limit: 425_000,
                 max_output_tokens: 65_536,
                 supports_reasoning: true,
                 supports_vision: true,
             },
             ProviderModelEntry {
-                id: "grok-4-1-fast-non-reasoning".to_owned(),
-                display_name: "Grok 4.1 Fast (ACP)".to_owned(),
-                context_window_tokens: 2_000_000,
-                auto_compact_token_limit: 1_700_000,
-                max_output_tokens: 65_536,
-                supports_reasoning: false,
-                supports_vision: true,
-            },
-            ProviderModelEntry {
-                id: "grok-4-1-fast-reasoning".to_owned(),
-                display_name: "Grok 4.1 Fast Reasoning (ACP)".to_owned(),
-                context_window_tokens: 2_000_000,
-                auto_compact_token_limit: 1_700_000,
+                id: "grok-4.6".to_owned(),
+                display_name: "Grok 4.6 (ACP)".to_owned(),
+                context_window_tokens: 500_000,
+                auto_compact_token_limit: 425_000,
                 max_output_tokens: 65_536,
                 supports_reasoning: true,
                 supports_vision: true,
             },
             ProviderModelEntry {
-                id: "grok-4".to_owned(),
-                display_name: "Grok 4 (ACP)".to_owned(),
+                id: "grok-4.5".to_owned(),
+                display_name: "Grok 4.5 (ACP)".to_owned(),
                 context_window_tokens: 256_000,
                 auto_compact_token_limit: 215_000,
                 max_output_tokens: 65_536,
@@ -1133,13 +1124,13 @@ pub fn builtin_models_for_driver(driver: ProviderDriverKind) -> Vec<ProviderMode
                 supports_vision: true,
             },
             ProviderModelEntry {
-                id: "grok-3-mini".to_owned(),
-                display_name: "Grok 3 Mini (ACP)".to_owned(),
-                context_window_tokens: 131_072,
-                auto_compact_token_limit: 110_000,
+                id: "grok-4.3".to_owned(),
+                display_name: "Grok 4.3 (ACP)".to_owned(),
+                context_window_tokens: 1_000_000,
+                auto_compact_token_limit: 850_000,
                 max_output_tokens: 65_536,
                 supports_reasoning: true,
-                supports_vision: false,
+                supports_vision: true,
             },
         ],
     }
@@ -1214,8 +1205,56 @@ impl ProviderProfileConfig {
     }
 
     #[must_use]
-    pub const fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities::for_driver(self.driver)
+    pub fn capabilities(&self) -> ProviderCapabilities {
+        let mut caps = ProviderCapabilities::for_driver(self.driver);
+        if let Some(ep) = self.effective_endpoint() {
+            let trimmed = ep.trim().trim_end_matches('/');
+            match self.driver {
+                ProviderDriverKind::OpenAiResponses => {
+                    let builtin_loopback_mock =
+                        self.id.as_str() == ProviderId::OPENAI && is_loopback_endpoint(trimmed);
+                    if !is_official_openai_endpoint(trimmed) && !builtin_loopback_mock {
+                        // Custom `/v1/responses` Base URLs rarely support server-side state,
+                        // proprietary freeform `type: "custom"` tools, or hosted `web_search_preview`;
+                        // default to pure stateless JSON `function` tools unless explicitly enabled.
+                        caps.supports_custom_freeform_tools = false;
+                        caps.supports_native_web_search = false;
+                    }
+                }
+                ProviderDriverKind::AnthropicMessages => {
+                    let builtin_loopback_mock =
+                        self.id.as_str() == ProviderId::ANTHROPIC && is_loopback_endpoint(trimmed);
+                    if !is_official_anthropic_endpoint(trimmed) && !builtin_loopback_mock {
+                        caps.supports_native_web_search = false;
+                    }
+                }
+                ProviderDriverKind::GoogleGemini => {
+                    let builtin_loopback_mock =
+                        self.id.as_str() == ProviderId::GEMINI && is_loopback_endpoint(trimmed);
+                    if !is_official_google_gemini_endpoint(trimmed) && !builtin_loopback_mock {
+                        caps.supports_native_web_search = false;
+                    }
+                }
+                ProviderDriverKind::AgyAcp
+                | ProviderDriverKind::CodexAppServer
+                | ProviderDriverKind::GrokAcp => {}
+            }
+        }
+        if let Some(v) = self
+            .extra
+            .get("supports_custom_freeform_tools")
+            .and_then(serde_json::Value::as_bool)
+        {
+            caps.supports_custom_freeform_tools = v;
+        }
+        if let Some(v) = self
+            .extra
+            .get("supports_native_web_search")
+            .and_then(serde_json::Value::as_bool)
+        {
+            caps.supports_native_web_search = v;
+        }
+        caps
     }
 
     /// Returns the merged model catalog (custom entries override built-in entries of the same ID).
@@ -1313,6 +1352,22 @@ impl ProviderRegistryConfig {
         for builtin in builtin_provider_profiles() {
             if !self.providers.iter().any(|p| p.id == builtin.id) {
                 self.providers.push(builtin);
+            }
+        }
+        for profile in &mut self.providers {
+            if profile.driver == ProviderDriverKind::GrokAcp {
+                let replace_fast = profile.fast_model.as_ref().is_some_and(|m| {
+                    m.as_str().starts_with("grok-4-1-fast") || m.as_str() == "grok-3-mini"
+                });
+                if replace_fast && let Ok(fast) = ModelId::try_new("grok-4.7-build-fast") {
+                    profile.fast_model = Some(fast);
+                }
+                let replace_title = profile.title_model.as_ref().is_some_and(|m| {
+                    m.as_str().starts_with("grok-4-1-fast") || m.as_str() == "grok-3-mini"
+                });
+                if replace_title && let Ok(tm) = ModelId::try_new("grok-4.7-build-fast") {
+                    profile.title_model = Some(tm);
+                }
             }
         }
         if !self.providers.iter().any(|p| p.id == self.active_provider) {
@@ -1494,6 +1549,194 @@ pub fn build_native_api_bridge_rules(
     }
     out.push_str("</api_gateway_bridge_rules>");
     Some(out)
+}
+
+/// Extracts the normalized hostname from an HTTP(S) base URL without trailing port or path.
+#[must_use]
+pub fn extract_endpoint_host(endpoint: &str) -> Option<&str> {
+    let trimmed = endpoint.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(bracketed) = hostport.strip_prefix('[') {
+        bracketed.split_once(']').map(|(h, _)| h)?
+    } else {
+        hostport.split_once(':').map_or(hostport, |(h, _)| h)
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Returns `true` when `endpoint` targets an official first-party OpenAI Platform host.
+#[must_use]
+pub fn is_official_openai_endpoint(endpoint: &str) -> bool {
+    extract_endpoint_host(endpoint).is_some_and(|h| {
+        h.eq_ignore_ascii_case("api.openai.com") || h.eq_ignore_ascii_case("chatgpt.com")
+    })
+}
+
+/// Returns `true` when `endpoint` points to a local loopback interface (`127.0.0.1`, `localhost`, `::1`).
+#[must_use]
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    extract_endpoint_host(endpoint)
+        .is_some_and(|h| h == "127.0.0.1" || h == "::1" || h.eq_ignore_ascii_case("localhost"))
+}
+
+/// Returns `true` when `endpoint` targets the official first-party Anthropic API host.
+#[must_use]
+pub fn is_official_anthropic_endpoint(endpoint: &str) -> bool {
+    extract_endpoint_host(endpoint).is_some_and(|h| h.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// Returns `true` when `endpoint` targets the official Google AI Studio Gemini API host.
+#[must_use]
+pub fn is_official_google_gemini_endpoint(endpoint: &str) -> bool {
+    extract_endpoint_host(endpoint)
+        .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"))
+}
+
+/// Builds concise bridge instructions specifically tailored for `codex app-server` dynamic tools.
+#[must_use]
+pub fn build_codex_app_server_bridge_rules(
+    capabilities: &ProviderCapabilities,
+    orchestrator: Option<McpOrchestratorContract<'_>>,
+    virtualized_hubs: &[(String, String, usize)],
+    has_virtualized_dispatch: bool,
+    has_gateway_web_fetch: bool,
+) -> String {
+    let mut out = String::with_capacity(768);
+    out.push_str("<api_gateway_bridge_rules>\n");
+    out.push_str(
+        "- You are serving an external coding harness through Liftgate. Execute all workspace reads, edits, and shell commands strictly via the caller's declared tools; never rely on gateway-host tools.\n",
+    );
+    out.push_str(
+        "- Emit independent read, search, and verification tool calls in parallel in the same turn whenever safe.\n",
+    );
+    if let Some(inner) = build_native_api_bridge_rules(
+        capabilities,
+        orchestrator,
+        virtualized_hubs,
+        has_virtualized_dispatch,
+        has_gateway_web_fetch,
+    ) {
+        let stripped = inner
+            .trim_start_matches("<api_gateway_bridge_rules>")
+            .trim_end_matches("</api_gateway_bridge_rules>")
+            .trim();
+        for line in stripped.lines() {
+            if !line.starts_with("- Native parallel tool calls") {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("</api_gateway_bridge_rules>");
+    out
+}
+
+/// Builds concise bridge instructions specifically tailored for `grok agent stdio` (ACP) without `agy`-specific quirks.
+#[must_use]
+pub fn build_grok_acp_bridge_rules(
+    mcp_server_name: &str,
+    orchestrator: Option<McpOrchestratorContract<'_>>,
+    virtualized_hubs: &[(String, String, usize)],
+    has_virtualized_dispatch: bool,
+    has_gateway_web_fetch: bool,
+) -> String {
+    let prefix = format!("{mcp_server_name}__");
+    let mut out = String::with_capacity(1024);
+    out.push_str("<api_gateway_bridge_rules>\n");
+    out.push_str(&format!(
+        "- You are serving an external coding harness via Liftgate ACP. Caller tools are mounted on MCP server `{mcp_server_name}` as `{prefix}<tool>`: invoke them via `use_tool` with `{{\"tool_name\": \"{prefix}<tool>\", \"tool_input\": {{ ... }}}}` (use `search_tool` with `{{\"query\": \"{mcp_server_name} <keyword>\"}}` when you need an unfamiliar tool's parameter schema). Never invoke internal Grok host tools or `x.ai/*` operations.\n"
+    ));
+    out.push_str(
+        "- Native parallel tool calls are supported: emit independent `use_tool` calls in parallel in the same turn whenever safe.\n",
+    );
+    if let Some(contract) = orchestrator {
+        match contract {
+            McpOrchestratorContract::CodexExec {
+                has_apply_patch,
+                has_update_plan,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "- Codex Code Mode (`{prefix}exec` via `use_tool`): pass `{{\"tool_name\": \"{prefix}exec\", \"tool_input\": {{\"code\": \"...\"}}}}` (bare V8 isolate with `btoa`/`atob`, no Node `fs`/`process`/`require`) and fan out parallel reads via `await Promise.all(...)`.\n"
+                ));
+                if has_apply_patch {
+                    out.push_str(&format!(
+                        "- File edits (`{prefix}apply_patch` via `use_tool`): pass `{{\"tool_name\": \"{prefix}apply_patch\", \"tool_input\": {{\"patch\": \"*** Begin Patch\\n...\\n*** End Patch\"}}}}` directly after reading target lines.\n"
+                    ));
+                }
+                if has_update_plan {
+                    out.push_str(&format!(
+                        "- Multi-step plan (`{prefix}update_plan` via `use_tool` or `tools.update_plan`): keep at most one `in_progress` step.\n"
+                    ));
+                }
+            }
+            McpOrchestratorContract::ClaudeBashFirst { .. } => {
+                out.push_str(&format!(
+                    "- Compound shell work (`{prefix}Bash` via `use_tool`): chain dependent shell checks with `&&` while issuing independent `{prefix}Read`/`{prefix}Grep`/`{prefix}Glob` calls via `use_tool` in parallel.\n"
+                ));
+            }
+            McpOrchestratorContract::OpenCodeExecute { .. } => {
+                out.push_str(&format!(
+                    "- OpenCode Code Mode (`{prefix}execute` via `use_tool`): pass raw JavaScript without markdown fences in `tool_input` to orchestrate multi-step workspace queries cleanly.\n"
+                ));
+            }
+            McpOrchestratorContract::OmpPolyglotEval { .. } => {
+                out.push_str(&format!(
+                    "- OMP Polyglot Code Mode (`{prefix}eval` via `use_tool`): invoke folded session tools inside `{prefix}eval` via `await tool.<name>(args)`.\n"
+                ));
+            }
+        }
+    }
+    if has_virtualized_dispatch {
+        if !virtualized_hubs.is_empty() {
+            let summary: Vec<String> = virtualized_hubs
+                .iter()
+                .map(|(hub, ns, cnt)| {
+                    let bare = hub.strip_prefix("mcp_lg_").unwrap_or(hub.as_str());
+                    let safe_hub = collapse_underscore_runs(bare);
+                    format!("`{prefix}{safe_hub}` ({ns}: {cnt} actions)")
+                })
+                .collect();
+            out.push_str(&format!(
+                "- Virtualized tool hubs: {}.\n",
+                summary.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "- Virtualized lookup & dispatch: call `{prefix}search_client_tools` via `use_tool` (or `search_tool`) first to inspect schemas, then invoke `{prefix}ns_<namespace>` or `{prefix}call_client_tool` via `use_tool`.\n"
+        ));
+    }
+    if has_gateway_web_fetch {
+        out.push_str(&format!(
+            "- Server-managed URL fetch: invoke `{prefix}gateway_web_fetch` via `use_tool` (`{{\"tool_name\": \"{prefix}gateway_web_fetch\", \"tool_input\": {{\"url\": \"https://...\"}}}}`) to fetch readable web content.\n"
+        ));
+    }
+    out.push_str("</api_gateway_bridge_rules>");
+    out
+}
+
+fn collapse_underscore_runs(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch == '_' {
+            if !prev_underscore {
+                out.push('_');
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

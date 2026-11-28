@@ -20,7 +20,7 @@ use liftgate_types::{
         ANTHROPIC_THOUGHT_SIGNATURE, AnthropicCountTokensResponse, AnthropicMessagesRequest,
         AnthropicMessagesResponse, AnthropicOutputBlock, AnthropicServerToolUsage, AnthropicUsage,
         AnthropicWebSearchResultItem, estimate_anthropic_tokens,
-        normalize_anthropic_request_with_options,
+        extract_anthropic_body_session_keys, normalize_anthropic_request_with_options,
     },
     canonical::{extract_markdown_links, extract_search_query_hint},
     config::{
@@ -31,7 +31,8 @@ use liftgate_types::{
         ModelModalities, OutputMessageContentPart, ReasoningSummaryPart, ResponseInlineError,
         ResponseObject, ResponseOutputItem, ResponseTextFormatConfig, ResponsesUsage,
         WebSearchAction, WebSearchSource, build_codex_model_catalog_with_tool_mode,
-        normalize_responses_request_with_options, split_namespaced_tool_name,
+        extract_openai_body_session_keys, normalize_responses_request_with_options,
+        split_namespaced_tool_name,
     },
     pricing::{MAX_PRICING_KEY_BYTES, ModelPrice},
     session_key::{INTERNAL_CODEX_LOCAL_SHELL_TOOL, INTERNAL_CODEX_TOOL_SEARCH_TOOL},
@@ -46,7 +47,9 @@ use crate::{
     acp_client::AcpBackend,
     context_capture::ContextCaptureIoError,
     error::{AcpError, GatewayError, RequestBodyError},
-    provider_runtime::execute_provider_aware_turn,
+    provider_runtime::{
+        compute_conversation_anchor_key, execute_provider_aware_turn_with_affinity,
+    },
     session_pool::SessionPool,
     telemetry::{TelemetryHub, unix_timestamp_ms},
     tool_catalog::build_session_tool_catalog,
@@ -793,27 +796,61 @@ async fn handle_create_response<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let resolved_provider = match state
-        .telemetry
-        .provider_registry()
-        .resolve_for_request(&req_uri_path, &req_headers)
-    {
-        Ok(r) => r,
-        Err(err) => return err.into_openai_response(),
-    };
-
     let req: CreateResponseRequest = match read_authenticated_json_body(&state, http_req).await {
         Ok(parsed) => parsed,
         Err(err) => return err.into_openai_response(),
     };
+    let body_session_keys = extract_openai_body_session_keys(&req);
+    let (mut resolved_provider, mut is_explicit_override) = match state
+        .telemetry
+        .provider_registry()
+        .resolve_for_turn_request(
+            &req_uri_path,
+            &req_headers,
+            &body_session_keys,
+            req.previous_response_id.as_deref(),
+            None,
+        ) {
+        Ok(r) => r,
+        Err(err) => return err.into_openai_response(),
+    };
 
-    let normalized = match normalize_responses_request_with_options(
+    let mut normalized = match normalize_responses_request_with_options(
         &req,
         resolved_provider.optimization.strip_billing_noise,
     ) {
         Ok(n) => n,
         Err(err) => return GatewayError::from(err).into_openai_response(),
     };
+    let conv_anchor =
+        compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
+    if !is_explicit_override
+        && body_session_keys.is_empty()
+        && req.previous_response_id.is_none()
+        && conv_anchor.is_some()
+        && let Ok((anchored, explicit)) = state
+            .telemetry
+            .provider_registry()
+            .resolve_for_turn_request(
+                &req_uri_path,
+                &req_headers,
+                &body_session_keys,
+                None,
+                conv_anchor.as_deref(),
+            )
+    {
+        if anchored.optimization.strip_billing_noise
+            != resolved_provider.optimization.strip_billing_noise
+            && let Ok(renorm) = normalize_responses_request_with_options(
+                &req,
+                anchored.optimization.strip_billing_noise,
+            )
+        {
+            normalized = renorm;
+        }
+        resolved_provider = anchored;
+        is_explicit_override = explicit;
+    }
     let CreateResponseRequest {
         model,
         input,
@@ -829,6 +866,8 @@ async fn handle_create_response<B: AcpBackend>(
         temperature,
         top_p,
         store,
+        prompt_cache_key: _,
+        user: _,
         metadata,
     } = req;
     drop((model, input, reasoning, include));
@@ -868,7 +907,7 @@ async fn handle_create_response<B: AcpBackend>(
         metadata: metadata.unwrap_or_default(),
     };
 
-    let turn_stream = match execute_provider_aware_turn(
+    let turn_stream = match execute_provider_aware_turn_with_affinity(
         Arc::clone(&state.backend),
         Arc::clone(&state.pool),
         &state.telemetry,
@@ -877,6 +916,10 @@ async fn handle_create_response<B: AcpBackend>(
         TaskProtocol::OpenaiResponses,
         normalized,
         resp_id,
+        &req_headers,
+        &body_session_keys,
+        conv_anchor.as_deref(),
+        is_explicit_override,
     )
     .await
     {
@@ -2782,19 +2825,20 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let resolved_provider = match state
+    let req: AnthropicMessagesRequest = match read_authenticated_json_body(&state, http_req).await {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_anthropic_response(),
+    };
+    let body_session_keys = extract_anthropic_body_session_keys(&req);
+    let (mut resolved_provider, mut is_explicit_override) = match state
         .telemetry
         .provider_registry()
-        .resolve_for_request(&req_uri_path, &req_headers)
+        .resolve_for_turn_request(&req_uri_path, &req_headers, &body_session_keys, None, None)
     {
         Ok(r) => r,
         Err(err) => return err.into_anthropic_response(),
     };
 
-    let req: AnthropicMessagesRequest = match read_authenticated_json_body(&state, http_req).await {
-        Ok(parsed) => parsed,
-        Err(err) => return err.into_anthropic_response(),
-    };
     let requested_model_echo = req.model.clone();
 
     let normalized = match normalize_anthropic_request_with_options(
@@ -2804,6 +2848,25 @@ async fn handle_anthropic_messages<B: AcpBackend>(
         Ok(n) => n,
         Err(err) => return GatewayError::from(err).into_anthropic_response(),
     };
+    let conv_anchor =
+        compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
+    if !is_explicit_override
+        && body_session_keys.is_empty()
+        && conv_anchor.is_some()
+        && let Ok((anchored, explicit)) = state
+            .telemetry
+            .provider_registry()
+            .resolve_for_turn_request(
+                &req_uri_path,
+                &req_headers,
+                &body_session_keys,
+                None,
+                conv_anchor.as_deref(),
+            )
+    {
+        resolved_provider = anchored;
+        is_explicit_override = explicit;
+    }
 
     let is_stream = normalized.stream;
     let render_opts = AnthropicRenderOptions {
@@ -2814,7 +2877,7 @@ async fn handle_anthropic_messages<B: AcpBackend>(
     };
     let msg_id = format!("msg_{}", generate_short_nonce());
 
-    let turn_stream = match execute_provider_aware_turn(
+    let turn_stream = match execute_provider_aware_turn_with_affinity(
         Arc::clone(&state.backend),
         Arc::clone(&state.pool),
         &state.telemetry,
@@ -2823,6 +2886,10 @@ async fn handle_anthropic_messages<B: AcpBackend>(
         TaskProtocol::AnthropicMessages,
         normalized,
         msg_id.clone(),
+        &req_headers,
+        &body_session_keys,
+        conv_anchor.as_deref(),
+        is_explicit_override,
     )
     .await
     {

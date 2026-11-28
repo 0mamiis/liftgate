@@ -150,6 +150,9 @@ pub enum GatewayError {
     #[error("provider `{provider_id}` is disabled")]
     ProviderDisabled { provider_id: String },
 
+    #[error("previous response `{response_id}` was not found")]
+    PreviousResponseNotFound { response_id: String },
+
     #[error("invalid HTTP request body")]
     InvalidBody {
         #[from]
@@ -191,9 +194,10 @@ impl GatewayError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
-            Self::ProviderDisabled { .. } | Self::InvalidBody { .. } | Self::Protocol { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
             Self::Acp { source } => Self::acp_status(source),
             Self::SharedAcp { source } => Self::acp_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
@@ -211,9 +215,10 @@ impl GatewayError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
-            Self::ProviderDisabled { .. } | Self::InvalidBody { .. } | Self::Protocol { .. } => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => StatusCode::BAD_REQUEST,
             Self::Acp { source } => Self::acp_anthropic_status(source),
             Self::SharedAcp { source } => Self::acp_anthropic_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
@@ -273,6 +278,9 @@ impl GatewayError {
             Self::PayloadTooLarge { .. } => ("invalid_request_error", "request_too_large"),
             Self::NotFound { .. } => ("not_found_error", "not_found"),
             Self::ProviderDisabled { .. } => ("invalid_request_error", "provider_disabled"),
+            Self::PreviousResponseNotFound { .. } => {
+                ("invalid_request_error", "previous_response_not_found")
+            }
             Self::InvalidBody { .. } => ("invalid_request_error", "invalid_request"),
             Self::Protocol { source } => {
                 if source.context_overflow_bytes().is_some() {
@@ -298,9 +306,10 @@ impl GatewayError {
             Self::Unauthorized => "authentication_error",
             Self::PayloadTooLarge { .. } => "request_too_large",
             Self::NotFound { .. } => "not_found_error",
-            Self::ProviderDisabled { .. } | Self::InvalidBody { .. } | Self::Protocol { .. } => {
-                "invalid_request_error"
-            }
+            Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. } => "invalid_request_error",
             Self::Acp { source } => Self::acp_anthropic_error_type(source),
             Self::SharedAcp { source } => Self::acp_anthropic_error_type(source),
             Self::UpstreamProviderHttp { anthropic_type, .. } => anthropic_type,
@@ -372,6 +381,7 @@ impl GatewayError {
             | Self::PayloadTooLarge { .. }
             | Self::NotFound { .. }
             | Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
             | Self::InvalidBody { .. }
             | Self::UpstreamProviderHttp { .. } => None,
         }
@@ -404,7 +414,9 @@ impl GatewayError {
 
     #[must_use]
     pub fn openai_param(&self) -> Option<&'static str> {
-        if self.context_overflow_tokens().is_some() {
+        if matches!(self, Self::PreviousResponseNotFound { .. }) {
+            Some("previous_response_id")
+        } else if self.context_overflow_tokens().is_some() {
             Some("input")
         } else {
             None
@@ -422,6 +434,9 @@ impl GatewayError {
             Self::ProviderDisabled { provider_id } => format!(
                 "Provider `{provider_id}` is disabled. Enable it via `lg providers` or `providers.json`."
             ),
+            Self::PreviousResponseNotFound { response_id } => {
+                format!("Previous response with id '{response_id}' not found.")
+            }
             Self::InvalidBody { source } => match source {
                 RequestBodyError::MalformedJson { source: json_err } => {
                     format!("Malformed JSON request body: {json_err}")

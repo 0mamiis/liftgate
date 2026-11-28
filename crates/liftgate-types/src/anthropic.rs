@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -39,6 +40,33 @@ pub struct AnthropicMessagesRequest {
     pub container: Option<Value>,
     #[serde(default)]
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub metadata: Option<BTreeMap<String, Value>>,
+}
+
+/// Extracts ordered, sanitized client session keys from an Anthropic `/v1/messages` body
+/// across Claude Code CLI (`metadata.user_id`), OpenCode, Oh My Pi (`omp`), and SDK callers.
+#[must_use]
+pub fn extract_anthropic_body_session_keys(req: &AnthropicMessagesRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(meta) = &req.metadata {
+        for field in [
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "thread_id",
+            "opencode_session_id",
+            "omp_session_id",
+        ] {
+            if let Some(raw) = meta.get(field).and_then(Value::as_str) {
+                crate::openai::push_clean_session_key(&mut out, "sess:id:", raw);
+            }
+        }
+        if let Some(uid_val) = meta.get("user_id") {
+            crate::openai::push_user_id_session_key(&mut out, uid_val);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]

@@ -3139,7 +3139,8 @@ fn upgrade_gateway_error(err: GatewayError, model: &ModelId) -> GatewayError {
         | GatewayError::ProviderDisabled { .. }
         | GatewayError::InvalidBody { .. }
         | GatewayError::Protocol { .. }
-        | GatewayError::UpstreamProviderHttp { .. } => err,
+        | GatewayError::UpstreamProviderHttp { .. }
+        | GatewayError::PreviousResponseNotFound { .. } => err,
     }
 }
 
@@ -4721,6 +4722,18 @@ fn sanitize_mcp_tool_result_text_with_policy(
     } else {
         std::borrow::Cow::Borrowed(raw_output)
     };
+    let is_patch_tool = client_tool_name.eq_ignore_ascii_case("apply_patch")
+        || client_tool_name.eq_ignore_ascii_case("patch");
+    if is_patch_tool {
+        if optimization.code_mode_enhancements
+            && let Some(diag) = crate::tool_calls::diagnose_apply_patch_failure(&term_clean)
+        {
+            return (diag, false);
+        }
+        if !crate::tool_calls::reports_apply_patch_failure(&term_clean) {
+            return (term_clean.into_owned(), false);
+        }
+    }
     let mut spilled = false;
     let mut sanitized = if allow_spill
         && spill_store.is_some()
@@ -4871,6 +4884,10 @@ fn build_mcp_tool_replies_with_policy(
         let (raw_out, is_error) = matched_results
             .remove(&pending.nonce_suffix)
             .unwrap_or_else(|| (String::new(), false));
+        let is_patch_tool = pending.client_name.eq_ignore_ascii_case("apply_patch")
+            || pending.client_name.eq_ignore_ascii_case("patch");
+        let effective_is_error =
+            is_error || (is_patch_tool && crate::tool_calls::reports_apply_patch_failure(&raw_out));
         let (sanitized, did_spill) = sanitize_mcp_tool_result_text_with_policy(
             &raw_out,
             &pending.client_name,
@@ -4891,7 +4908,7 @@ fn build_mcp_tool_replies_with_policy(
             &pending.call_id,
             &raw_out,
             Some(&sanitized),
-            is_error,
+            effective_is_error,
             did_spill,
             result_images
                 .remove(&pending.nonce_suffix)
@@ -4906,7 +4923,7 @@ fn build_mcp_tool_replies_with_policy(
         }
         diag_summary.push_str(&format!(
             "[mcp_tool_result name=\"{}\" id=\"{}\" is_error={}]\n{}",
-            pending.client_name, pending.call_id, is_error, sanitized
+            pending.client_name, pending.call_id, effective_is_error, sanitized
         ));
 
         let mut content = vec![McpContentItem::Text { text: sanitized }];
@@ -4952,7 +4969,10 @@ fn build_mcp_tool_replies_with_policy(
 
         replies.push((
             pending.nonce_suffix.clone(),
-            McpToolCallReply { content, is_error },
+            McpToolCallReply {
+                content,
+                is_error: effective_is_error,
+            },
         ));
     }
 
@@ -7154,5 +7174,55 @@ mod tests {
         let (sanitized_patch, _) = sanitize_mcp_tool_result_text(patch_out, "exec", &mut spill);
         assert!(sanitized_patch.contains("re-read the failed file's exact target line range"));
         assert!(sanitized_patch.contains("Promise.allSettled"));
+    }
+
+    #[test]
+    fn sanitize_apply_patch_verification_failure_pinpoints_mismatch_without_spilling() {
+        let tmp_dir = std::env::temp_dir().join(format!("lg-patch-diag-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+        let target_file = tmp_dir.join("sample.rs");
+        let mut disk_lines = Vec::new();
+        for i in 1..=350 {
+            if i == 180 {
+                disk_lines.push("    LocalReplyKind::SpillRead => {}".to_owned());
+            } else {
+                disk_lines.push(format!("    let item_{i} = compute_step({i});"));
+            }
+        }
+        std::fs::write(&target_file, disk_lines.join("\n")).expect("write sample.rs");
+
+        let mut expected_hunk = Vec::new();
+        for i in 20..=320 {
+            if i == 180 {
+                expected_hunk.push("    LocalReplyKind::SpillRead => {};".to_owned());
+            } else {
+                expected_hunk.push(format!("    let item_{i} = compute_step({i});"));
+            }
+        }
+        let raw_failure = format!(
+            "apply_patch verification failed: Failed to find expected lines in {}:\n{}",
+            target_file.display(),
+            expected_hunk.join("\n")
+        );
+        assert!(raw_failure.len() > MAX_INLINE_MCP_TOOL_RESULT_WITH_SPILL_BYTES);
+
+        let spill_dir = tmp_dir.join("spills");
+        let mut spill = Some(SpillStore::new(&spill_dir));
+        let (sanitized, did_spill) =
+            sanitize_mcp_tool_result_text(&raw_failure, "apply_patch", &mut spill);
+        assert!(
+            !did_spill,
+            "oversized echoed apply_patch hunk must be compacted into a pinpoint diagnostic instead of spilled"
+        );
+        assert!(sanitized.len() < 2_500);
+        assert!(sanitized.contains("file line 180"));
+        assert!(sanitized.contains("expected (in patch): `    LocalReplyKind::SpillRead => {};`"));
+        assert!(sanitized.contains("actual   (on disk) : `    LocalReplyKind::SpillRead => {}`"));
+        assert!(!sanitized.contains("omitted"));
+
+        let outcome = crate::tool_calls::ToolCallOutcome::from_client(&raw_failure, false);
+        assert_eq!(outcome.status, ToolCallStatus::Error);
+        assert_eq!(outcome.error_kind, Some(ToolCallErrorKind::ToolError));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
