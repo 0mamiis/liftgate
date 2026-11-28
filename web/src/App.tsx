@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   Library,
   Menu,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -21,10 +22,11 @@ import {
 import { LocaleToggle } from "@/components/LocaleToggle";
 import { ConnectionModal, ProbeModal } from "@/components/modals";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { Button, Dot, Note, Pill, Select } from "@/components/ui";
+import { Button, Dot, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { type ViewId, useHashRoute } from "@/hooks/useHashRoute";
 import { useI18n } from "@/lib/i18n";
+import { providerMeta, providerReadiness } from "@/lib/provider";
 import { isFailure } from "@/lib/toolcalls";
 import { CacheView } from "@/views/Cache";
 import { CatalogView } from "@/views/Catalog";
@@ -32,6 +34,7 @@ import { ContextView } from "@/views/Context";
 import { DiagnosticsView } from "@/views/Diagnostics";
 import { ModelsView } from "@/views/Models";
 import { OverviewView } from "@/views/Overview";
+import { ProvidersView } from "@/views/Providers";
 import { SessionsView } from "@/views/Sessions";
 import { ToolCallsView } from "@/views/ToolCalls";
 import { UsageView } from "@/views/Usage";
@@ -58,6 +61,7 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
   {
     group: "infra",
     items: [
+      { id: "providers", icon: Network },
       { id: "sessions", icon: Layers },
       { id: "models", icon: Sparkles },
       { id: "diagnostics", icon: Terminal },
@@ -77,7 +81,7 @@ function BrandMark(): React.JSX.Element {
 }
 
 export function App(): React.JSX.Element {
-  const { client, snapshot, connectionState, lastError, lowCacheRecords, toolCalls, refresh } = useGateway();
+  const { client, snapshot, connectionState, lastError, lowCacheRecords, toolCalls } = useGateway();
   const { m } = useI18n();
   const { view, arg, navigate } = useHashRoute();
   const title = m.shell.views[view];
@@ -92,26 +96,11 @@ export function App(): React.JSX.Element {
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [probeOpen, setProbeOpen] = useState(false);
   const [probeModel, setProbeModel] = useState("");
-  const [switchingOpt, setSwitchingOpt] = useState(false);
 
   const acp = snapshot?.acp_process;
   const providers = snapshot?.providers ?? [];
-  const activeProvider = snapshot?.active_provider ?? "agy";
+  const activeProvider = providers.find((p) => p.active) ?? null;
   const optMode = snapshot?.optimization_mode ?? "optimized";
-
-  const toggleOptimizationMode = (): void => {
-    if (switchingOpt) return;
-    const nextMode = optMode === "passthrough" ? "optimized" : "passthrough";
-    setSwitchingOpt(true);
-    void client
-      .setOptimizationPolicy({ mode: nextMode })
-      .then(() => refresh())
-      .finally(() => setSwitchingOpt(false));
-  };
-
-  const handleProviderChange = (nextId: string): void => {
-    void client.setActiveProvider(nextId).then(() => refresh());
-  };
   const defaultModel = acp?.default_model ?? "";
   useEffect(() => {
     if (probeModel === "" && defaultModel !== "") setProbeModel(defaultModel);
@@ -161,6 +150,13 @@ export function App(): React.JSX.Element {
     },
     sessions: { text: String(snapshot?.session_pool.sessions.length ?? 0) },
     models: { text: String(snapshot?.available_models.length ?? 0) },
+    providers:
+      providers.length > 0
+        ? {
+            text: String(providers.filter((p) => providerReadiness(p) === "ready").length),
+            title: providers.map((p) => `${p.id}: ${providerReadiness(p)}`).join("\n"),
+          }
+        : undefined,
     diagnostics: stderrLines > 0 ? { text: String(stderrLines), tone: "err" } : undefined,
   };
 
@@ -257,35 +253,23 @@ export function App(): React.JSX.Element {
               <Dot tone={status.tone} live={status.tone !== "ok"} />
               <span className="max-sm:hidden">{status.label}</span>
             </span>
-            {providers.length > 0 && (
-              <Select
-                ariaLabel={m.shell.providerSelectAria}
-                className="max-md:hidden min-w-[148px]"
-                value={activeProvider}
-                onChange={handleProviderChange}
-                options={providers
-                  .filter((p) => p.enabled)
-                  .map((p) => ({
-                    value: p.id,
-                    label: `${p.id} · ${p.default_model}`,
-                  }))}
-              />
-            )}
-            {snapshot?.optimization_mode && (
-              <Button
-                size="sm"
-                disabled={switchingOpt}
-                title={
-                  optMode === "passthrough"
-                    ? m.shell.optMode.toggleHintPassthrough
-                    : m.shell.optMode.toggleHintOptimized
-                }
-                onClick={toggleOptimizationMode}
+            {activeProvider && (
+              <button
+                type="button"
+                className="lg-provider-chip max-md:hidden"
+                data-mode={optMode}
+                aria-current={view === "providers" ? "page" : undefined}
+                title={m.shell.providerChip(activeProvider.id, m.shell.optShort[optMode])}
+                onClick={() => navigate("providers")}
               >
-                <Pill tone={optMode === "passthrough" ? "warn" : "ok"}>
-                  {m.shell.optMode[optMode]}
-                </Pill>
-              </Button>
+                <span
+                  className="lg-swatch"
+                  style={{ background: providerMeta(activeProvider.id).color }}
+                  aria-hidden="true"
+                />
+                <span className="lg-num">{activeProvider.id}</span>
+                <span className="lg-provider-chip-mode">{m.shell.optShort[optMode]}</span>
+              </button>
             )}
             <Button aria-label={m.shell.probe} onClick={() => openProbe()}>
               <Play />
@@ -320,7 +304,8 @@ export function App(): React.JSX.Element {
           {view === "cache" && <CacheView arg={arg} navigate={navigate} />}
           {view === "sessions" && <SessionsView arg={arg} navigate={navigate} />}
           {view === "models" && <ModelsView onProbe={openProbe} onEditPrices={() => navigate("usage")} />}
-          {view === "diagnostics" && <DiagnosticsView />}
+          {view === "providers" && <ProvidersView />}
+          {view === "diagnostics" && <DiagnosticsView onOpenProviders={() => navigate("providers")} />}
         </main>
       </div>
 

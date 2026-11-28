@@ -159,13 +159,14 @@ export function ProviderBadge({
   compact?: boolean;
   className?: string;
 }): React.JSX.Element {
+  const { m } = useI18n();
   const meta = providerMeta(id);
   const isPassthrough = mode === "passthrough";
   return (
     <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap", className)}>
       <span className="lg-swatch" style={{ background: meta.color }} aria-hidden="true" />
       <span className="lg-num">{compact ? meta.short : meta.label}</span>
-      {isPassthrough && <Pill tone="warn">passthrough</Pill>}
+      {isPassthrough && <Pill tone="warn">{m.shell.optShort.passthrough}</Pill>}
     </span>
   );
 }

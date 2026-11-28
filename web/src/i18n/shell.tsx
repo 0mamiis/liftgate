@@ -14,6 +14,7 @@ const zh = {
     cache: "缓存",
     sessions: "会话池",
     models: "模型",
+    providers: "Provider",
     diagnostics: "诊断与接入",
   },
   capturing: "捕获中",
@@ -35,16 +36,8 @@ const zh = {
   probe: "拨测",
   connection: "连接",
   connectionSettings: "连接设置",
-  providerSelectAria: "切换全局默认上游 Provider",
-  optMode: {
-    optimized: "智能优化",
-    passthrough: "纯透传观测",
-    custom: "自定义优化",
-    toggleHintOptimized:
-      "当前启用上下文蒸馏与工具虚拟化。点击切换为「纯透传观测 (Passthrough)」以无损采集 Harness 原始行为。",
-    toggleHintPassthrough:
-      "当前为「纯透传观测 (Passthrough)」：保留原始 System Prompt 与全量工具 Schema。点击恢复「智能优化」。",
-  },
+  providerChip: (id: string, mode: string) => `默认 Provider ${id} · ${mode}，点击管理`,
+  optShort: { optimized: "优化", passthrough: "透传", custom: "自定义" },
   demoNote: (code: React.ReactNode): React.ReactNode => (
     <>演示数据，未连接网关。去掉地址里的 {code} 即连接真实网关。</>
   ),
@@ -92,6 +85,7 @@ const en: ShellMessages = {
     cache: "Cache",
     sessions: "Session pool",
     models: "Models",
+    providers: "Providers",
     diagnostics: "Diagnostics",
   },
   capturing: "On",
@@ -113,16 +107,8 @@ const en: ShellMessages = {
   probe: "Probe",
   connection: "Connection",
   connectionSettings: "Connection settings",
-  providerSelectAria: "Switch active default upstream provider",
-  optMode: {
-    optimized: "Optimized",
-    passthrough: "Passthrough",
-    custom: "Custom Opt",
-    toggleHintOptimized:
-      "Prompt distillation & 0-RTT tool virtualization active. Click to switch to Passthrough (Observe-Only) to capture raw harness prompts & schemas verbatim.",
-    toggleHintPassthrough:
-      "Passthrough (Observe-Only) active: raw harness prompts & tool schemas forwarded verbatim. Click to re-enable Gateway Optimization.",
-  },
+  providerChip: (id, mode) => `Default provider ${id} · ${mode}; click to manage`,
+  optShort: { optimized: "Optimized", passthrough: "Passthrough", custom: "Custom" },
   demoNote: (code) => <>Demo data; no gateway connected. Remove {code} from the address to connect to a real gateway.</>,
   unreachable: (error, start) => (
     <>

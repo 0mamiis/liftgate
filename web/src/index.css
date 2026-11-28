@@ -937,6 +937,54 @@
     border-radius: 2px;
   }
 
+  /* Top-bar provider chip: default provider + optimization mode, opens #/providers. */
+  .lg-provider-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--lg-line-strong);
+    border-radius: 999px;
+    background: var(--lg-surface);
+    color: var(--lg-fg-2);
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 120ms, border-color 120ms, color 120ms;
+  }
+
+  .lg-provider-chip:hover,
+  .lg-provider-chip[aria-current="page"] {
+    background: var(--lg-hover);
+    color: var(--lg-fg);
+  }
+
+  .lg-provider-chip:focus-visible {
+    outline: 2px solid var(--lg-accent);
+    outline-offset: 2px;
+  }
+
+  .lg-provider-chip-mode {
+    padding-left: 6px;
+    border-left: 1px solid var(--lg-line-strong);
+    color: var(--lg-fg-3);
+  }
+
+  .lg-provider-chip[data-mode="passthrough"] .lg-provider-chip-mode {
+    color: var(--lg-warn-fg);
+  }
+
+  .lg-provider-chip[data-mode="custom"] .lg-provider-chip-mode {
+    color: var(--lg-accent-fg);
+  }
+
+  /* The default provider's card carries an accent edge so it is found at a glance. */
+  .lg-card[data-active] {
+    border-color: color-mix(in srgb, var(--lg-accent) 45%, var(--lg-line));
+    box-shadow: inset 3px 0 0 var(--lg-accent);
+  }
+
   .lg-num {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;

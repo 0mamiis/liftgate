@@ -57,25 +57,30 @@ export interface OptimizationPolicy {
   spill_truncation?: boolean | null;
 }
 
+/** Wire driver of a provider profile (`ProviderDriverKind::as_str`). */
 export type ProviderDriverKind =
-  | "agy-acp"
-  | "openai"
-  | "anthropic"
-  | "gemini"
-  | "codex-app-server"
-  | "grok-acp"
+  | "agy_acp"
+  | "openai_responses"
+  | "anthropic_messages"
+  | "google_gemini"
+  | "codex_app_server"
+  | "grok_acp"
   | (string & {});
 
 export type ProviderFamily = "stateful_session" | "stateless_http" | (string & {});
 
 export type UpstreamWireProtocol =
-  | "stateful_rpc"
+  | "acp_session"
+  | "app_server_session"
   | "openai_responses"
   | "anthropic_messages"
-  | "google_gemini"
+  | "google_generate_content"
   | (string & {});
 
 export type ToolWireMode = "acp_loopback_mcp" | "native_api_tools" | (string & {});
+
+/** Whether a provider can serve a request right now. */
+export type ProviderReadiness = "ready" | "missing_credentials" | "disabled" | "unknown";
 
 export interface ProviderTelemetrySummary {
   id: string;
@@ -86,6 +91,8 @@ export interface ProviderTelemetrySummary {
   tool_wire_mode: ToolWireMode;
   enabled: boolean;
   active: boolean;
+  /** Absent on gateways older than 0.3.0; derive from `enabled` / `auth_configured`. */
+  status?: ProviderReadiness;
   auth_configured: boolean;
   auth_source: string;
   endpoint?: string | null;
@@ -93,6 +100,25 @@ export interface ProviderTelemetrySummary {
   fast_model?: string | null;
   title_model?: string | null;
   spill_enabled: boolean;
+}
+
+/** `POST /api/telemetry/providers/test` success body. */
+export interface ProviderProbeReport {
+  ok: true;
+  provider_id: string;
+  driver: ProviderDriverKind;
+  latency_ms: number;
+  endpoint?: string;
+  binary?: string;
+  models_discovered?: number;
+}
+
+/** `POST /api/telemetry/providers/test` failure body (HTTP 502). */
+export interface ProviderProbeFailure {
+  ok: false;
+  provider_id: string;
+  kind: string;
+  error: string;
 }
 
 export interface SessionSummary {
