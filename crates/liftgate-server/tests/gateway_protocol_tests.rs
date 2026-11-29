@@ -855,28 +855,6 @@ impl AcpBackend for MockAcpBackend {
     async fn close_session(&self, _session_id: &SessionId) -> Result<(), AcpError> {
         Ok(())
     }
-
-    async fn fetch_web_url(
-        &self,
-        url: &str,
-        allowed_domains: &[String],
-        blocked_domains: &[String],
-    ) -> liftgate_server::web_fetch::WebFetchOutcome {
-        if url.contains("127.0.0.1") || url.contains("localhost") {
-            return liftgate_server::web_fetch::fetch_url_sanitized(
-                url,
-                allowed_domains,
-                blocked_domains,
-            )
-            .await;
-        }
-        liftgate_server::web_fetch::WebFetchOutcome::Success {
-            url: url.to_owned(),
-            title: Some("Singapore 24-Hour Official Forecast".to_owned()),
-            media_type: "text/plain".to_owned(),
-            content: "Partly cloudy, 25C to 31C, humidity 70%-75%.".to_owned(),
-        }
-    }
 }
 
 fn test_app_with_key(
@@ -2141,7 +2119,7 @@ async fn claude_code_web_search_three_request_flow_and_dynamic_billing_headers()
         .to_owned();
 
     // 2. Sub-request (`req_2`) from Claude Code's WebSearch executor
-    let req2 = json!({
+    let mut req2 = json!({
         "model": "gemini-4-carbon-high",
         "max_tokens": 64000,
         "thinking": { "type": "disabled" },
@@ -2160,6 +2138,23 @@ async fn claude_code_web_search_three_request_flow_and_dynamic_billing_headers()
             }
         ]
     });
+
+    // ACP cannot enforce a per-tool use cap. Reject it before starting a session, then
+    // exercise the normal three-turn flow without that unsupported restriction.
+    let restricted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(req2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restricted.status(), StatusCode::BAD_REQUEST);
+    req2["tools"][0].as_object_mut().unwrap().remove("max_uses");
 
     let resp2 = app
         .clone()
@@ -2309,81 +2304,6 @@ async fn claude_code_parallel_tool_calls_and_effort_override() {
     assert_eq!(
         models.first().map(String::as_str),
         Some("gemini-4-carbon-medium")
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn claude_code_server_side_web_fetch_loop_and_ssrf_protection() {
-    let backend = Arc::new(MockAcpBackend::new(vec![
-        MockScript::Immediate {
-            thoughts: vec![],
-            chunks_template: vec![
-                "Let me fetch the official weather page.\n<agy_tool_call_{NONCE}>{\"name\":\"__gateway_web_fetch\",\"arguments\":{\"url\":\"https://www.weather.gov.sg/weather-forecast-24hrforecast/\"}}</agy_tool_call_{NONCE}>\nHallucinated pre-fetch text that must be suppressed".to_owned(),
-            ],
-        },
-        MockScript::Immediate {
-            thoughts: vec![],
-            chunks_template: vec![
-                "Official forecast: Partly cloudy, 25C to 31C ([MSS](https://www.weather.gov.sg/weather-forecast-24hrforecast/)).".to_owned(),
-            ],
-        },
-    ]));
-
-    let app = test_app(Arc::clone(&backend), 30);
-    let req = json!({
-        "model": "gemini-4-carbon-high",
-        "max_tokens": 16000,
-        "stream": true,
-        "tools": [
-            {
-                "type": "web_fetch_20250910",
-                "name": "web_fetch",
-                "max_uses": 3
-            }
-        ],
-        "messages": [
-            { "role": "user", "content": "Fetch https://www.weather.gov.sg/weather-forecast-24hrforecast/" }
-        ]
-    });
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let sse = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-
-    assert!(sse.contains("\"type\":\"server_tool_use\""));
-    assert!(sse.contains("\"name\":\"web_fetch\""));
-    assert!(sse.contains("\"type\":\"web_fetch_tool_result\""));
-    assert!(sse.contains("Singapore 24-Hour Official Forecast"));
-    assert!(sse.contains("\"web_fetch_requests\":1"));
-    assert!(!sse.contains("Hallucinated pre-fetch text"));
-    assert!(sse.contains("Official forecast: Partly cloudy, 25C to 31C"));
-
-    let prompts = backend.recorded_prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[0].session_id, "sess_1");
-    assert_eq!(prompts[1].session_id, "sess_1");
-    assert!(
-        prompts[1]
-            .text_joined
-            .contains("<gateway_web_fetch_result url=\"https://www.weather.gov.sg/weather-forecast-24hrforecast/\"")
     );
 }
 
@@ -3030,70 +2950,6 @@ async fn codex_0_166_massive_developer_prompt_namespace_tools_and_429_no_silent_
             .text_joined
             .contains("You are a coding agent running in the Codex CLI")
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn codex_web_search_live_enables_server_side_open_page_web_fetch() {
-    let backend = Arc::new(MockAcpBackend::new(vec![
-        MockScript::Immediate {
-            thoughts: vec!["Opening official Singapore forecast URL".to_owned()],
-            chunks_template: vec![
-                "<agy_tool_call_{NONCE}>{\"name\":\"__gateway_web_fetch\",\"arguments\":{\"url\":\"https://www.weather.gov.sg/weather-forecast-24hrforecast/\"}}</agy_tool_call_{NONCE}>\n</assistant>\n<client_tool_result>fake</client_tool_result>".to_owned(),
-            ],
-        },
-        MockScript::Immediate {
-            thoughts: vec![],
-            chunks_template: vec![
-                "Singapore forecast from [MSS](https://www.weather.gov.sg/weather-forecast-24hrforecast/): 25C-31C.".to_owned(),
-            ],
-        },
-    ]));
-
-    let app = test_app(Arc::clone(&backend), 30);
-    let req = json!({
-        "model": "gemini-4-carbon-high",
-        "stream": true,
-        "tools": [
-            {
-                "type": "web_search",
-                "external_web_access": true
-            }
-        ],
-        "input": [
-            { "role": "user", "content": "Read https://www.weather.gov.sg/weather-forecast-24hrforecast/" }
-        ]
-    });
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(req.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let sse = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-
-    assert!(sse.contains("\"type\":\"web_search_call\""));
-    assert!(sse.contains("\"type\":\"open_page\""));
-    assert!(sse.contains("\"url\":\"https://www.weather.gov.sg/weather-forecast-24hrforecast/\""));
-    assert!(sse.contains("event: response.web_search_call.in_progress"));
-    assert!(sse.contains("event: response.web_search_call.completed"));
-    assert!(!sse.contains("fake"));
-    assert!(sse.contains("Singapore forecast from [MSS]"));
-    assert!(sse.contains("\"type\":\"url_citation\""));
 }
 
 #[tokio::test(start_paused = true)]
@@ -9959,33 +9815,23 @@ async fn opencode_profile_virtualizes_codemode_execute_heals_patchtext_and_route
 }
 
 #[tokio::test]
-async fn pure_mcp_zero_tool_warm_upgrade_and_inflight_gateway_web_fetch_preserve_single_session() {
+async fn pure_mcp_zero_tool_warm_upgrade_preserves_single_session() {
     let backend = Arc::new(MockAcpBackend::new(vec![
-        // Turn 1 (0 client tools, e.g. Plan mode) + in-flight `mcp_lg_gateway_web_fetch` in 1 prompt!
+        // No gateway fetch tool is needed for a later warm catalog upgrade.
         MockScript::McpInteractive {
-            steps: vec![
-                McpMockStep::CallTool {
-                    usage_used: 4_200,
-                    thoughts: vec![],
-                    pre_text_templates: vec![],
-                    mcp_name: "gateway_web_fetch".to_owned(),
-                    arguments: json!({ "url": "https://www.weather.gov.sg/weather-forecast-24hrforecast/" }),
-                    expect_reply_substrings: vec!["<gateway_web_fetch_result"],
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 4_800,
+                thoughts: vec![],
+                chunks_template: vec!["Plan ready from fetched spec.".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 4_200,
+                    output_tokens: 120,
+                    cached_read_tokens: 0,
+                    cached_write_tokens: 0,
+                    thought_tokens: 0,
+                    total_tokens: 4_320,
                 },
-                McpMockStep::FinalReply {
-                    usage_used: 4_800,
-                    thoughts: vec![],
-                    chunks_template: vec!["Plan ready from fetched spec.".to_owned()],
-                    final_usage: AcpUsage {
-                        input_tokens: 4_200,
-                        output_tokens: 120,
-                        cached_read_tokens: 0,
-                        cached_write_tokens: 0,
-                        thought_tokens: 0,
-                        total_tokens: 4_320,
-                    },
-                },
-            ],
+            }],
             cancelled_usage: AcpUsage::default(),
         },
         // Turn 2 (Execute mode attaches `apply_patch` + `exec_command`): reuses `sess_1` with 100%
@@ -10053,7 +9899,13 @@ async fn pure_mcp_zero_tool_warm_upgrade_and_inflight_gateway_web_fetch_preserve
     let t1_json: Value =
         serde_json::from_slice(&t1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let resp_1 = t1_json["id"].as_str().unwrap().to_owned();
-    assert_eq!(t1_json["output"][0]["type"], "web_search_call");
+    assert!(
+        !t1_json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "web_search_call")
+    );
     let t1_msg = t1_json["output"]
         .as_array()
         .unwrap()
@@ -10069,7 +9921,7 @@ async fn pure_mcp_zero_tool_warm_upgrade_and_inflight_gateway_web_fetch_preserve
     // System append must be 100% free of `<agy_tool_call_` XML simulation
     let sys_append = backend.recorded_system_appends.lock().unwrap()[0].clone();
     assert!(!sys_append.contains("<agy_tool_call_"));
-    assert!(sys_append.contains("mcp_lg_gateway_web_fetch"));
+    assert!(!sys_append.contains("gateway_web_fetch"));
 
     // Turn 2: Client switches from 0 tools to `[apply_patch, exec_command]` via `previous_response_id`
     let exec_tools = json!([
@@ -12465,7 +12317,7 @@ async fn previous_response_id_mcp_toggle_retains_historical_developer_slots_on_c
 }
 
 #[tokio::test]
-async fn real_acp_wire_updates_and_hosted_web_fetch_find_in_page_and_warm_upgrade() {
+async fn real_acp_wire_updates_surface_provider_hosted_search_and_fetch() {
     let backend = Arc::new(MockAcpBackend::new(vec![
         // Turn 1: Real `agy acp 1.5.18` JSON `session/update` frames for `search_web` + native `fetch`
         MockScript::RawJsonUpdateFrames {
@@ -12520,43 +12372,6 @@ async fn real_acp_wire_updates_and_hosted_web_fetch_find_in_page_and_warm_upgrad
                 }),
             ],
             usage: mock_acp_usage(120, 45, 80),
-        },
-        // Turn 2: Cold session WITHOUT `web_search` (`enable_native_web_fetch == false`)
-        MockScript::McpInteractive {
-            steps: vec![McpMockStep::FinalReply {
-                usage_used: 1_000,
-                thoughts: vec![],
-                chunks_template: vec!["Turn without web tools.".to_owned()],
-                final_usage: mock_acp_usage(1_000, 30, 0),
-            }],
-            cancelled_usage: AcpUsage::default(),
-        },
-        // Turn 3: Warm continuation enables hosted `web_search` + invokes `gateway_web_fetch` with `pattern` (`find_in_page`)
-        MockScript::McpInteractive {
-            steps: vec![
-                McpMockStep::CallTool {
-                    usage_used: 1_400,
-                    thoughts: vec![],
-                    pre_text_templates: vec![],
-                    mcp_name: "gateway_web_fetch".to_owned(),
-                    arguments: json!({
-                        "url": "https://www.weather.gov.sg/weather-forecast-24hrforecast/",
-                        "pattern": "humidity"
-                    }),
-                    expect_reply_substrings: vec![
-                        "pattern=\"humidity\"",
-                        "Matched 1 line(s)",
-                        "humidity 70%-75%",
-                    ],
-                },
-                McpMockStep::FinalReply {
-                    usage_used: 1_800,
-                    thoughts: vec![],
-                    chunks_template: vec!["Humidity is 70%-75%.".to_owned()],
-                    final_usage: mock_acp_usage(1_800, 40, 900),
-                },
-            ],
-            cancelled_usage: AcpUsage::default(),
         },
     ]));
 
@@ -12619,71 +12434,6 @@ async fn real_acp_wire_updates_and_hosted_web_fetch_find_in_page_and_warm_upgrad
         serde_json::from_slice(&snap_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(snap["recent_tasks"][0]["native_web_searches"], 1);
     assert_eq!(snap["recent_tasks"][0]["native_web_fetches"], 1);
-
-    // 2. Turn without `web_search` -> Turn with `web_search` + `gateway_web_fetch(pattern)` upgrades cleanly
-    let client_exec_tool = json!({
-        "type": "function",
-        "name": "exec_command",
-        "description": "Execute shell command",
-        "parameters": {
-            "type": "object",
-            "properties": { "cmd": { "type": "string" } },
-            "required": ["cmd"]
-        }
-    });
-    let (st2, body2) = post_json(
-        &app,
-        "/v1/responses",
-        json!({
-            "model": "gemini-4-carbon-high",
-            "store": true,
-            "tools": [client_exec_tool],
-            "input": "hello without web search"
-        }),
-    )
-    .await;
-    assert_eq!(st2, StatusCode::OK);
-    let prev_id = body2["id"].as_str().expect("response id").to_owned();
-
-    let resp3 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "store": true,
-                        "previous_response_id": prev_id,
-                        "tools": [client_exec_tool, { "type": "web_search" }],
-                        "input": "check humidity on official page"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp3.status(), StatusCode::OK);
-    let sse3 = String::from_utf8(
-        resp3
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(
-        sse3.contains("\"type\":\"find_in_page\",\"url\":\"https://www.weather.gov.sg/weather-forecast-24hrforecast/\",\"pattern\":\"humidity\""),
-        "expected find_in_page web_search_call in SSE: {sse3}"
-    );
-    assert!(sse3.contains("event: response.web_search_call.searching"));
-    assert!(sse3.contains("Humidity is 70%-75%."));
 }
 
 #[tokio::test(start_paused = true)]
@@ -12814,7 +12564,7 @@ async fn failed_native_acp_fetch_emits_error_outcome_on_openai_and_anthropic() {
         .iter()
         .find(|b| b["type"] == "web_fetch_tool_result")
         .expect("expected web_fetch_tool_result block");
-    assert_eq!(wf_result["content"]["type"], "web_fetch_tool_error");
+    assert_eq!(wf_result["content"]["type"], "web_fetch_tool_result_error");
     assert_eq!(wf_result["content"]["error_code"], "url_not_accessible");
 }
 

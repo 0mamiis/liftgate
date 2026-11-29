@@ -158,7 +158,6 @@ fn codex_profile_virtualizes_128_tools_preserving_eager_exec_and_dehydrating_ts_
                 assert!(text.contains("line 4"), "got: {text}");
             }
             VirtualizedCallDecision::ForwardToClient { .. }
-            | VirtualizedCallDecision::GatewayWebFetch { .. }
             | VirtualizedCallDecision::ReadContextSpill { .. } => {
                 panic!("malformed apply_patch must be caught in 0-RTT preflight")
             }
@@ -186,9 +185,8 @@ fn codex_profile_virtualizes_128_tools_preserving_eager_exec_and_dehydrating_ts_
             VirtualizedCallDecision::LocalReply { text, .. } => {
                 panic!("expected coalesced ForwardToClient, got LocalReply: {text}")
             }
-            VirtualizedCallDecision::GatewayWebFetch { .. }
-            | VirtualizedCallDecision::ReadContextSpill { .. } => {
-                panic!("unexpected GatewayWebFetch or ReadContextSpill")
+            VirtualizedCallDecision::ReadContextSpill { .. } => {
+                panic!("unexpected ReadContextSpill")
             }
         }
     let exec_cmd_wire = cat
@@ -231,7 +229,6 @@ fn codex_profile_virtualizes_128_tools_preserving_eager_exec_and_dehydrating_ts_
             assert!(text.contains("declare const tools:"));
         }
         VirtualizedCallDecision::ForwardToClient { .. }
-        | VirtualizedCallDecision::GatewayWebFetch { .. }
         | VirtualizedCallDecision::ReadContextSpill { .. } => {
             panic!("search_client_tools must resolve locally in 0-RTT")
         }
@@ -377,7 +374,6 @@ fn claude_code_profile_groups_pascal_families_dedupes_plugins_and_backfills_stan
             assert_eq!(arguments, r#"{"id":"t-1"}"#);
         }
         VirtualizedCallDecision::LocalReply { .. }
-        | VirtualizedCallDecision::GatewayWebFetch { .. }
         | VirtualizedCallDecision::ReadContextSpill { .. } => {
             panic!("valid TaskCreate hub call must forward to client")
         }
@@ -400,7 +396,6 @@ fn claude_code_profile_groups_pascal_families_dedupes_plugins_and_backfills_stan
             assert_eq!(arguments, r##"{"selector":"#submit"}"##);
         }
         VirtualizedCallDecision::LocalReply { .. }
-        | VirtualizedCallDecision::GatewayWebFetch { .. }
         | VirtualizedCallDecision::ReadContextSpill { .. } => {
             panic!("valid playwright plugin hub call must forward to client")
         }
@@ -475,7 +470,6 @@ fn custom_zst_harness_profile_monomorphizes_and_preserves_profile_across_warm_re
             assert_eq!(client_name, "lsp_op_99");
         }
         VirtualizedCallDecision::LocalReply { .. }
-        | VirtualizedCallDecision::GatewayWebFetch { .. }
         | VirtualizedCallDecision::ReadContextSpill { .. } => {
             panic!("dynamically synced tool must route through custom profile's `ns__lsp` hub")
         }
@@ -499,39 +493,15 @@ fn extract_custom_tool_input_ignores_tool_summary_and_null() {
 }
 
 #[test]
-fn zero_tool_session_with_gateway_web_fetch_hot_syncs_dynamic_tools_without_recreating_session() {
-    let cat = partition_tools_for_mcp_session(
-        ProtocolHint::OpenAiResponses,
-        &[],
-        true,
-        &mut NoopSpillSink,
-    );
+fn zero_tool_session_hot_syncs_dynamic_tools_without_recreating_session() {
+    let cat =
+        partition_tools_for_mcp_with_hint(ProtocolHint::OpenAiResponses, &[], &mut NoopSpillSink);
     assert!(cat.has_virtualized_dispatch);
-    assert!(cat.has_gateway_web_fetch);
-    assert_eq!(cat.wire_tools.len(), 3);
-    assert_eq!(
-        cat.routing_table.resolve_call(
-            GATEWAY_WEB_FETCH_MCP_NAME,
-            &json!({ "url": "https://example.com/docs" }),
-            &[],
-        ),
-        VirtualizedCallDecision::GatewayWebFetch {
-            url: "https://example.com/docs".to_owned(),
-            pattern: None,
-        }
+    assert!(
+        !cat.wire_tools
+            .iter()
+            .any(|tool| tool.name == "gateway_web_fetch")
     );
-    assert_eq!(
-        cat.routing_table.resolve_call(
-            GATEWAY_WEB_FETCH_MCP_NAME,
-            &json!({ "url": "https://example.com/docs", "pattern": "rate limit" }),
-            &[],
-        ),
-        VirtualizedCallDecision::GatewayWebFetch {
-            url: "https://example.com/docs".to_owned(),
-            pattern: Some("rate limit".to_owned()),
-        }
-    );
-
     let hot_tools = vec![
         CanonicalToolSpec {
             name: "apply_patch".to_owned(),
@@ -972,8 +942,7 @@ fn omp_default_16_builtin_tools_elide_subordinates_into_eval_with_full_prelude()
         detect_harness(ProtocolHint::OpenAiResponses, &tools),
         DetectedHarness::Omp
     );
-    let cat =
-        partition_tools_for_mcp_session(ProtocolHint::OpenAiResponses, &tools, true, &mut spill);
+    let cat = partition_tools_for_mcp_with_hint(ProtocolHint::OpenAiResponses, &tools, &mut spill);
     assert!(
         cat.virtualized_hubs.is_empty(),
         "16 default omp tools must bypass hub folding"
@@ -1105,8 +1074,7 @@ fn omp_large_toolset_virtualizes_mcp_and_memory_while_preserving_hashline_edit()
         ));
     }
 
-    let cat =
-        partition_tools_for_mcp_session(ProtocolHint::OpenAiResponses, &tools, true, &mut spill);
+    let cat = partition_tools_for_mcp_with_hint(ProtocolHint::OpenAiResponses, &tools, &mut spill);
     assert!(cat.has_virtualized_dispatch);
     assert!(cat.wire_tools.len() <= VirtualizerBudget::OMP_AGY_ACP.max_eager_tools);
 
@@ -1289,10 +1257,9 @@ fn omp_large_toolset_virtualizes_mcp_and_memory_while_preserving_hashline_edit()
         detect_harness(ProtocolHint::OpenAiResponses, &no_code_mode_tools),
         DetectedHarness::Omp
     );
-    let no_cm_cat = partition_tools_for_mcp_session(
+    let no_cm_cat = partition_tools_for_mcp_with_hint(
         ProtocolHint::OpenAiResponses,
         &no_code_mode_tools,
-        false,
         &mut spill,
     );
     let no_cm_names: Vec<&str> = no_cm_cat
@@ -1350,8 +1317,7 @@ fn codex_with_single_underscore_mcp_integrations_stays_codex_and_generic_eval_ha
         DetectedHarness::Codex,
         "single-underscore MCP integrations must never flip a Codex session into OMP"
     );
-    let cat =
-        partition_tools_for_mcp_session(ProtocolHint::OpenAiResponses, &tools, true, &mut spill);
+    let cat = partition_tools_for_mcp_with_hint(ProtocolHint::OpenAiResponses, &tools, &mut spill);
     assert_eq!(cat.profile_id, "codex");
     assert_eq!(
         cat.orchestrator_contract(),
@@ -1401,12 +1367,8 @@ fn opencode_profile_emits_full_and_partial_execute_orchestrator_contracts() {
         detect_harness(ProtocolHint::AnthropicMessages, &full_tools),
         DetectedHarness::OpenCode
     );
-    let full_cat = partition_tools_for_mcp_session(
-        ProtocolHint::AnthropicMessages,
-        &full_tools,
-        true,
-        &mut spill,
-    );
+    let full_cat =
+        partition_tools_for_mcp_with_hint(ProtocolHint::AnthropicMessages, &full_tools, &mut spill);
     assert_eq!(full_cat.profile_id, "opencode");
     assert_eq!(
         full_cat.orchestrator_contract(),
@@ -1438,10 +1400,9 @@ fn opencode_profile_emits_full_and_partial_execute_orchestrator_contracts() {
             }),
         ),
     ];
-    let partial_cat = partition_tools_for_mcp_session(
+    let partial_cat = partition_tools_for_mcp_with_hint(
         ProtocolHint::AnthropicMessages,
         &partial_tools,
-        true,
         &mut spill,
     );
     assert_eq!(
@@ -1526,7 +1487,6 @@ fn omp_eval_typed_signatures_intent_backfill_direct_preflight_and_spill_reader()
         ProtocolHint::OpenAiResponses,
         &tools,
         McpSessionOptions {
-            enable_gateway_web_fetch: true,
             enable_context_spill_reader: true,
         },
         &mut spill,
@@ -1768,7 +1728,6 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
         ProtocolHint::OpenAiResponses,
         &medium_codex,
         McpSessionOptions {
-            enable_gateway_web_fetch: true,
             enable_context_spill_reader: true,
         },
         &mut spill,
@@ -1800,7 +1759,6 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
         ProtocolHint::OpenAiResponses,
         &codex_with_plan,
         McpSessionOptions {
-            enable_gateway_web_fetch: true,
             enable_context_spill_reader: true,
         },
         &mut spill,
@@ -1873,12 +1831,8 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
             json!({"type": "object", "properties": {"repo": {"type": "string"}}}),
         ));
     }
-    let claude_cat = partition_tools_for_mcp_session(
-        ProtocolHint::AnthropicMessages,
-        &claude_std,
-        false,
-        &mut spill,
-    );
+    let claude_cat =
+        partition_tools_for_mcp_with_hint(ProtocolHint::AnthropicMessages, &claude_std, &mut spill);
     assert_eq!(claude_cat.profile_id, "claude-code");
     assert!(claude_cat.is_passthrough);
     assert_eq!(
@@ -1896,10 +1850,9 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
         "Persistent Code Mode REPL.",
         json!({"type": "object", "properties": {"code": {"type": "string"}}}),
     ));
-    let claude_repl_cat = partition_tools_for_mcp_session(
+    let claude_repl_cat = partition_tools_for_mcp_with_hint(
         ProtocolHint::AnthropicMessages,
         &claude_with_repl,
-        false,
         &mut spill,
     );
     assert_eq!(claude_repl_cat.orchestrator_contract(), None);
@@ -2034,10 +1987,9 @@ fn describe_attributes_omp_folded_tools_to_the_eval_orchestrator() {
             json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         ));
     }
-    let cat = partition_tools_for_mcp_session(
+    let cat = partition_tools_for_mcp_with_hint(
         ProtocolHint::OpenAiResponses,
         &tools,
-        false,
         &mut NoopSpillSink,
     );
     let described = cat.routing_table.describe(&cat);
@@ -2094,7 +2046,6 @@ fn native_api_mode_keeps_medium_toolsets_pure_and_virtualizes_massive_suites_wit
     let cat_small = crate::partition_tools_for_native_api(
         ProtocolHint::OpenAiResponses,
         &small,
-        false,
         None,
         &mut NoopSpillSink,
     );
@@ -2113,7 +2064,6 @@ fn native_api_mode_keeps_medium_toolsets_pure_and_virtualizes_massive_suites_wit
     let cat_massive = crate::partition_tools_for_native_api(
         ProtocolHint::OpenAiResponses,
         &massive,
-        false,
         None,
         &mut NoopSpillSink,
     );

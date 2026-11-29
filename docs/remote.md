@@ -36,8 +36,7 @@ standard `/v1/responses` and `/v1/messages` HTTP + SSE streams:
     reads slices and searches via the gateway-local `mcp_lg_read_context_spill`
     tool in 0-RTT, local clients never need filesystem access to the remote
     spill directory.
-  - **Server-side web fetch & Flash fast lanes**: `mcp_lg_gateway_web_fetch`
-    runs on the remote gateway, and session titles, summaries, and classifier
+  - **Provider-hosted web tools & Flash fast lanes**: URLs are fetched by the provider, not the remote gateway, and session titles, summaries, and classifier
     sub-requests route to ephemeral Flash sessions without evicting your active
     coding session.
 

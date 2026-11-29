@@ -882,7 +882,6 @@ async fn handle_get_response<B: AcpBackend>(
 )]
 struct OpenAiRenderOptions {
     emit_web_search_items: bool,
-    force_web_search: bool,
     emit_web_fetch_items: bool,
     emit_tool_search_items: bool,
     include_encrypted_reasoning: bool,
@@ -981,7 +980,6 @@ async fn handle_create_response<B: AcpBackend>(
     let render_opts = OpenAiRenderOptions {
         emit_web_search_items: normalized.enable_native_web_search
             && !normalized.gateway_web_search_injected,
-        force_web_search: normalized.force_native_web_search,
         emit_web_fetch_items: normalized.enable_native_web_fetch
             && !normalized.gateway_web_fetch_injected,
         emit_tool_search_items: tools.iter().any(|t| t.tool_type == "tool_search"),
@@ -1127,10 +1125,14 @@ async fn collect_openai_response(
                 outcome,
             } => {
                 if opts.emit_web_fetch_items || opts.emit_web_search_items {
-                    let (url, item_status) = match outcome {
-                        WebFetchOutcome::Success { url, .. } => (url, "completed"),
-                        WebFetchOutcome::Error { url, .. } => (url, "failed"),
-                    };
+                    let (url, item_status) = (
+                        outcome.url().to_owned(),
+                        if outcome.is_success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    );
                     if !call_id.is_empty()
                         && let Some(&idx) = fetch_index_by_id.get(&call_id)
                     {
@@ -1180,10 +1182,6 @@ async fn collect_openai_response(
                 return GatewayError::SharedAcp { source: err }.into_openai_response();
             }
         }
-    }
-
-    if opts.emit_web_search_items && opts.force_web_search && search_items.is_empty() {
-        search_items.push((generate_short_nonce(), opts.query_hint.clone(), "completed"));
     }
 
     if !thought_text.trim().is_empty() {
@@ -1333,7 +1331,6 @@ fn stream_openai_responses(
         let mut open_client_tools: HashMap<String, OpenStreamingToolItem> = HashMap::new();
         let mut emitted_client_tool_item = false;
         let mut used_web_grounding = false;
-        let mut emitted_search_count: usize = 0;
         let mut leading_ws_buf = String::new();
         let mut finalized_items: Vec<ResponseOutputItem> = Vec::new();
         let mut final_usage = AcpUsage::default();
@@ -1583,7 +1580,6 @@ fn stream_openai_responses(
                                 .await;
                                 (idx, ws_id, init_q)
                             };
-                        emitted_search_count = emitted_search_count.saturating_add(1);
                         let done_status = if status == "failed" {
                             "failed"
                         } else {
@@ -1723,10 +1719,14 @@ fn stream_openai_responses(
                         continue;
                     }
                     used_web_grounding = true;
-                    let (outcome_url, done_status) = match outcome {
-                        WebFetchOutcome::Success { url, .. } => (url, "completed"),
-                        WebFetchOutcome::Error { url, .. } => (url, "failed"),
-                    };
+                    let (outcome_url, done_status) = (
+                        outcome.url().to_owned(),
+                        if outcome.is_success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    );
                     let (idx, ws_id, url, resolved_pat) =
                         if let Some((idx, ws_id, prev_url, prev_pat)) =
                             open_fetches.remove(&call_id)
@@ -1824,62 +1824,6 @@ fn stream_openai_responses(
                         &mut finalized_items,
                     )
                     .await;
-                    if opts.emit_web_search_items
-                        && opts.force_web_search
-                        && emitted_search_count == 0
-                        && open_searches.is_empty()
-                    {
-                        used_web_grounding = true;
-                        emitted_search_count = 1;
-                        let ws_idx = output_index;
-                        output_index += 1;
-                        let ws_id = format!("ws_{}", generate_short_nonce());
-                        let synth_item = ResponseOutputItem::WebSearchCall {
-                            id: ws_id.clone(),
-                            status: "completed".to_owned(),
-                            action: Some(WebSearchAction {
-                                action_type: "search".to_owned(),
-                                query: opts.query_hint.clone(),
-                                url: None,
-                                pattern: None,
-                                sources: None,
-                            }),
-                        };
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.output_item.added",
-                            &json!({
-                                "type": "response.output_item.added",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item": &synth_item,
-                            }),
-                        )
-                        .await;
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.web_search_call.completed",
-                            &json!({
-                                "type": "response.web_search_call.completed",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item_id": ws_id,
-                            }),
-                        )
-                        .await;
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.output_item.done",
-                            &json!({
-                                "type": "response.output_item.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item": &synth_item,
-                            }),
-                        )
-                        .await;
-                        finalized_items.push(synth_item);
-                    }
 
                     if active_message.is_none() && delta.trim().is_empty() {
                         leading_ws_buf.push_str(&delta);
@@ -2909,7 +2853,6 @@ async fn close_active_message(
 #[derive(Clone, Debug)]
 struct AnthropicRenderOptions {
     emit_web_search: bool,
-    force_web_search: bool,
     emit_web_fetch: bool,
     query_hint: Option<String>,
 }
@@ -2985,7 +2928,6 @@ async fn handle_anthropic_messages<B: AcpBackend>(
     let render_opts = AnthropicRenderOptions {
         emit_web_search: normalized.enable_native_web_search
             && !normalized.gateway_web_search_injected,
-        force_web_search: normalized.force_native_web_search,
         emit_web_fetch: normalized.enable_native_web_fetch
             && !normalized.gateway_web_fetch_injected,
         query_hint: extract_search_query_hint(&normalized.messages),
@@ -3134,10 +3076,7 @@ async fn collect_anthropic_messages(
                             });
                             current_text.clear();
                         }
-                        let outcome_url = match &outcome {
-                            WebFetchOutcome::Success { url, .. }
-                            | WebFetchOutcome::Error { url, .. } => url.clone(),
-                        };
+                        let outcome_url = outcome.url().to_owned();
                         web_fetch_requests = web_fetch_requests.saturating_add(1);
                         content.push(AnthropicOutputBlock::ServerToolUse {
                             id: srv_id.clone(),
@@ -3191,13 +3130,6 @@ async fn collect_anthropic_messages(
             tool_use_id: srv_id,
             content: build_anthropic_web_fetch_result_content(&synth_outcome),
         });
-    }
-
-    if opts.emit_web_search && opts.force_web_search && search_order.is_empty() {
-        let synth_id = generate_short_nonce();
-        search_order.push(synth_id.clone());
-        seen_searches.insert(synth_id, opts.query_hint.clone());
-        web_search_requests = 1;
     }
 
     let mut ordered_blocks = Vec::new();
@@ -3596,10 +3528,7 @@ fn stream_anthropic_messages(
                         )
                         .await;
                         close_anthropic_text(&sse_tx, &mut active_text_idx).await;
-                        let outcome_url = match &outcome {
-                            WebFetchOutcome::Success { url, .. }
-                            | WebFetchOutcome::Error { url, .. } => url.clone(),
-                        };
+                        let outcome_url = outcome.url().to_owned();
                         emit_anthropic_server_tool_use(
                             &sse_tx,
                             &mut next_block_idx,
@@ -3642,40 +3571,6 @@ fn stream_anthropic_messages(
                         &mut active_thinking_has_sig,
                     )
                     .await;
-
-                    // If a forced web search turn produced grounded prose directly without a
-                    // separate ACP `ToolCall` notification, synthesize the `server_tool_use`
-                    // block so Claude Code always records `Did 1 search` + extracted sources.
-                    if opts.emit_web_search
-                        && opts.force_web_search
-                        && web_search_requests == 0
-                        && pending_search_result_srv_ids.is_empty()
-                    {
-                        if !ensure_anthropic_message_started(
-                            &sse_tx,
-                            &mut message_started,
-                            &msg_id,
-                            &model_name,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                        close_anthropic_text(&sse_tx, &mut active_text_idx).await;
-                        let srv_id = format!("srvtoolu_{}", generate_short_nonce());
-                        let q = opts.query_hint.clone().unwrap_or_default();
-                        emit_anthropic_server_tool_use(
-                            &sse_tx,
-                            &mut next_block_idx,
-                            &srv_id,
-                            "web_search",
-                            &json!({ "query": q }),
-                        )
-                        .await;
-                        emitted_any_block = true;
-                        web_search_requests = 1;
-                        pending_search_result_srv_ids.push(srv_id);
-                    }
 
                     // Buffer post-search prose until completion so we can populate
                     // `web_search_tool_result.content` with actual `[Title](https://...)` hits
@@ -4232,6 +4127,7 @@ fn build_anthropic_web_search_results(text: &str) -> Vec<AnthropicWebSearchResul
 
 fn build_anthropic_web_fetch_result_content(outcome: &WebFetchOutcome) -> Value {
     match outcome {
+        WebFetchOutcome::Provider { content, .. } => content.clone(),
         WebFetchOutcome::Success {
             url,
             title,
@@ -4252,7 +4148,7 @@ fn build_anthropic_web_fetch_result_content(outcome: &WebFetchOutcome) -> Value 
             }
         }),
         WebFetchOutcome::Error { error_code, .. } => json!({
-            "type": "web_fetch_tool_error",
+            "type": "web_fetch_tool_result_error",
             "error_code": error_code
         }),
     }

@@ -20,10 +20,9 @@ use crate::{
     transport::{HttpRequestSpec, HttpSseStream, HttpSseTransport},
 };
 
-/// Outbound tool definition prepared for a stateless Platform HTTP API.
-/// Outbound tool definition prepared for a stateless Platform HTTP API.
 static NEXT_GEMINI_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Outbound tool definition prepared for a stateless Platform HTTP API.
 #[derive(Clone, Debug)]
 pub struct NativeWireTool {
     pub name: String,
@@ -50,6 +49,9 @@ pub struct NativeDriverInput {
     pub messages: Vec<CanonicalMessage>,
     pub tools: Vec<NativeWireTool>,
     pub enable_native_web_search: bool,
+    pub enable_native_web_fetch: bool,
+    pub hosted_web_policy: liftgate_types::canonical::HostedWebPolicy,
+    pub forced_web_tool: Option<&'static str>,
     /// Provider-issued `call_id -> thoughtSignature` map preserved across Gemini tool continuations.
     pub thought_signatures: HashMap<String, String>,
     pub prompt_cache_key: Option<String>,
@@ -84,6 +86,12 @@ pub enum NativeStreamEvent {
         arguments_json: String,
         is_custom: bool,
         thought_signature: Option<String>,
+    },
+    HostedWeb(liftgate_provider_stateful::adapters::HostedWebActivity),
+    /// The upstream Messages result, or URL Context metadata if the provider omits the document.
+    HostedFetchResult {
+        url: String,
+        content: Value,
     },
     WebSearch {
         query: String,
@@ -135,15 +143,14 @@ pub async fn open_driver_sse_step<T: HttpSseTransport>(
         Err(PlatformApiError::InvalidRequest {
             status: 400,
             ref message,
-        }) if matches!(input.driver, ProviderDriverKind::OpenAiResponses)
+        }) if input.forced_web_tool.is_none()
+            && matches!(input.driver, ProviderDriverKind::OpenAiResponses)
             && !is_official_openai_endpoint(&input.endpoint)
-            && (input.enable_native_web_search
-                || input.prompt_cache_key.is_some()
+            && (input.prompt_cache_key.is_some()
                 || input.tools.iter().any(|t| t.is_custom_freeform))
             && is_custom_endpoint_extension_rejection(message) =>
         {
             let mut sanitized = input.clone();
-            sanitized.enable_native_web_search = false;
             sanitized.prompt_cache_key = None;
             for tool in &mut sanitized.tools {
                 tool.is_custom_freeform = false;
@@ -569,8 +576,21 @@ fn build_openai_responses_request(
             tools_json.push(obj);
         }
     }
-    if input.enable_native_web_search {
-        tools_json.push(json!({ "type": "web_search_preview" }));
+    if input.enable_native_web_search || input.enable_native_web_fetch {
+        let mut tool = json!({"type":"web_search"});
+        let policy = &input.hosted_web_policy;
+        if policy.offline_only {
+            tool["external_web_access"] = Value::Bool(false);
+        }
+        let limits = if policy.search == Default::default() {
+            &policy.fetch
+        } else {
+            &policy.search
+        };
+        if !limits.allowed_domains.is_empty() || !limits.blocked_domains.is_empty() {
+            tool["filters"] = json!(limits);
+        }
+        tools_json.push(tool);
     }
 
     let mut body = Map::new();
@@ -588,6 +608,9 @@ fn build_openai_responses_request(
         .join("\n\n");
     if !joined_sys.is_empty() {
         body.insert("instructions".to_owned(), Value::String(joined_sys));
+    }
+    if input.forced_web_tool.is_some() {
+        body.insert("tool_choice".to_owned(), json!({"type":"web_search"}));
     }
     if !tools_json.is_empty() {
         body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
@@ -821,35 +844,13 @@ async fn decode_openai_sse(
                                 .await;
                         }
                         "web_search_call" => {
-                            let action = item.get("action");
-                            let query = action
-                                .and_then(|a| a.get("query"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    action
-                                        .and_then(|a| a.get("queries"))
-                                        .and_then(Value::as_array)
-                                        .and_then(|arr| {
-                                            arr.iter().find_map(|v| {
-                                                v.as_str()
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(str::to_owned)
-                                            })
-                                        })
-                                })
-                                .or_else(|| {
-                                    item.get("query")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_default();
-                            let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+                            if let Some(action) =
+                                liftgate_provider_stateful::adapters::openai_hosted_web_activity(
+                                    item,
+                                )
+                            {
+                                let _ = tx.send(Ok(NativeStreamEvent::HostedWeb(action))).await;
+                            }
                         }
                         _ => {}
                     }
@@ -1049,11 +1050,34 @@ fn build_anthropic_messages_request(
             obj
         })
         .collect();
-    if input.enable_native_web_search {
-        tools_json.push(json!({
-            "type": "web_search_20250305",
-            "name": "web_search",
-        }));
+    for (enabled, name, version, limits) in [
+        (
+            input.enable_native_web_search,
+            "web_search",
+            input
+                .hosted_web_policy
+                .anthropic_search_version
+                .as_deref()
+                .unwrap_or("web_search_20250305"),
+            &input.hosted_web_policy.search,
+        ),
+        (
+            input.enable_native_web_fetch,
+            "web_fetch",
+            input
+                .hosted_web_policy
+                .anthropic_fetch_version
+                .as_deref()
+                .unwrap_or("web_fetch_20250910"),
+            &input.hosted_web_policy.fetch,
+        ),
+    ] {
+        if enabled {
+            let mut tool = json!(limits);
+            tool["name"] = json!(name);
+            tool["type"] = json!(version);
+            tools_json.push(tool);
+        }
     }
     if input.align_cache_breakpoints
         && let Some(last_tool) = tools_json.last_mut().and_then(Value::as_object_mut)
@@ -1240,6 +1264,12 @@ fn build_anthropic_messages_request(
     if !sys_blocks.is_empty() {
         body.insert("system".to_owned(), Value::Array(sys_blocks));
     }
+    if let Some(name) = input.forced_web_tool {
+        body.insert(
+            "tool_choice".to_owned(),
+            json!({"type":"tool", "name":name}),
+        );
+    }
     if !tools_json.is_empty() {
         body.insert("tools".to_owned(), Value::Array(tools_json));
     }
@@ -1301,6 +1331,8 @@ struct PendingAnthropicTool {
     id: String,
     name: String,
     json_buf: String,
+    initial: Option<Value>,
+    hosted: bool,
 }
 
 enum PendingAnthropicThinking {
@@ -1312,6 +1344,9 @@ async fn decode_anthropic_sse(
     rx: &mut mpsc::Receiver<Result<SseFrame, PlatformApiError>>,
     tx: &mpsc::Sender<Result<NativeStreamEvent, PlatformApiError>>,
 ) -> Result<(), PlatformApiError> {
+    // Errors omit the URL; correlate them with their upstream server_tool_use.
+    let mut fetch_urls = HashMap::<String, String>::new();
+    const MAX_PENDING: usize = 256;
     let mut active_tools: HashMap<usize, PendingAnthropicTool> = HashMap::new();
     let mut active_thinking: HashMap<usize, PendingAnthropicThinking> = HashMap::new();
     let mut prompt_tokens: u64 = 0;
@@ -1362,7 +1397,17 @@ async fn decode_anthropic_sse(
                     .unwrap_or(0);
                 if let Some(blk) = val.get("content_block") {
                     let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
-                    if btype == "tool_use" {
+                    let hosted = btype == "server_tool_use"
+                        && matches!(
+                            blk.get("name").and_then(Value::as_str),
+                            Some("web_search" | "web_fetch")
+                        );
+                    if btype == "tool_use" || hosted {
+                        if active_tools.len() >= MAX_PENDING {
+                            return Err(PlatformApiError::Protocol {
+                                message: "too many pending Anthropic tools".into(),
+                            });
+                        }
                         let id = blk
                             .get("id")
                             .and_then(Value::as_str)
@@ -1379,6 +1424,8 @@ async fn decode_anthropic_sse(
                                 id,
                                 name,
                                 json_buf: String::new(),
+                                initial: blk.get("input").cloned(),
+                                hosted,
                             },
                         );
                     } else if btype == "thinking" {
@@ -1418,12 +1465,23 @@ async fn decode_anthropic_sse(
                             .unwrap_or("")
                             .to_owned();
                         active_thinking.insert(idx, PendingAnthropicThinking::Redacted { data });
-                    } else if btype == "server_tool_use"
-                        && blk.get("name").and_then(Value::as_str) == Some("web_search")
+                    } else if btype == "web_fetch_tool_result"
+                        && let Some(content) = blk.get("content")
                     {
+                        let requested = blk
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| fetch_urls.remove(id));
+                        let url = content
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or(requested)
+                            .unwrap_or_default();
                         let _ = tx
-                            .send(Ok(NativeStreamEvent::WebSearch {
-                                query: String::new(),
+                            .send(Ok(NativeStreamEvent::HostedFetchResult {
+                                url,
+                                content: content.clone(),
                             }))
                             .await;
                     }
@@ -1482,6 +1540,13 @@ async fn decode_anthropic_sse(
                             if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
                                 && let Some(tool) = active_tools.get_mut(&idx)
                             {
+                                if tool.json_buf.len().saturating_add(part.len())
+                                    > crate::sse::MAX_SSE_FRAME_BYTES
+                                {
+                                    return Err(PlatformApiError::Protocol {
+                                        message: "Anthropic tool input exceeds buffer limit".into(),
+                                    });
+                                }
                                 tool.json_buf.push_str(part);
                             }
                         }
@@ -1497,10 +1562,34 @@ async fn decode_anthropic_sse(
                     .unwrap_or(0);
                 if let Some(tool) = active_tools.remove(&idx) {
                     let args = if tool.json_buf.trim().is_empty() {
-                        "{}".to_owned()
+                        tool.initial
+                            .map_or_else(|| "{}".to_owned(), |v| v.to_string())
                     } else {
                         tool.json_buf
                     };
+                    if tool.hosted {
+                        let input: Value = serde_json::from_str(&args).map_err(|e| {
+                            PlatformApiError::Protocol {
+                                message: format!("invalid hosted tool input: {e}"),
+                            }
+                        })?;
+                        if tool.name == "web_search" {
+                            let query = input
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+                        } else if let Some(url) = input.get("url").and_then(Value::as_str) {
+                            if fetch_urls.len() >= MAX_PENDING {
+                                return Err(PlatformApiError::Protocol {
+                                    message: "too many outstanding hosted fetches".into(),
+                                });
+                            }
+                            fetch_urls.insert(tool.id, url.to_owned());
+                        }
+                        continue;
+                    }
                     stop_reason = "tool_use".to_owned();
                     let _ = tx
                         .send(Ok(NativeStreamEvent::ToolCall {
@@ -1736,8 +1825,13 @@ fn sanitize_gemini_schema(raw: &Value) -> Value {
 
 /// Whether a Gemini model accepts built-in tools (`googleSearch`) next to
 /// `functionDeclarations` ("tool context circulation"), documented for Gemini 3 and 4 only.
-fn gemini_supports_tool_combination(model: &str) -> bool {
-    let Some(rest) = model.trim().strip_prefix("gemini-") else {
+pub fn gemini_supports_tool_combination(model: &str) -> bool {
+    let clean = model.trim();
+    let Some(rest) = clean
+        .strip_prefix("models/")
+        .unwrap_or(clean)
+        .strip_prefix("gemini-")
+    else {
         return false;
     };
     let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -1887,6 +1981,14 @@ fn build_google_gemini_request(
         );
     }
 
+    let mut tools = Vec::new();
+    let combine = input.tools.is_empty() || gemini_supports_tool_combination(model_clean);
+    if combine && input.enable_native_web_search {
+        tools.push(json!({"googleSearch":{}}));
+    }
+    if combine && input.enable_native_web_fetch {
+        tools.push(json!({"urlContext":{}}));
+    }
     if !input.tools.is_empty() {
         let decls: Vec<Value> = input
             .tools
@@ -1904,27 +2006,16 @@ fn build_google_gemini_request(
                 d
             })
             .collect();
-        if input.enable_native_web_search && gemini_supports_tool_combination(model_clean) {
-            // Gemini 3+ combines built-in tools with function calling only when the request
-            // opts into server-side tool invocations ("tool context circulation"). Replaying
-            // the signed `functionCall` parts is enough to continue; the server-side
-            // `toolCall` / `toolResponse` parts need not be echoed back.
-            body.insert(
-                "tools".to_owned(),
-                json!([{ "googleSearch": {} }, { "functionDeclarations": decls }]),
-            );
+        if !tools.is_empty() {
             body.insert(
                 "toolConfig".to_owned(),
-                json!({ "includeServerSideToolInvocations": true }),
-            );
-        } else {
-            body.insert(
-                "tools".to_owned(),
-                json!([{ "functionDeclarations": decls }]),
+                json!({"includeServerSideToolInvocations":true}),
             );
         }
-    } else if input.enable_native_web_search {
-        body.insert("tools".to_owned(), json!([{ "googleSearch": {} }]));
+        tools.push(json!({"functionDeclarations":decls}));
+    }
+    if !tools.is_empty() {
+        body.insert("tools".to_owned(), Value::Array(tools));
     }
 
     let mut gen_cfg = Map::new();
@@ -1983,6 +2074,10 @@ async fn decode_gemini_sse(
     let mut saw_tool_call = false;
     let mut terminal_stop_reason: Option<String> = None;
     let mut latest_usage: Option<AcpUsage> = None;
+    // Without tool context circulation, Google reports search only in grounding metadata.
+    // Hold its latest summary until completion so a streamed toolCall is never counted twice.
+    let mut grounding_queries = None;
+    let mut saw_search_invocation = false;
 
     while let Some(frame_res) = rx.recv().await {
         let frame = frame_res?;
@@ -2031,6 +2126,47 @@ async fn decode_gemini_sse(
             .and_then(Value::as_array)
             .and_then(|a| a.first())
         {
+            if !saw_search_invocation
+                && let Some(queries) = cand
+                    .pointer("/groundingMetadata/webSearchQueries")
+                    .and_then(Value::as_array)
+            {
+                let queries = queries
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                if !queries.is_empty() {
+                    grounding_queries = Some(queries);
+                }
+            }
+            if let Some(metadata) = cand
+                .pointer("/urlContextMetadata/urlMetadata")
+                .and_then(Value::as_array)
+            {
+                for entry in metadata {
+                    let Some(url) = entry.get("retrievedUrl").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match entry.get("urlRetrievalStatus").and_then(Value::as_str) {
+                        Some("URL_RETRIEVAL_STATUS_SUCCESS") => {
+                            let _ = tx.send(Ok(NativeStreamEvent::HostedWeb(liftgate_provider_stateful::adapters::HostedWebActivity::Fetch {
+                                id:String::new(), url:url.to_owned(), pattern:None
+                            }))).await;
+                        }
+                        Some(
+                            "URL_RETRIEVAL_STATUS_ERROR"
+                            | "URL_RETRIEVAL_STATUS_UNSAFE"
+                            | "URL_RETRIEVAL_STATUS_PAYWALL",
+                        ) => {
+                            let _ = tx.send(Ok(NativeStreamEvent::HostedFetchResult {url:url.to_owned(), content:json!({"type":"web_fetch_tool_result_error","error_code":"url_not_accessible"})})).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let Some(parts) = cand
                 .get("content")
                 .and_then(|c| c.get("parts"))
@@ -2062,6 +2198,7 @@ async fn decode_gemini_sse(
                             .and_then(Value::as_str)
                             .is_some_and(|t| t.starts_with("GOOGLE_SEARCH"))
                     {
+                        saw_search_invocation = true;
                         let queries = tc
                             .get("args")
                             .and_then(|a| a.get("queries"))
@@ -2171,6 +2308,9 @@ async fn decode_gemini_sse(
             message: "Gemini SSE stream ended before terminal finishReason".to_owned(),
         });
     };
+    if !saw_search_invocation && let Some(query) = grounding_queries {
+        let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+    }
 
     if let Some(u) = latest_usage {
         let _ = tx.send(Ok(NativeStreamEvent::Usage(u))).await;

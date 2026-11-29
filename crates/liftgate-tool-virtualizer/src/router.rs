@@ -12,8 +12,7 @@ use liftgate_types::{
 use serde_json::Value;
 
 use crate::{
-    CALL_CLIENT_TOOL_MCP_NAME, GATEWAY_WEB_FETCH_MCP_NAME, READ_CONTEXT_SPILL_MCP_NAME,
-    SEARCH_CLIENT_TOOLS_MCP_NAME,
+    CALL_CLIENT_TOOL_MCP_NAME, READ_CONTEXT_SPILL_MCP_NAME, SEARCH_CLIENT_TOOLS_MCP_NAME,
     budget::{VirtualizationTargetMode, VirtualizerBudget},
     planner::McpSessionCatalog,
     profile::{HarnessToolProfile, ToolPlacement, V4aPatchContract},
@@ -50,11 +49,6 @@ pub enum VirtualizedCallDecision {
         text: String,
         is_error: bool,
         kind: LocalReplyKind,
-    },
-    /// Execute server-managed URL fetch inside the gateway and reply in-flight.
-    GatewayWebFetch {
-        url: String,
-        pattern: Option<String>,
     },
     /// Read a bounded line slice or search matches from a gateway-local context spill file in 0-RTT.
     ReadContextSpill {
@@ -144,7 +138,6 @@ type RebuildRoutingFn = fn(
     HashMap<String, String>,
     bool,
     bool,
-    bool,
     VirtualizationTargetMode,
     VirtualizerBudget,
 ) -> McpRoutingTable;
@@ -164,7 +157,6 @@ pub struct McpRoutingTable {
     hubs_by_mcp: HashMap<String, HubNamespaceTable>,
     all_indexed_tools: Vec<IndexedClientTool>,
     has_virtualized_dispatch: bool,
-    has_gateway_web_fetch: bool,
     has_context_spill_reader: bool,
     code_mode_enhancements: bool,
     target_mode: VirtualizationTargetMode,
@@ -182,7 +174,6 @@ impl Default for McpRoutingTable {
             hubs_by_mcp: HashMap::new(),
             all_indexed_tools: Vec::new(),
             has_virtualized_dispatch: false,
-            has_gateway_web_fetch: false,
             has_context_spill_reader: false,
             code_mode_enhancements: true,
             target_mode: VirtualizationTargetMode::AcpLoopbackMcp,
@@ -191,16 +182,11 @@ impl Default for McpRoutingTable {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal monomorphized rebuild callback signature"
-)]
 pub(crate) fn build_routing_table_for_profile<P: HarnessToolProfile>(
     client_tools: &[CanonicalToolSpec],
     direct_by_mcp: HashMap<String, McpBridgedTool>,
     hub_names_by_namespace: HashMap<String, String>,
     has_virtualized_dispatch: bool,
-    has_gateway_web_fetch: bool,
     has_context_spill_reader: bool,
     target_mode: VirtualizationTargetMode,
     budget: VirtualizerBudget,
@@ -214,7 +200,6 @@ pub(crate) fn build_routing_table_for_profile<P: HarnessToolProfile>(
         direct_by_mcp,
         hub_names_by_namespace,
         has_virtualized_dispatch,
-        has_gateway_web_fetch,
         has_context_spill_reader,
         target_mode,
         budget,
@@ -231,33 +216,12 @@ impl McpRoutingTable {
         hub_names_by_namespace: HashMap<String, String>,
         has_virtualized_dispatch: bool,
     ) -> Self {
-        Self::build_with_profile_and_options(
-            profile,
-            client_tools,
-            direct_by_mcp,
-            hub_names_by_namespace,
-            has_virtualized_dispatch,
-            false,
-        )
-    }
-
-    /// Builds a live routing and search index with optional gateway `gateway_web_fetch` support.
-    #[must_use]
-    pub fn build_with_profile_and_options<P: HarnessToolProfile>(
-        profile: P,
-        client_tools: &[CanonicalToolSpec],
-        direct_by_mcp: HashMap<String, McpBridgedTool>,
-        hub_names_by_namespace: HashMap<String, String>,
-        has_virtualized_dispatch: bool,
-        has_gateway_web_fetch: bool,
-    ) -> Self {
         Self::build_with_profile_and_session_options(
             profile,
             client_tools,
             direct_by_mcp,
             hub_names_by_namespace,
             has_virtualized_dispatch,
-            has_gateway_web_fetch,
             false,
         )
     }
@@ -270,7 +234,6 @@ impl McpRoutingTable {
         direct_by_mcp: HashMap<String, McpBridgedTool>,
         hub_names_by_namespace: HashMap<String, String>,
         has_virtualized_dispatch: bool,
-        has_gateway_web_fetch: bool,
         has_context_spill_reader: bool,
     ) -> Self {
         let prepass = profile.build_prepass(client_tools);
@@ -281,7 +244,6 @@ impl McpRoutingTable {
             direct_by_mcp,
             hub_names_by_namespace,
             has_virtualized_dispatch,
-            has_gateway_web_fetch,
             has_context_spill_reader,
         )
     }
@@ -295,7 +257,6 @@ impl McpRoutingTable {
         direct_by_mcp: HashMap<String, McpBridgedTool>,
         hub_names_by_namespace: HashMap<String, String>,
         has_virtualized_dispatch: bool,
-        has_gateway_web_fetch: bool,
     ) -> Self {
         Self::build_with_prepass_and_session_options(
             profile,
@@ -304,17 +265,12 @@ impl McpRoutingTable {
             direct_by_mcp,
             hub_names_by_namespace,
             has_virtualized_dispatch,
-            has_gateway_web_fetch,
             false,
         )
     }
 
     /// Builds a routing table reusing an already-computed profile prepass and full session options.
     #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal zero-cost monomorphized builder passes prepass and boolean capabilities directly"
-    )]
     pub fn build_with_prepass_and_session_options<P: HarnessToolProfile>(
         profile: P,
         prepass: &P::Prepass,
@@ -322,7 +278,6 @@ impl McpRoutingTable {
         direct_by_mcp: HashMap<String, McpBridgedTool>,
         hub_names_by_namespace: HashMap<String, String>,
         has_virtualized_dispatch: bool,
-        has_gateway_web_fetch: bool,
         has_context_spill_reader: bool,
     ) -> Self {
         Self::build_with_prepass_and_target_mode(
@@ -332,7 +287,6 @@ impl McpRoutingTable {
             direct_by_mcp,
             hub_names_by_namespace,
             has_virtualized_dispatch,
-            has_gateway_web_fetch,
             has_context_spill_reader,
             VirtualizationTargetMode::AcpLoopbackMcp,
             P::BUDGET,
@@ -352,7 +306,6 @@ impl McpRoutingTable {
         mut direct_by_mcp: HashMap<String, McpBridgedTool>,
         hub_names_by_namespace: HashMap<String, String>,
         has_virtualized_dispatch: bool,
-        has_gateway_web_fetch: bool,
         has_context_spill_reader: bool,
         target_mode: VirtualizationTargetMode,
         budget: VirtualizerBudget,
@@ -533,7 +486,6 @@ impl McpRoutingTable {
             hubs_by_mcp,
             all_indexed_tools,
             has_virtualized_dispatch,
-            has_gateway_web_fetch,
             has_context_spill_reader,
             code_mode_enhancements: true,
             target_mode,
@@ -576,7 +528,6 @@ impl McpRoutingTable {
             self.direct_by_mcp.clone(),
             self.hub_names_by_namespace.clone(),
             self.has_virtualized_dispatch,
-            self.has_gateway_web_fetch,
             self.has_context_spill_reader,
             self.target_mode,
             self.budget,
@@ -779,31 +730,6 @@ impl McpRoutingTable {
         arguments: &Value,
         active_tools: &[CanonicalToolSpec],
     ) -> VirtualizedCallDecision {
-        if self.has_gateway_web_fetch && mcp_name == GATEWAY_WEB_FETCH_MCP_NAME {
-            let pfx = self.target_mode.wire_prefix();
-            let url = arguments
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if url.is_empty() {
-                return preflight_error_decision(format!(
-                    "Missing non-empty `url` string for `{pfx}gateway_web_fetch`."
-                ));
-            }
-            let pattern = arguments
-                .get("pattern")
-                .or_else(|| arguments.get("query"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            return VirtualizedCallDecision::GatewayWebFetch {
-                url: url.to_owned(),
-                pattern,
-            };
-        }
-
         if self.has_context_spill_reader && mcp_name == READ_CONTEXT_SPILL_MCP_NAME {
             let pfx = self.target_mode.wire_prefix();
             let path = arguments
@@ -1236,10 +1162,7 @@ pub struct CatalogDescription {
 fn is_gateway_wire_tool(name: &str) -> bool {
     matches!(
         name,
-        SEARCH_CLIENT_TOOLS_MCP_NAME
-            | CALL_CLIENT_TOOL_MCP_NAME
-            | GATEWAY_WEB_FETCH_MCP_NAME
-            | READ_CONTEXT_SPILL_MCP_NAME
+        SEARCH_CLIENT_TOOLS_MCP_NAME | CALL_CLIENT_TOOL_MCP_NAME | READ_CONTEXT_SPILL_MCP_NAME
     )
 }
 

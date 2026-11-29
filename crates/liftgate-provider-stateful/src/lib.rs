@@ -902,7 +902,11 @@ mod tests {
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}}}),
             is_custom_freeform: false,
         }];
-        let sys_fp = hash_system_instructions(Some("Follow repo rules."));
+        let sys_fp = hash_system_instructions(Some("Follow repo rules."), false);
+        assert_ne!(
+            sys_fp,
+            hash_system_instructions(Some("Follow repo rules."), true)
+        );
         let tools_fp = hash_tool_specs(&dyn_tools, 1);
         let custom_names = HashSet::new();
 

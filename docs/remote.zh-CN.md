@@ -15,7 +15,7 @@ Liftgate 通过标准 `/v1/responses` 与 `/v1/messages` HTTP + SSE 协议将“
   - **热会话池（`SessionPool`）与 KV 前缀缓存**：自动剥离计费头噪声并归一化动态时间戳/窗口提示块，多轮对话、`Ctrl+C` 中断后追问以及客户端 `/compact` 压缩均可直接命中远端已预热的 ACP 会话，无需全量冷重传。
   - **3 层客户端工具虚拟化**：核心编码工具 1:1 保留在 Eager 槽位，海量 MCP / 插件工具自动折叠进 `mcp_lg_ns__*` 命名空间聚合器，并在远端网关内存内 0-RTT 响应 `mcp_lg_search_client_tools` 按需检索。
   - **超长输出无损截断与跨机 0-RTT Spill 读取**：超长命令输出与网页内容按头尾行截断，完整原文原子落盘到远端服务器的 `~/.liftgate/spills/`；模型通过网关内置的 `mcp_lg_read_context_spill` 工具在远端内部 0-RTT 按行号、字节偏移或关键词读取，本机无需访问远端磁盘。
-  - **服务端网页抓取与 Flash 极速分流**：`mcp_lg_gateway_web_fetch` 在远端网关直接执行；会话起标题、摘要生成与分类器子请求自动路由至独立的临时 Flash 会话，绝不驱逐主编码热会话。
+  - **Provider 托管网页抓取与 Flash 极速分流**：网页由 Provider 读取，而非远端网关；会话起标题、摘要生成与分类器子请求自动路由至独立的临时 Flash 会话，绝不驱逐主编码热会话。
 
 ## 1. 在远端服务器启动 Liftgate
 

@@ -18,9 +18,9 @@ use liftgate_types::{
     parser::{IncrementalToolParser, ParsedStreamItem, ParsedToolCall},
     provider::OptimizationPolicy,
     session_key::{
-        ConversationHash, INTERNAL_GATEWAY_WEB_FETCH_TOOL, MAX_ACP_PROMPT_TEXT_BYTES,
-        McpBridgePromptSpec, WebToolBridgeConfig, build_acp_prompt_plan_with_options,
-        build_client_tools_delta_xml_with_spill, build_compaction_directive_xml_with_spill,
+        ConversationHash, MAX_ACP_PROMPT_TEXT_BYTES, McpBridgePromptSpec, WebToolBridgeConfig,
+        build_acp_prompt_plan_with_options, build_client_tools_delta_xml_with_spill,
+        build_compaction_directive_xml_with_spill,
         build_mcp_virtualized_tools_delta_xml_with_spill,
         build_session_system_append_for_mcp_with_spill_sink,
         build_session_system_append_with_spill_sink, compute_routing_plan,
@@ -46,10 +46,10 @@ use crate::{
     acp_client::AcpBackend,
     error::{AcpError, GatewayError},
     mcp_bridge::{
-        ACP_MCP_TOOL_PREFIX, CALL_CLIENT_TOOL_MCP_NAME, GATEWAY_WEB_FETCH_MCP_NAME,
-        IncomingMcpToolCall, LocalReplyKind, LoopbackMcpServer, McpContentItem, McpSessionHandle,
-        McpToolCallReply, NAMESPACE_HUB_MCP_PREFIX, ProtocolHint, READ_CONTEXT_SPILL_MCP_NAME,
-        ResolvedMcpIncoming, SEARCH_CLIENT_TOOLS_MCP_NAME, detect_harness, strip_call_prefix,
+        ACP_MCP_TOOL_PREFIX, CALL_CLIENT_TOOL_MCP_NAME, IncomingMcpToolCall, LocalReplyKind,
+        LoopbackMcpServer, McpContentItem, McpSessionHandle, McpToolCallReply,
+        NAMESPACE_HUB_MCP_PREFIX, ProtocolHint, READ_CONTEXT_SPILL_MCP_NAME, ResolvedMcpIncoming,
+        SEARCH_CLIENT_TOOLS_MCP_NAME, detect_harness, strip_call_prefix,
     },
     session_pool::{
         CommittedSessionTurn, IdleCheckoutGuard, IdleSessionEntry, McpDriverCommand,
@@ -64,7 +64,7 @@ use crate::{
     tool_calls::{
         ToolCallOutcome, ToolCallStart, patch_was_repaired, script_language, trailing_tool_results,
     },
-    web_fetch::{WebFetchError, WebFetchOutcome},
+    web_fetch::WebFetchOutcome,
 };
 
 static PROCESS_TOOL_NONCE: OnceLock<Arc<str>> = OnceLock::new();
@@ -618,14 +618,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                         && !req.client_tools.is_empty()
                         && checkout.entry().mcp_handle.as_ref().is_some_and(|h| {
                             h.has_virtualized_dispatch() != optimization.tool_virtualization
-                        }))
-                    || (mcp_enabled
-                        && web_cfg.enable_native_web_fetch
-                        && checkout
-                            .entry()
-                            .mcp_handle
-                            .as_ref()
-                            .is_some_and(|h| !h.has_gateway_web_fetch()));
+                        }));
                 if mcp_mode_mismatch {
                     let prior_harness = detect_harness_by_tools(&checkout.entry().declared_tools);
                     let (retired_lease, saved_history, saved_slots) = checkout.into_lease_guard(0);
@@ -770,14 +763,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                 let mcp_mode_mismatch = (!mcp_enabled && checkout.entry().mcp_handle.is_some())
                     || (mcp_enabled
                         && cfg.mcp_server.is_some()
-                        && checkout.entry().mcp_handle.is_none())
-                    || (mcp_enabled
-                        && web_cfg.enable_native_web_fetch
-                        && checkout
-                            .entry()
-                            .mcp_handle
-                            .as_ref()
-                            .is_some_and(|h| !h.has_gateway_web_fetch()));
+                        && checkout.entry().mcp_handle.is_none());
                 if mcp_mode_mismatch {
                     let (retired_lease, _, _) = checkout.into_lease_guard(0);
                     retired_lease.finish_ephemeral();
@@ -949,7 +935,6 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                 &req.client_tools,
                 liftgate_tool_virtualizer::VirtualizerPlanConfig {
                     session: crate::mcp_bridge::McpSessionOptions {
-                        enable_gateway_web_fetch: web_cfg.enable_native_web_fetch,
                         enable_context_spill_reader: spill_store.is_some(),
                     },
                     target_mode:
@@ -972,7 +957,6 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                         bridged_tools: &catalog.bridged_pairs,
                         virtualized_hubs: &catalog.virtualized_hubs,
                         has_virtualized_dispatch: catalog.has_virtualized_dispatch,
-                        has_gateway_web_fetch: catalog.has_gateway_web_fetch,
                         has_context_spill_reader: catalog.has_context_spill_reader,
                         orchestrator: catalog.orchestrator_contract(),
                     },
@@ -1661,7 +1645,6 @@ struct TurnStreamState {
     active_fetches: HashMap<String, (String, Option<String>)>,
     seen_fetch_ids: HashSet<String>,
     seen_client_tools: HashSet<(String, String)>,
-    pending_web_fetches: Vec<(String, String, Option<String>)>,
     active_streaming_tool: Option<StreamingClientToolState>,
     commentary_idle_deadline: Option<Instant>,
     truncated_tool_abort: Option<String>,
@@ -1688,7 +1671,6 @@ impl TurnStreamState {
             active_fetches: HashMap::new(),
             seen_fetch_ids: HashSet::new(),
             seen_client_tools: HashSet::new(),
-            pending_web_fetches: Vec::new(),
             active_streaming_tool: None,
             commentary_idle_deadline: None,
             truncated_tool_abort: None,
@@ -1756,7 +1738,6 @@ impl TurnStreamState {
         self.raw_merged_text.push_str(chunk);
         if allow_idle_flush
             && !self.emitted_client_tool
-            && self.pending_web_fetches.is_empty()
             && self.active_streaming_tool.is_none()
             && ends_at_commentary_boundary(&self.text_accumulator)
         {
@@ -1839,9 +1820,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
     let active_tool_nonce = initial_lease.tool_nonce().to_owned();
     let initial_context_used = initial_lease.last_context_used();
     let mut lease = Some(initial_lease);
-    let has_xml_tools = !req.client_tools.is_empty() || req.enable_native_web_fetch;
-    let max_fetch_uses = req.web_fetch_max_uses.unwrap_or(5).clamp(1, 10) as usize;
-    let mut completed_web_fetches: usize = 0;
+    let has_xml_tools = !req.client_tools.is_empty();
     let mut cumulative_usage = AcpUsage::default();
     let mut context_usage: AcpUsage;
     let mut final_stop_reason = "end_turn".to_owned();
@@ -1905,14 +1884,14 @@ async fn run_turn_pipeline<B: AcpBackend>(
         })
         .sum();
     let initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
-    let mut next_step_blocks: Option<Arc<[AcpPromptBlock]>> = Some(Arc::clone(&initial_acp_blocks));
+
     let mut state = TurnStreamState::new(initial_context_used);
     let mut deferred_soft_cancel_drain: Option<BoxedPromptFuture> = None;
-    let mut last_step_started_ms: u64;
-    let mut last_suppressed_banners: Vec<String>;
-    let mut last_turn_error: Option<String>;
+    let last_step_started_ms: u64;
+    let last_suppressed_banners: Vec<String>;
+    let last_turn_error: Option<String>;
 
-    loop {
+    {
         last_step_started_ms = unix_timestamp_ms();
         state.halted_post_tool_runaway = false;
         state.post_tool_spill_buf.clear();
@@ -1931,9 +1910,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
 
         let prompt_backend = Arc::clone(&backend);
         let prompt_session_id = session_id.clone();
-        let step_blocks = next_step_blocks
-            .take()
-            .unwrap_or_else(|| Arc::clone(&initial_acp_blocks));
+        let step_blocks = Arc::clone(&initial_acp_blocks);
         let mut prompt_fut: BoxedPromptFuture = Box::pin(async move {
             timeout_at(
                 deadline,
@@ -1952,7 +1929,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                     let can_recycle_warm = req.auxiliary_task.is_none()
                         && !retire_after_turn
                         && !state.tainted_session
-                        && completed_web_fetches == 0
+                        && state.seen_fetch_ids.is_empty()
                         && backend.cancel_prompt_for_reuse(&session_id);
                     if can_recycle_warm
                         && let Some(cancelled_lease) = lease.take()
@@ -2070,7 +2047,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                                 state.truncated_tool_abort = Some(open_name);
                                 break;
                             }
-                            if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+                            if state.emitted_client_tool {
                                 tracing::info!(
                                     "short-circuiting internal ACP post-tool retry banner because XML tool call was already captured"
                                 );
@@ -2083,7 +2060,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                                 && state.assistant_parts.is_empty()
                                 && !state.emitted_client_tool
                                 && state.seen_search_ids.is_empty()
-                                && completed_web_fetches == 0;
+                                && state.seen_fetch_ids.is_empty();
                             if state.has_open_streamed_tool()
                                 || no_output_yet
                                 || (sig == UpstreamBannerSignal::QuotaExhausted
@@ -2104,25 +2081,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                             break;
                         }
                         if state.halted_post_tool_runaway {
-                            if !state.pending_web_fetches.is_empty() && !state.emitted_client_tool {
-                                state.tainted_session = true;
-                                // Keep session alive for server-side `web_fetch` continuation; ask
-                                // ACP to stop only the current step's generation.
-                                backend.cancel_prompt_nonblocking(&session_id);
-                                if prompt_outcome.is_none()
-                                    && let Ok(Ok(res)) =
-                                        timeout(Duration::from_millis(1500), &mut prompt_fut).await
-                                {
-                                    prompt_outcome = Some(res);
-                                }
-                                if prompt_outcome.is_none() {
-                                    prompt_outcome = Some(Ok(PromptTurnResult {
-                                        stop_reason: "end_turn".to_owned(),
-                                        usage: AcpUsage::default(),
-                                        error: None,
-                                    }));
-                                }
-                            } else if !state.tainted_session
+                            if !state.tainted_session
                                 && req.auxiliary_task.is_none()
                                 && !retire_after_turn
                                 && backend.cancel_prompt_for_reuse(&session_id)
@@ -2212,7 +2171,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                         state.truncated_tool_abort = Some(open_name);
                         break;
                     }
-                    if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+                    if state.emitted_client_tool {
                         tracing::info!(
                             "short-circuiting internal ACP post-tool retry banner because XML tool call was already captured"
                         );
@@ -2225,7 +2184,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                         && state.assistant_parts.is_empty()
                         && !state.emitted_client_tool
                         && state.seen_search_ids.is_empty()
-                        && completed_web_fetches == 0;
+                        && state.seen_fetch_ids.is_empty();
                     if state.has_open_streamed_tool()
                         || no_output_yet
                         || (sig == UpstreamBannerSignal::QuotaExhausted
@@ -2259,7 +2218,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
                     && state.assistant_parts.is_empty()
                     && !state.emitted_client_tool
                     && state.seen_search_ids.is_empty()
-                    && completed_web_fetches == 0
+                    && state.seen_fetch_ids.is_empty()
                     && filter_out.trim().is_empty();
                 if state.has_open_streamed_tool()
                     || no_output_yet
@@ -2369,107 +2328,6 @@ async fn run_turn_pipeline<B: AcpBackend>(
                 if !turn_res.stop_reason.is_empty() {
                     final_stop_reason = turn_res.stop_reason;
                 }
-
-                if !state.pending_web_fetches.is_empty() && !state.emitted_client_tool {
-                    if !emit_commentary_boundary_if_needed(&mut state, &events_tx, &cancel).await {
-                        return;
-                    }
-                    let queued_fetches: Vec<(String, String, Option<String>)> =
-                        std::mem::take(&mut state.pending_web_fetches);
-                    let mut continuation_xml = String::new();
-
-                    for (fetch_call_id, raw_url, fetch_pattern) in queued_fetches {
-                        let fetch_started_ms = unix_timestamp_ms();
-                        if !send_cancel_safe(
-                            &events_tx,
-                            TurnEvent::WebFetchStart {
-                                call_id: fetch_call_id.clone(),
-                                url: raw_url.clone(),
-                                pattern: fetch_pattern.clone(),
-                            },
-                            &cancel,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-
-                        let outcome = if completed_web_fetches >= max_fetch_uses {
-                            WebFetchOutcome::from_error(
-                                raw_url.clone(),
-                                &WebFetchError::MaxUsesExceeded {
-                                    max_uses: max_fetch_uses,
-                                },
-                            )
-                        } else {
-                            completed_web_fetches = completed_web_fetches.saturating_add(1);
-                            task_guard.record_web_fetch();
-                            let fetch_fut = backend.fetch_web_url_with_pattern(
-                                &raw_url,
-                                fetch_pattern.as_deref(),
-                                &req.web_fetch_allowed_domains,
-                                &req.web_fetch_blocked_domains,
-                            );
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => return,
-                                timed = timeout_at(deadline, fetch_fut) => {
-                                    match timed {
-                                        Ok(out) => out,
-                                        Err(_) => WebFetchOutcome::from_error(
-                                            raw_url.clone(),
-                                            &WebFetchError::TurnDeadlineExceeded,
-                                        ),
-                                    }
-                                }
-                            }
-                        };
-
-                        format_and_record_xml_web_fetch(
-                            &task_guard,
-                            &fetch_call_id,
-                            &raw_url,
-                            fetch_pattern.as_deref(),
-                            &outcome,
-                            fetch_started_ms,
-                            &mut continuation_xml,
-                        );
-
-                        if !send_cancel_safe(
-                            &events_tx,
-                            TurnEvent::WebFetchComplete {
-                                call_id: fetch_call_id,
-                                pattern: fetch_pattern,
-                                outcome,
-                            },
-                            &cancel,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                    }
-
-                    continuation_xml.push_str(
-                        "\nNow synthesize a complete, accurate response grounded in the fetched page content above.",
-                    );
-                    if continuation_xml.len() > MAX_ACP_PROMPT_TEXT_BYTES {
-                        continuation_xml = truncate_head_tail_lines_with_spill(
-                            &continuation_xml,
-                            MAX_ACP_PROMPT_TEXT_BYTES,
-                            "web_fetch content",
-                            &mut spill_store,
-                        );
-                    }
-                    state.post_tool_spill_buf.clear();
-                    state.halted_post_tool_runaway = false;
-                    next_step_blocks = Some(Arc::from(vec![AcpPromptBlock::Text {
-                        text: continuation_xml,
-                    }]));
-                    continue;
-                }
-
-                break;
             }
             Some(Err(err)) => {
                 if let Some(old_lease) = lease.take() {
@@ -2513,7 +2371,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
     let produced_any_output = has_non_ws_part
         || state.emitted_client_tool
         || !state.seen_search_ids.is_empty()
-        || completed_web_fetches > 0;
+        || !state.seen_fetch_ids.is_empty();
 
     if !produced_any_output {
         if let Some(empty_lease) = lease.take() {
@@ -2793,53 +2651,6 @@ fn accumulate_usage(acc: &mut AcpUsage, step: AcpUsage) {
     acc.total_tokens = acc.total_tokens.saturating_add(step.total_tokens);
 }
 
-fn format_web_fetch_continuation(
-    buf: &mut String,
-    outcome: &WebFetchOutcome,
-    pattern: Option<&str>,
-) {
-    if !buf.is_empty() {
-        buf.push('\n');
-    }
-    match outcome {
-        WebFetchOutcome::Success {
-            url,
-            title,
-            media_type,
-            content,
-        } => {
-            buf.push_str("<gateway_web_fetch_result url=\"");
-            buf.push_str(url);
-            buf.push_str("\" media_type=\"");
-            buf.push_str(media_type);
-            if let Some(t) = title {
-                buf.push_str("\" title=\"");
-                buf.push_str(&t.replace('"', "'"));
-            }
-            if let Some(pat) = pattern {
-                buf.push_str("\" pattern=\"");
-                buf.push_str(&pat.replace('"', "'"));
-            }
-            buf.push_str("\">\n");
-            buf.push_str(content);
-            buf.push_str("\n</gateway_web_fetch_result>");
-        }
-        WebFetchOutcome::Error {
-            url,
-            error_code,
-            message,
-        } => {
-            buf.push_str("<gateway_web_fetch_result url=\"");
-            buf.push_str(url);
-            buf.push_str("\" is_error=\"true\" error_code=\"");
-            buf.push_str(error_code);
-            buf.push_str("\">\n");
-            buf.push_str(message);
-            buf.push_str("\n</gateway_web_fetch_result>");
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "helper borrows existing buffers from `run_turn_pipeline` to avoid reallocations"
@@ -2869,7 +2680,7 @@ async fn forward_acp_update(
                     state.truncated_tool_abort = Some(open_name);
                     return true;
                 }
-                if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+                if state.emitted_client_tool {
                     tracing::info!(
                         "short-circuiting post-tool internal ACP reasoning sub-step because XML tool call was already captured"
                     );
@@ -2915,15 +2726,13 @@ async fn forward_acp_update(
             if let Some(mcp_bare) = name.strip_prefix(ACP_MCP_TOOL_PREFIX) {
                 if !matches!(
                     mcp_bare,
-                    GATEWAY_WEB_FETCH_MCP_NAME
-                        | READ_CONTEXT_SPILL_MCP_NAME
-                        | SEARCH_CLIENT_TOOLS_MCP_NAME
+                    READ_CONTEXT_SPILL_MCP_NAME | SEARCH_CLIENT_TOOLS_MCP_NAME
                 ) {
                     task_guard.mark_calling_client_tool();
                 }
                 return emit_commentary_boundary_if_needed(state, events_tx, cancel).await;
             }
-            if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+            if state.emitted_client_tool {
                 tracing::info!(
                     acp_tool = %name,
                     acp_kind = %kind,
@@ -3362,7 +3171,7 @@ async fn emit_parsed_items_inner(
                 //    suppress all trailing prose AND immediately halt the turn if the model
                 //    starts simulating transcript/tool-result boundaries or writing prose
                 //    beyond a short parallel-tool bridge.
-                if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+                if state.emitted_client_tool {
                     state.post_tool_spill_buf.push_str(&delta);
                     let non_ws_chars = state
                         .post_tool_spill_buf
@@ -3396,9 +3205,8 @@ async fn emit_parsed_items_inner(
                     if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
                         && !clean_prefix.is_empty()
                     {
-                        let allow_idle_flush = !req.client_tools.is_empty()
-                            || req.enable_native_web_search
-                            || req.enable_native_web_fetch;
+                        let allow_idle_flush =
+                            !req.client_tools.is_empty() || req.enable_native_web_search;
                         task_guard.record_text(clean_prefix);
                         state.push_visible_text(clean_prefix, allow_idle_flush);
                         if !send_cancel_safe(
@@ -3419,9 +3227,7 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
-                let allow_idle_flush = !req.client_tools.is_empty()
-                    || req.enable_native_web_search
-                    || req.enable_native_web_fetch;
+                let allow_idle_flush = !req.client_tools.is_empty() || req.enable_native_web_search;
                 task_guard.record_text(&delta);
                 state.push_visible_text(&delta, allow_idle_flush);
                 if !send_cancel_safe(events_tx, TurnEvent::TextDelta(delta), cancel).await {
@@ -3431,16 +3237,6 @@ async fn emit_parsed_items_inner(
             ParsedStreamItem::ToolCallStart { name, is_raw_input } => {
                 state.commentary_idle_deadline = None;
                 state.post_tool_spill_buf.clear();
-
-                if name == INTERNAL_GATEWAY_WEB_FETCH_TOOL && req.enable_native_web_fetch {
-                    state.active_streaming_tool = Some(StreamingClientToolState {
-                        name,
-                        call_id: String::new(),
-                        is_custom: false,
-                        emitted_start: false,
-                    });
-                    continue;
-                }
 
                 let already_seen_name = state
                     .seen_client_tools
@@ -3513,15 +3309,6 @@ async fn emit_parsed_items_inner(
                 let active_stream = state.active_streaming_tool.take();
                 // Valid parallel tool call arrived before any runaway marker -> clear bridge spill
                 state.post_tool_spill_buf.clear();
-
-                if name == INTERNAL_GATEWAY_WEB_FETCH_TOOL && req.enable_native_web_fetch {
-                    if let Some((url, pattern)) = extract_web_fetch_target(&arguments) {
-                        state.flush_text_part();
-                        let call_id = format!("srvtoolu_{}", generate_short_nonce());
-                        state.pending_web_fetches.push((call_id, url, pattern));
-                    }
-                    continue;
-                }
 
                 let canonical_args = canonicalize_tool_args(&arguments);
                 if !state
@@ -5281,64 +5068,6 @@ fn record_local_mcp_reply(
     );
 }
 
-/// Records a server-side web fetch as a gateway-managed tool call.
-fn record_gateway_web_fetch(
-    task_guard: &ActiveTaskGuard,
-    start: ToolCallStart,
-    formatted: &str,
-    is_error: bool,
-    started_ms: u64,
-) {
-    let (status, error_kind) = if is_error {
-        (ToolCallStatus::Error, Some(ToolCallErrorKind::ToolError))
-    } else {
-        (ToolCallStatus::Ok, None)
-    };
-    task_guard.record_local_tool_call(
-        start,
-        ToolCallOutcome::local(formatted.to_owned(), status, error_kind),
-        started_ms,
-    );
-}
-
-/// Appends an XML-path web fetch to the continuation prompt and records it.
-fn format_and_record_xml_web_fetch(
-    task_guard: &ActiveTaskGuard,
-    call_id: &str,
-    url: &str,
-    pattern: Option<&str>,
-    outcome: &WebFetchOutcome,
-    started_ms: u64,
-    continuation: &mut String,
-) {
-    let before = continuation.len();
-    format_web_fetch_continuation(continuation, outcome, pattern);
-    let formatted = continuation.get(before..).unwrap_or_default().trim();
-    let wire_args = if let Some(pat) = pattern {
-        serde_json::json!({ "url": url, "pattern": pat }).to_string()
-    } else {
-        serde_json::json!({ "url": url }).to_string()
-    };
-    let start = ToolCallStart {
-        call_id: call_id.to_owned(),
-        route: ToolCallRoute::GatewayManaged,
-        wire_tool_name: INTERNAL_GATEWAY_WEB_FETCH_TOOL.to_owned(),
-        client_tool_name: None,
-        is_orchestrator: false,
-        code_language: None,
-        wire_arguments: wire_args,
-        client_arguments: None,
-        v4a_auto_repaired: false,
-    };
-    record_gateway_web_fetch(
-        task_guard,
-        start,
-        formatted,
-        matches!(outcome, WebFetchOutcome::Error { .. }),
-        started_ms,
-    );
-}
-
 const MAX_CONSECUTIVE_DISABLED_MCP_REJECTIONS: u8 = 3;
 const MAX_CONSECUTIVE_PREFLIGHT_MCP_REJECTIONS: u8 = 4;
 
@@ -5526,11 +5255,8 @@ async fn run_mcp_session_driver<B: AcpBackend>(
     }
 
     let mut cur_outbound_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
-    let mut next_prompt_blocks: Option<Arc<[AcpPromptBlock]>> =
-        Some(Arc::clone(&cur_outbound_blocks));
-    let mut completed_web_fetches: usize = 0;
 
-    'prompt_loop: loop {
+    {
         let mut prev_prompt_tokens: u64 = cur_lease.last_context_used();
         let mut llm_step_idx: u32 = 0;
         let mut recorded_prompt_tool_turn = false;
@@ -5543,9 +5269,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
 
         let prompt_backend = Arc::clone(&backend);
         let prompt_sid = session_id.clone();
-        let rpc_blocks = next_prompt_blocks
-            .take()
-            .unwrap_or_else(|| Arc::clone(&cur_outbound_blocks));
+        let rpc_blocks = Arc::clone(&cur_outbound_blocks);
         let mut prompt_fut: UnpinnedPromptFuture = Box::pin(async move {
             prompt_backend
                 .start_prompt(&prompt_sid, &rpc_blocks, acp_tx)
@@ -5581,7 +5305,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                             let can_recycle_warm = cur_req.auxiliary_task.is_none()
                                 && !cur_retire_after_turn
                                 && !state.tainted_session
-                                && completed_web_fetches == 0
+                                && state.seen_fetch_ids.is_empty()
                                 && backend.cancel_prompt_for_reuse(&session_id);
                             if can_recycle_warm {
                                 let telemetry_hub = Arc::clone(cur_task_guard.hub());
@@ -5739,7 +5463,6 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                                             break;
                                         }
                                         if state.emitted_client_tool
-                                            || !state.pending_web_fetches.is_empty()
                                         {
                                             state.tainted_session = true;
                                             state.halted_post_tool_runaway = true;
@@ -5750,8 +5473,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                                             && state.assistant_parts.is_empty()
                                             && !state.emitted_client_tool
                                             && state.seen_search_ids.is_empty()
-                                            && state.seen_fetch_ids.is_empty()
-                                            && completed_web_fetches == 0;
+                                            && state.seen_fetch_ids.is_empty();
                                         if state.has_open_streamed_tool()
                                             || no_output_yet
                                             || (sig == UpstreamBannerSignal::QuotaExhausted
@@ -5846,7 +5568,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                                 state.truncated_tool_abort = Some(open_name);
                                 break;
                             }
-                            if state.emitted_client_tool || !state.pending_web_fetches.is_empty() {
+                            if state.emitted_client_tool {
                                 state.tainted_session = true;
                                 state.halted_post_tool_runaway = true;
                             }
@@ -5856,7 +5578,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                                 && state.assistant_parts.is_empty()
                                 && !state.emitted_client_tool
                                 && state.seen_search_ids.is_empty()
-                                && completed_web_fetches == 0;
+                                && state.seen_fetch_ids.is_empty();
                             if state.has_open_streamed_tool()
                                 || no_output_yet
                                 || (sig == UpstreamBannerSignal::QuotaExhausted
@@ -5883,7 +5605,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                             && state.assistant_parts.is_empty()
                             && !state.emitted_client_tool
                             && state.seen_search_ids.is_empty()
-                            && completed_web_fetches == 0
+                            && state.seen_fetch_ids.is_empty()
                             && filter_out.trim().is_empty();
                         if state.has_open_streamed_tool()
                             || no_output_yet
@@ -6116,132 +5838,6 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                                     wire_mcp_name,
                                     wire_arguments,
                                     patch_repaired,
-                                });
-                            }
-                            ResolvedMcpIncoming::GatewayWebFetch {
-                                url,
-                                pattern,
-                                reply_tx,
-                            } => {
-                                if !cur_req.enable_native_web_fetch {
-                                    cur_task_guard.record_local_tool_call(
-                                        local_tool_start(
-                                            ToolCallRoute::ZeroRttPreflight,
-                                            &wire_mcp_name,
-                                            wire_arguments,
-                                        ),
-                                        ToolCallOutcome::local(
-                                            "Tool `gateway_web_fetch` is disabled for this turn; do not call it.".to_owned(),
-                                            ToolCallStatus::PreflightRejected,
-                                            Some(ToolCallErrorKind::DisabledTool),
-                                        ),
-                                        started_ms,
-                                    );
-                                    disabled_mcp_rejections =
-                                        disabled_mcp_rejections.saturating_add(1);
-                                    if disabled_mcp_rejections
-                                        > MAX_CONSECUTIVE_DISABLED_MCP_REJECTIONS
-                                    {
-                                        exceeded_rejection_reason =
-                                            Some("\"model repeatedly invoked disabled MCP tool\"");
-                                    } else {
-                                        let _ = reply_tx.send(McpToolCallReply {
-                                            content: vec![McpContentItem::Text {
-                                                text: "Tool `gateway_web_fetch` is disabled for this turn; do not call it.".to_owned(),
-                                            }],
-                                            is_error: true,
-                                        });
-                                    }
-                                    continue;
-                                }
-                                disabled_mcp_rejections = 0;
-                                preflight_mcp_rejections = 0;
-                                let fetch_call_id =
-                                    format!("srvtoolu_{}", uuid::Uuid::new_v4().simple());
-                                if !send_cancel_safe(
-                                    &cur_events_tx,
-                                    TurnEvent::WebFetchStart {
-                                        call_id: fetch_call_id.clone(),
-                                        url: url.clone(),
-                                        pattern: pattern.clone(),
-                                    },
-                                    &cur_cancel,
-                                )
-                                .await
-                                {
-                                    cur_lease.finish_ephemeral();
-                                    return;
-                                }
-                                let max_fetch_uses =
-                                    cur_req.web_fetch_max_uses.unwrap_or(5).clamp(1, 10) as usize;
-                                let outcome = if completed_web_fetches >= max_fetch_uses {
-                                    WebFetchOutcome::from_error(
-                                        url.clone(),
-                                        &WebFetchError::MaxUsesExceeded {
-                                            max_uses: max_fetch_uses,
-                                        },
-                                    )
-                                } else {
-                                    completed_web_fetches = completed_web_fetches.saturating_add(1);
-                                    cur_task_guard.record_web_fetch();
-                                    let fetch_fut = backend.fetch_web_url_with_pattern(
-                                        &url,
-                                        pattern.as_deref(),
-                                        &cur_req.web_fetch_allowed_domains,
-                                        &cur_req.web_fetch_blocked_domains,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        () = cur_cancel.cancelled() => {
-                                            cur_lease.finish_ephemeral();
-                                            return;
-                                        }
-                                        timed = timeout_at(step_deadline, fetch_fut) => {
-                                            match timed {
-                                                Ok(out) => out,
-                                                Err(_) => WebFetchOutcome::from_error(
-                                                    url.clone(),
-                                                    &WebFetchError::TurnDeadlineExceeded,
-                                                ),
-                                            }
-                                        }
-                                    }
-                                };
-                                let mut formatted = String::new();
-                                format_web_fetch_continuation(
-                                    &mut formatted,
-                                    &outcome,
-                                    pattern.as_deref(),
-                                );
-                                let is_err = matches!(outcome, WebFetchOutcome::Error { .. });
-                                record_gateway_web_fetch(
-                                    &cur_task_guard,
-                                    local_tool_start(
-                                        ToolCallRoute::GatewayManaged,
-                                        &wire_mcp_name,
-                                        wire_arguments,
-                                    ),
-                                    formatted.trim(),
-                                    is_err,
-                                    started_ms,
-                                );
-                                if !send_cancel_safe(
-                                    &cur_events_tx,
-                                    TurnEvent::WebFetchComplete {
-                                        call_id: fetch_call_id,
-                                        pattern,
-                                        outcome,
-                                    },
-                                    &cur_cancel,
-                                )
-                                .await
-                                {
-                                    cur_lease.finish_ephemeral();
-                                    return;
-                                }
-                                let _ = reply_tx.send(McpToolCallReply {
-                                    content: vec![McpContentItem::Text { text: formatted }],
-                                    is_error: is_err,
                                 });
                             }
                         }
@@ -6597,139 +6193,6 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                         .map(|raw| raw.get().trim().to_owned())
                         .filter(|s| !s.is_empty() && s != "null" && s != "{}");
 
-                    // Server-side `__gateway_web_fetch` continuation loop.
-                    if !state.pending_web_fetches.is_empty() && !state.emitted_client_tool {
-                        if !emit_commentary_boundary_if_needed(
-                            &mut state,
-                            &cur_events_tx,
-                            &cur_cancel,
-                        )
-                        .await
-                        {
-                            cur_lease.finish_ephemeral();
-                            return;
-                        }
-                        let max_fetch_uses =
-                            cur_req.web_fetch_max_uses.unwrap_or(5).clamp(1, 10) as usize;
-                        let queued_fetches: Vec<(String, String, Option<String>)> =
-                            std::mem::take(&mut state.pending_web_fetches);
-                        let mut continuation_xml = String::new();
-                        let fetch_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
-
-                        for (fetch_call_id, raw_url, fetch_pattern) in queued_fetches {
-                            let fetch_started_ms = unix_timestamp_ms();
-                            if !send_cancel_safe(
-                                &cur_events_tx,
-                                TurnEvent::WebFetchStart {
-                                    call_id: fetch_call_id.clone(),
-                                    url: raw_url.clone(),
-                                    pattern: fetch_pattern.clone(),
-                                },
-                                &cur_cancel,
-                            )
-                            .await
-                            {
-                                cur_lease.finish_ephemeral();
-                                return;
-                            }
-
-                            let outcome = if completed_web_fetches >= max_fetch_uses {
-                                WebFetchOutcome::from_error(
-                                    raw_url.clone(),
-                                    &WebFetchError::MaxUsesExceeded {
-                                        max_uses: max_fetch_uses,
-                                    },
-                                )
-                            } else {
-                                completed_web_fetches = completed_web_fetches.saturating_add(1);
-                                cur_task_guard.record_web_fetch();
-                                let fetch_fut = backend.fetch_web_url_with_pattern(
-                                    &raw_url,
-                                    fetch_pattern.as_deref(),
-                                    &cur_req.web_fetch_allowed_domains,
-                                    &cur_req.web_fetch_blocked_domains,
-                                );
-                                tokio::select! {
-                                    biased;
-                                    () = cur_cancel.cancelled() => {
-                                        cur_lease.finish_ephemeral();
-                                        return;
-                                    }
-                                    timed = timeout_at(fetch_deadline, fetch_fut) => {
-                                        match timed {
-                                            Ok(out) => out,
-                                            Err(_) => WebFetchOutcome::from_error(
-                                                raw_url.clone(),
-                                                &WebFetchError::TurnDeadlineExceeded,
-                                            ),
-                                        }
-                                    }
-                                }
-                            };
-
-                            format_and_record_xml_web_fetch(
-                                &cur_task_guard,
-                                &fetch_call_id,
-                                &raw_url,
-                                fetch_pattern.as_deref(),
-                                &outcome,
-                                fetch_started_ms,
-                                &mut continuation_xml,
-                            );
-                            if !send_cancel_safe(
-                                &cur_events_tx,
-                                TurnEvent::WebFetchComplete {
-                                    call_id: fetch_call_id,
-                                    pattern: fetch_pattern,
-                                    outcome,
-                                },
-                                &cur_cancel,
-                            )
-                            .await
-                            {
-                                cur_lease.finish_ephemeral();
-                                return;
-                            }
-                        }
-
-                        continuation_xml.push_str(
-                            "\nNow synthesize a complete, accurate response grounded in the fetched page content above.",
-                        );
-                        if continuation_xml.len() > MAX_ACP_PROMPT_TEXT_BYTES {
-                            continuation_xml = truncate_head_tail_lines_with_spill(
-                                &continuation_xml,
-                                MAX_ACP_PROMPT_TEXT_BYTES,
-                                "web_fetch content",
-                                &mut cur_spill_store,
-                            );
-                        }
-                        let step_delta = turn_res.usage.saturating_sub(accounted_usage);
-                        if llm_step_idx > 0 {
-                            let accounted_total = accounted_usage.saturating_add(step_delta);
-                            cur_task_guard.hub().reconcile_cascade_usage_drift(
-                                cur_lease.model_id().as_str(),
-                                usage_epoch,
-                                accounted_total,
-                                turn_res.usage,
-                                initial_session_reused,
-                            );
-                            let excess_prompt = accounted_total
-                                .total_prompt_tokens()
-                                .saturating_sub(turn_res.usage.total_prompt_tokens());
-                            let excess_cr = accounted_total
-                                .cached_read_tokens
-                                .saturating_sub(turn_res.usage.cached_read_tokens);
-                            if excess_prompt > 0 || excess_cr > 0 {
-                                cur_lease.reconcile_prior_cascade_tokens(excess_prompt, excess_cr);
-                            }
-                        }
-                        cur_vision_usage = cur_vision_usage.saturating_add(step_delta);
-                        next_prompt_blocks = Some(Arc::from(vec![AcpPromptBlock::Text {
-                            text: continuation_xml,
-                        }]));
-                        continue 'prompt_loop;
-                    }
-
                     if !state.emitted_client_tool && !state.text_accumulator.is_empty() {
                         let trailing = std::mem::take(&mut state.text_accumulator);
                         if !trailing.trim().is_empty() {
@@ -6749,7 +6212,7 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                     let produced_any_output = has_non_ws_part
                         || state.emitted_client_tool
                         || !state.seen_search_ids.is_empty()
-                        || completed_web_fetches > 0;
+                        || !state.seen_fetch_ids.is_empty();
 
                     let final_stop_reason = if state.emitted_client_tool {
                         "tool_use".to_owned()

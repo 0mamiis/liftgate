@@ -1424,17 +1424,6 @@ impl ProviderProfileConfig {
         caps
     }
 
-    /// Whether the profile explicitly opts into the gateway-hosted `gateway_web_search` tool
-    /// (profile extra `gateway_web_search: true`). Off by default: harness web search goes to
-    /// the provider's own hosted search, and a provider without one gets no search tool.
-    #[must_use]
-    pub fn gateway_web_search_enabled(&self) -> bool {
-        self.extra
-            .get("gateway_web_search")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    }
-
     /// Returns the merged model catalog (custom entries override built-in entries of the same ID).
     #[must_use]
     pub fn effective_models(&self) -> Vec<ProviderModelEntry> {
@@ -1855,9 +1844,8 @@ pub fn build_native_api_bridge_rules(
     orchestrator: Option<McpOrchestratorContract<'_>>,
     virtualized_hubs: &[(String, String, usize)],
     has_virtualized_dispatch: bool,
-    has_gateway_web_fetch: bool,
 ) -> Option<String> {
-    if !has_virtualized_dispatch && orchestrator.is_none() && !has_gateway_web_fetch {
+    if !has_virtualized_dispatch && orchestrator.is_none() {
         return None;
     }
     let mut out = String::with_capacity(768);
@@ -1938,11 +1926,6 @@ pub fn build_native_api_bridge_rules(
             "- Virtualized tool discovery & dispatch: call `search_client_tools` first (0-RTT gateway-resolved) to inspect exact action names and JSON `inputSchema`s, then invoke grouped actions via `ns__<namespace>` (`{\"action\": \"<action>\", \"args\": {{ ... }}}}`) or long-tail tools via `call_client_tool` (`{\"name\": \"<exact_tool_name>\", \"arguments\": {{ ... }}}}`).\n",
         );
     }
-    if has_gateway_web_fetch {
-        out.push_str(
-            "- Server-managed URL fetch: invoke `gateway_web_fetch` (`{\"url\": \"https://...\", \"pattern\"?: \"...\"}}`) to retrieve readable page content.\n",
-        );
-    }
     out.push_str("</api_gateway_bridge_rules>");
     Some(out)
 }
@@ -2002,7 +1985,6 @@ pub fn build_codex_app_server_bridge_rules(
     orchestrator: Option<McpOrchestratorContract<'_>>,
     virtualized_hubs: &[(String, String, usize)],
     has_virtualized_dispatch: bool,
-    has_gateway_web_fetch: bool,
 ) -> String {
     let mut out = String::with_capacity(768);
     out.push_str("<api_gateway_bridge_rules>\n");
@@ -2020,7 +2002,6 @@ pub fn build_codex_app_server_bridge_rules(
         orchestrator,
         virtualized_hubs,
         has_virtualized_dispatch,
-        has_gateway_web_fetch,
     ) {
         let stripped = inner
             .trim_start_matches("<api_gateway_bridge_rules>")
@@ -2044,7 +2025,6 @@ pub fn build_grok_acp_bridge_rules(
     orchestrator: Option<McpOrchestratorContract<'_>>,
     virtualized_hubs: &[(String, String, usize)],
     has_virtualized_dispatch: bool,
-    has_gateway_web_fetch: bool,
 ) -> String {
     let prefix = format!("{mcp_server_name}__");
     let mut out = String::with_capacity(1024);
@@ -2122,11 +2102,6 @@ pub fn build_grok_acp_bridge_rules(
             "- Virtualized lookup & dispatch: call `{prefix}search_client_tools` via `use_tool` (or `search_tool`) first to inspect schemas, then invoke `{prefix}ns_<namespace>` or `{prefix}call_client_tool` via `use_tool`.\n"
         ));
     }
-    if has_gateway_web_fetch {
-        out.push_str(&format!(
-            "- Server-managed URL fetch: invoke `{prefix}gateway_web_fetch` via `use_tool` (`{{\"tool_name\": \"{prefix}gateway_web_fetch\", \"tool_input\": {{\"url\": \"https://...\"}}}}`) to fetch readable web content.\n"
-        ));
-    }
     out.push_str("</api_gateway_bridge_rules>");
     out
 }
@@ -2160,8 +2135,7 @@ mod tests {
             has_update_plan: true,
         });
         let caps = ProviderCapabilities::for_driver(ProviderDriverKind::AnthropicMessages);
-        let native =
-            build_native_api_bridge_rules(&caps, codex, &[], false, false).unwrap_or_default();
+        let native = build_native_api_bridge_rules(&caps, codex, &[], false).unwrap_or_default();
         assert!(native.contains("Codex Code Mode (`exec`) is the default for workspace work"));
         assert!(native.contains("Call top-level `exec_command` only for a single command"));
         assert!(
@@ -2169,14 +2143,14 @@ mod tests {
             "parallel direct calls compete with Code Mode batching: {native}"
         );
 
-        let app_server = build_codex_app_server_bridge_rules(&caps, codex, &[], false, false);
+        let app_server = build_codex_app_server_bridge_rules(&caps, codex, &[], false);
         assert!(app_server.contains("is the default for workspace work"));
         assert!(
             !app_server.contains("tool calls in parallel"),
             "parallel direct calls compete with Code Mode batching: {app_server}"
         );
 
-        let grok = build_grok_acp_bridge_rules("lg", codex, &[], false, false);
+        let grok = build_grok_acp_bridge_rules("lg", codex, &[], false);
         assert!(grok.contains("Codex Code Mode (`lg__exec` via `use_tool`) is the default"));
         assert!(!grok.contains("Native parallel tool calls are supported"));
 
@@ -2187,7 +2161,6 @@ mod tests {
                 bash_mcp_name: "Bash",
             }),
             &[],
-            false,
             false,
         )
         .unwrap_or_default();
@@ -2212,17 +2185,16 @@ mod tests {
                 "OpenCode Code Mode (`execute`) is the default",
             ),
         ] {
-            let native = build_native_api_bridge_rules(&caps, contract, &[], false, false)
-                .unwrap_or_default();
+            let native =
+                build_native_api_bridge_rules(&caps, contract, &[], false).unwrap_or_default();
             assert!(native.contains(needle), "{native}");
             assert!(!native.contains("Native parallel tool calls are supported"));
-            let app_server =
-                build_codex_app_server_bridge_rules(&caps, contract, &[], false, false);
+            let app_server = build_codex_app_server_bridge_rules(&caps, contract, &[], false);
             assert!(
                 !app_server.contains("tool calls in parallel"),
                 "{app_server}"
             );
-            let grok = build_grok_acp_bridge_rules("lg", contract, &[], false, false);
+            let grok = build_grok_acp_bridge_rules("lg", contract, &[], false);
             assert!(grok.contains("is the default for workspace work"), "{grok}");
             assert!(!grok.contains("Native parallel tool calls are supported"));
         }
@@ -2233,8 +2205,8 @@ mod tests {
             mcp_name: "execute",
             full_code_mode: false,
         });
-        let native = build_native_api_bridge_rules(&caps, catalog_only, &[], false, false)
-            .unwrap_or_default();
+        let native =
+            build_native_api_bridge_rules(&caps, catalog_only, &[], false).unwrap_or_default();
         assert!(native.contains("Native parallel tool calls are supported"));
     }
 

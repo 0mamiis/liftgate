@@ -359,8 +359,11 @@ pub fn hash_conversation_prefix(messages: &[CanonicalMessage]) -> u64 {
 
 /// Computes a stable 64-bit fingerprint for system instructions.
 #[must_use]
-pub fn hash_system_instructions(sys: Option<&str>) -> u64 {
+pub fn hash_system_instructions(sys: Option<&str>, hosted_web: bool) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // CLI web access is set when starting the thread, not on individual prompts. An
+    // otherwise identical prompt must not reuse a process with a different permission.
+    hosted_web.hash(&mut hasher);
     if let Some(s) = sys {
         let stable = liftgate_types::session_key::strip_unstable_harness_noise(s);
         stable.trim().hash(&mut hasher);

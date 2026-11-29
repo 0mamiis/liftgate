@@ -235,6 +235,58 @@ impl ProtocolDeveloperSlot {
     }
 }
 
+/// Per-tool caller restrictions. Never broaden these when translating to another provider.
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HostedWebLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_domains: Vec<String>,
+    #[serde(flatten)]
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct HostedWebPolicy {
+    pub search: HostedWebLimits,
+    pub fetch: HostedWebLimits,
+    pub offline_only: bool,
+    pub anthropic_search_version: Option<String>,
+    pub anthropic_fetch_version: Option<String>,
+}
+
+impl HostedWebPolicy {
+    /// A closed dialect must reject restrictions it cannot express rather than silently drop them.
+    pub fn validate(
+        &self,
+        driver: crate::provider::ProviderDriverKind,
+    ) -> Result<(), crate::error::ProtocolError> {
+        use crate::provider::ProviderDriverKind as D;
+        let empty = HostedWebLimits::default();
+        let supported = match driver {
+            D::AnthropicMessages => !self.offline_only,
+            D::OpenAiResponses => {
+                (self.search == empty || self.fetch == empty || self.search == self.fetch)
+                    && [&self.search, &self.fetch]
+                        .iter()
+                        .all(|l| l.max_uses.is_none() && l.options.is_empty())
+            }
+            D::GoogleGemini | D::AgyAcp | D::CodexAppServer | D::GrokAcp => {
+                !self.offline_only && self.fetch == empty && self.search == empty
+            }
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(crate::error::ProtocolError::UnsupportedWebPolicy {
+                reason: "domain, use-count or offline restrictions are not representable on this route",
+            })
+        }
+    }
+}
+
 /// Protocol-agnostic normalized turn request ready for ACP session routing.
 #[derive(Clone, Debug)]
 #[expect(
@@ -255,9 +307,7 @@ pub struct NormalizedTurnRequest {
     pub gateway_web_search_injected: bool,
     pub gateway_web_fetch_injected: bool,
     pub force_native_web_fetch: bool,
-    pub web_fetch_max_uses: Option<u32>,
-    pub web_fetch_allowed_domains: Vec<String>,
-    pub web_fetch_blocked_domains: Vec<String>,
+    pub hosted_web_policy: HostedWebPolicy,
     pub auxiliary_task: Option<AuxiliaryTaskKind>,
     pub previous_response_id: Option<String>,
     pub retain_response_history: bool,
@@ -737,6 +787,23 @@ pub fn parse_base64_data_url(url: &str) -> Result<(String, String), ValidationEr
         return Err(ValidationError::InvalidImageDataUrl);
     }
     Ok((media_type.to_owned(), cleaned_data.to_owned()))
+}
+
+/// Fill only missing provider web capabilities for harnesses without their own tools.
+pub(crate) fn missing_hosted_web_tools(
+    harness: Option<crate::harness_prompt::DetectedHarness>,
+    tools: &[CanonicalToolSpec],
+    eligible: bool,
+    search: bool,
+    fetch: bool,
+) -> (bool, bool) {
+    use crate::harness_prompt::DetectedHarness::{Omp, OpenCode};
+    if eligible && matches!(harness, Some(Omp | OpenCode)) {
+        let (caller_search, caller_fetch) = declared_web_tools(tools);
+        (!search && !caller_search, !fetch && !caller_fetch)
+    } else {
+        (false, false)
+    }
 }
 
 /// Whether a harness declares its own web search and web fetch tools, as `(search, fetch)`.

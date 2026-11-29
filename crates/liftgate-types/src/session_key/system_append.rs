@@ -13,10 +13,6 @@ use super::spill::{
 };
 use super::{strip_billing_noise, strip_tag_blocks};
 
-/// Internal tool name used when server-side `web_fetch` (`web_fetch_20250910` / `web_fetch`)
-/// is requested on `/v1/messages` or `/v1/responses`.
-pub const INTERNAL_GATEWAY_WEB_FETCH_TOOL: &str = "__gateway_web_fetch";
-
 /// Internal tool name used when OpenAI Codex declares built-in `{"type": "local_shell"}`.
 pub const INTERNAL_CODEX_LOCAL_SHELL_TOOL: &str = "__codex_local_shell";
 
@@ -96,8 +92,6 @@ pub struct McpBridgePromptSpec<'a> {
     pub virtualized_hubs: &'a [(String, String, usize)],
     /// Whether `mcp_lg_search_client_tools` and `mcp_lg_call_client_tool` are mounted on `lg`.
     pub has_virtualized_dispatch: bool,
-    /// Whether server-managed `mcp_lg_gateway_web_fetch` is mounted on `lg`.
-    pub has_gateway_web_fetch: bool,
     /// Whether gateway-local 0-RTT `mcp_lg_read_context_spill` is mounted on `lg`.
     pub has_context_spill_reader: bool,
     /// Active Code Mode orchestrator contract supplied by the selected harness tool profile.
@@ -181,10 +175,7 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
     tool_nonce: &str,
     spill: &mut S,
 ) -> (String, Option<String>) {
-    if mcp_spec.bridged_tools.is_empty()
-        && !mcp_spec.has_virtualized_dispatch
-        && !mcp_spec.has_gateway_web_fetch
-    {
+    if mcp_spec.bridged_tools.is_empty() && !mcp_spec.has_virtualized_dispatch {
         return build_session_system_append_with_spill_sink(
             caller_system,
             &[],
@@ -321,25 +312,11 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         ));
     } else {
         header_rules.push_str(
-            "- You MAY still use built-in `search_web` if the user explicitly asks to search the live web \
-             and no client web-search tool is provided.\n",
+            "- No hosted web search was enabled for this turn; do not invoke `search_web`.\n",
         );
     }
 
-    if mcp_spec.has_gateway_web_fetch || web_cfg.enable_native_web_fetch {
-        if web_cfg.force_native_web_fetch {
-            header_rules.push_str(
-                "- MANDATORY SERVER WEB FETCH: Before answering, fetch the requested web URL by invoking \
-                 native `mcp_lg_gateway_web_fetch` (`{\"url\": \"https://...\", \"pattern\"?: \"...\"}`) directly.\n",
-            );
-        } else {
-            header_rules.push_str(
-                "- Server-managed URL fetching IS enabled: to read the full content of any `http://` or `https://` URL, \
-                 invoke native `mcp_lg_gateway_web_fetch` (`{\"url\": \"https://...\", \"pattern\"?: \"...\"}`) directly \
-                 (pass optional `\"pattern\"` to scan/filter within a page).\n",
-            );
-        }
-    }
+    append_hosted_fetch_rule(&mut header_rules, web_cfg);
 
     if mcp_spec.has_context_spill_reader {
         header_rules.push_str(
@@ -465,23 +442,16 @@ pub fn build_session_system_append_with_sink<S: TruncationSpillSink>(
         ));
     } else {
         out.push_str(
-            "- You MAY still use built-in `search_web` if the user explicitly asks to search the live web \
-             and no client web-search tool is provided.\n",
+            "- No hosted web search was enabled for this turn; do not invoke `search_web`.\n",
         );
     }
 
     let has_custom_tools = client_tools
         .iter()
         .any(|t| matches!(t.kind, CanonicalToolKind::Custom { .. }));
-    let need_xml_protocol = !client_tools.is_empty() || web_cfg.enable_native_web_fetch;
-    if need_xml_protocol {
-        append_xml_invocation_bridge_rules(
-            &mut out,
-            &open_tag,
-            &close_tag,
-            web_cfg,
-            has_custom_tools,
-        );
+    append_hosted_fetch_rule(&mut out, web_cfg);
+    if !client_tools.is_empty() {
+        append_xml_invocation_bridge_rules(&mut out, &open_tag, &close_tag, has_custom_tools);
 
         if !client_tools.is_empty() {
             out.push_str("<client_tools>\n");
@@ -523,7 +493,6 @@ fn append_xml_invocation_bridge_rules(
     out: &mut String,
     open_tag: &str,
     close_tag: &str,
-    web_cfg: WebToolBridgeConfig,
     has_custom_tools: bool,
 ) {
     out.push_str(
@@ -554,21 +523,13 @@ fn append_xml_invocation_bridge_rules(
              inside the XML block with 1-3 exact context lines per `@@` hunk, or pass `\"input\"`.)\n",
         );
     }
+}
 
-    if web_cfg.enable_native_web_fetch {
-        if web_cfg.force_native_web_fetch {
-            out.push_str(&format!(
-                "- MANDATORY SERVER WEB FETCH: Before answering, fetch the requested web URL by emitting \
-                 `{open_tag}\n{{\"name\": \"{INTERNAL_GATEWAY_WEB_FETCH_TOOL}\", \"arguments\": {{\"url\": \"https://...\", \"pattern\"?: \"...\"}}}}\n{close_tag}` \
-                 and stop; the gateway will immediately fetch the live page and deliver `<gateway_web_fetch_result>`.\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "- Server-managed URL fetching IS enabled: to read the full content of any `http://` or `https://` URL, \
-                 emit `{open_tag}\n{{\"name\": \"{INTERNAL_GATEWAY_WEB_FETCH_TOOL}\", \"arguments\": {{\"url\": \"https://...\", \"pattern\"?: \"...\"}}}}\n{close_tag}` \
-                 and stop; the gateway will fetch the URL server-side and return `<gateway_web_fetch_result>` in the same turn.\n"
-            ));
-        }
+fn append_hosted_fetch_rule(out: &mut String, config: WebToolBridgeConfig) {
+    if config.force_native_web_fetch {
+        out.push_str("- Before answering, use your provider's built-in URL reader to fetch the requested page.\n");
+    } else if config.enable_native_web_fetch {
+        out.push_str("- Use your provider's built-in URL reader when you need page content.\n");
     }
 }
 
@@ -660,13 +621,7 @@ pub fn build_session_system_append_with_spill_sink<S: TruncationSpillSink>(
         return (full, None);
     }
 
-    let base_web_cfg = WebToolBridgeConfig {
-        enable_native_web_fetch: false,
-        force_native_web_fetch: false,
-        ..web_cfg
-    };
-    let mut header =
-        build_session_system_append_with_sink(None, &[], base_web_cfg, tool_nonce, spill);
+    let mut header = build_session_system_append_with_sink(None, &[], web_cfg, tool_nonce, spill);
     if let Some(base_prefix) = header.strip_suffix("</api_gateway_bridge_rules>\n") {
         let mut bounded = String::with_capacity(MAX_SYSTEM_APPEND_BYTES);
         bounded.push_str(base_prefix);
@@ -675,13 +630,7 @@ pub fn build_session_system_append_with_spill_sink<S: TruncationSpillSink>(
         let has_custom_tools = client_tools
             .iter()
             .any(|t| matches!(t.kind, CanonicalToolKind::Custom { .. }));
-        append_xml_invocation_bridge_rules(
-            &mut bounded,
-            &open_tag,
-            &close_tag,
-            web_cfg,
-            has_custom_tools,
-        );
+        append_xml_invocation_bridge_rules(&mut bounded, &open_tag, &close_tag, has_custom_tools);
 
         let close_rules = "</client_tools>\n</api_gateway_bridge_rules>\n";
         let mut inline_count = 0usize;

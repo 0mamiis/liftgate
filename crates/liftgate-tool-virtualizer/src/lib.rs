@@ -16,11 +16,9 @@ pub mod schema;
 pub use budget::{VirtualizationTargetMode, VirtualizerBudget};
 pub use planner::{
     McpSessionCatalog, McpSessionOptions, VirtualizerPlanConfig, partition_tools_for_harness,
-    partition_tools_for_mcp, partition_tools_for_mcp_session,
-    partition_tools_for_mcp_session_with_options, partition_tools_for_mcp_with_hint,
-    partition_tools_for_native_api, partition_tools_with_config, plan_virtualization,
-    plan_virtualization_with_config, plan_virtualization_with_options,
-    plan_virtualization_with_session_options,
+    partition_tools_for_mcp, partition_tools_for_mcp_session_with_options,
+    partition_tools_for_mcp_with_hint, partition_tools_for_native_api, partition_tools_with_config,
+    plan_virtualization, plan_virtualization_with_config, plan_virtualization_with_session_options,
 };
 pub use profile::{
     DetectedHarness, HarnessToolProfile, ProtocolHint, ToolPlacement, V4aPatchContract,
@@ -35,9 +33,9 @@ pub use router::{CatalogDescription, LocalReplyKind, McpRoutingTable, Virtualize
 pub use schema::{
     McpBridgedTool, McpWireTool, apply_patch_input_schema, code_mode_exec_input_schema,
     coerce_stringified_container_fields, estimate_wire_tool_bytes, extract_custom_tool_input,
-    freeform_custom_input_schema, gateway_web_fetch_input_schema, normalize_apply_patch_text,
-    normalize_mcp_object_schema, read_context_spill_input_schema, sanitize_mcp_tool_name,
-    strip_call_prefix, validate_apply_patch_preflight,
+    freeform_custom_input_schema, normalize_apply_patch_text, normalize_mcp_object_schema,
+    read_context_spill_input_schema, sanitize_mcp_tool_name, strip_call_prefix,
+    validate_apply_patch_preflight,
 };
 
 /// Default hard ceiling on MCP tools exposed per session on `lg`.
@@ -48,9 +46,6 @@ pub const SEARCH_CLIENT_TOOLS_MCP_NAME: &str = "search_client_tools";
 
 /// Universal dispatcher MCP tool mounted on `lg` (`mcp_lg_call_client_tool`).
 pub const CALL_CLIENT_TOOL_MCP_NAME: &str = "call_client_tool";
-
-/// Server-managed URL fetch MCP tool mounted on `lg` (`mcp_lg_gateway_web_fetch`).
-pub const GATEWAY_WEB_FETCH_MCP_NAME: &str = "gateway_web_fetch";
 
 /// Gateway-local 0-RTT context spill reader MCP tool mounted on `lg` (`mcp_lg_read_context_spill`).
 pub const READ_CONTEXT_SPILL_MCP_NAME: &str = "read_context_spill";

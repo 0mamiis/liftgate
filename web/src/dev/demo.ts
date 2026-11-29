@@ -379,8 +379,8 @@ const drafts = {
   },
   webFetch(): Draft {
     return {
-      wire: "mcp_lg_gateway_web_fetch",
-      route: "gateway_managed",
+      wire: "web_fetch",
+      route: "provider_hosted",
       wireArgs: JSON.stringify({ url: "https://github.com/acking-you/liftgate/issues/21", max_bytes: 65536 }),
       blocks: [
         textBlock(
@@ -830,7 +830,7 @@ function buildTasks(): TaskSnapshot[] {
         output_chars: between(80, 1800),
         client_tool_calls: calls.filter((c) => c.route === "client_roundtrip" || c.client_tool_name).map((c) => c.client_tool_name ?? c.wire_tool_name),
         native_web_searches: 0,
-        native_web_fetches: calls.filter((c) => c.route === "gateway_managed").length,
+        native_web_fetches: calls.filter((c) => c.wire_tool_name === "web_fetch" && c.route === "provider_hosted").length,
         vision_offloaded_images: 0,
         zero_rtt_mcp_ops: calls.filter((c) => c.route.startsWith("zero_rtt")).length,
         spilled_tool_results: calls.filter((c) => c.output_spilled).length,
@@ -999,7 +999,6 @@ function buildCatalog(session: DemoSession): SessionToolCatalog {
       ["mcp_lg_search_client_tools", "Search the full client tool catalog by keyword. Answers locally (0-RTT)."],
       ["mcp_lg_call_client_tool", "Call any client tool by its exact name with a JSON arguments object."],
       ["mcp_lg_read_context_spill", "Page through a tool output that was spilled because it exceeded the inline limit."],
-      ["mcp_lg_gateway_web_fetch", "Fetch a public URL through the gateway's SSRF-safe fetcher."],
     ] as const) {
       const schema = JSON.stringify({ type: "object", properties: { query: { type: "string" } }, required: ["query"] });
       wire.push({ wire_name: name, role: "gateway", description, input_schema: schema, bytes: bytes(description) + bytes(schema), folded_actions: [] });

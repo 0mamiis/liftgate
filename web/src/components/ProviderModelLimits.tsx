@@ -72,7 +72,7 @@ function parseTokens(raw: string): number | undefined {
   if (!match) return Number.NaN;
   const scale = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1;
   const value = Math.round(Number(match[1]) * scale);
-  return value > 0 ? value : Number.NaN;
+  return Number.isSafeInteger(value) && value > 0 ? value : Number.NaN;
 }
 
 /** Short form that parses back to the same number (`1m`, `425k`, `1048576`). */

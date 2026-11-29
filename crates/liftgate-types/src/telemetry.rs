@@ -996,7 +996,7 @@ pub enum ToolCallRoute {
     ZeroRttSpillRead,
     /// Gateway-local preflight rejection (missing fields, V4A syntax, unknown or disabled tool).
     ZeroRttPreflight,
-    /// Gateway-hosted tool such as `mcp_lg_gateway_web_fetch`.
+    /// Legacy gateway-managed tool (retained for persisted telemetry).
     GatewayManaged,
     /// Built-in tool the upstream provider ran itself (Codex `web_search`, Grok `WebFetch`).
     ProviderHosted,
@@ -1226,7 +1226,7 @@ pub enum CatalogWireRole {
     Direct,
     NamespaceHub,
     SlackBackfill,
-    /// Gateway-provided tool (`search_client_tools`, `call_client_tool`, `gateway_web_fetch`, `read_context_spill`).
+    /// Gateway-provided tool (`search_client_tools`, `call_client_tool`, `read_context_spill`).
     Gateway,
     #[serde(other)]
     Unknown,

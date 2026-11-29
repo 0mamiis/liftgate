@@ -11,8 +11,8 @@ use liftgate_types::{
 use serde_json::{Value, json};
 
 use crate::{
-    CALL_CLIENT_TOOL_MCP_NAME, GATEWAY_WEB_FETCH_MCP_NAME, NAMESPACE_HUB_MCP_PREFIX,
-    READ_CONTEXT_SPILL_MCP_NAME, SEARCH_CLIENT_TOOLS_MCP_NAME,
+    CALL_CLIENT_TOOL_MCP_NAME, NAMESPACE_HUB_MCP_PREFIX, READ_CONTEXT_SPILL_MCP_NAME,
+    SEARCH_CLIENT_TOOLS_MCP_NAME,
     budget::{VirtualizationTargetMode, VirtualizerBudget},
     profile::{
         DetectedHarness, HarnessToolProfile, ProtocolHint, ToolPlacement, V4aPatchContract,
@@ -25,15 +25,14 @@ use crate::{
     router::McpRoutingTable,
     schema::{
         ExtractedSchemaMeta, McpBridgedTool, McpWireTool, code_mode_exec_input_schema,
-        estimate_wire_tool_bytes, extract_schema_metadata, gateway_web_fetch_input_schema,
-        normalize_mcp_object_schema, read_context_spill_input_schema, sanitize_mcp_tool_name,
+        estimate_wire_tool_bytes, extract_schema_metadata, normalize_mcp_object_schema,
+        read_context_spill_input_schema, sanitize_mcp_tool_name,
     },
 };
 
 /// Gateway-managed per-session tool capabilities mounted alongside client tools on `lg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct McpSessionOptions {
-    pub enable_gateway_web_fetch: bool,
     pub enable_context_spill_reader: bool,
 }
 
@@ -153,8 +152,6 @@ pub struct McpSessionCatalog {
     pub wire_tool_bytes: usize,
     /// Whether `search_client_tools` and `call_client_tool` are mounted on `lg`.
     pub has_virtualized_dispatch: bool,
-    /// Whether server-managed `gateway_web_fetch` (`mcp_lg_gateway_web_fetch`) is mounted on `lg`.
-    pub has_gateway_web_fetch: bool,
     /// Whether gateway-local `read_context_spill` (`mcp_lg_read_context_spill`) is mounted on `lg`.
     pub has_context_spill_reader: bool,
     /// Pure zero-IO routing and 0-RTT search table retained by `McpSessionHandle`.
@@ -215,25 +212,10 @@ pub fn partition_tools_for_mcp_with_hint<S: TruncationSpillSink>(
     client_tools: &[CanonicalToolSpec],
     spill: &mut S,
 ) -> McpSessionCatalog {
-    partition_tools_for_mcp_session(hint, client_tools, false, spill)
-}
-
-/// Auto-detects the caller harness and partitions `client_tools` plus optional server-side
-/// `gateway_web_fetch` onto the loopback MCP server.
-#[must_use]
-pub fn partition_tools_for_mcp_session<S: TruncationSpillSink>(
-    hint: ProtocolHint,
-    client_tools: &[CanonicalToolSpec],
-    enable_gateway_web_fetch: bool,
-    spill: &mut S,
-) -> McpSessionCatalog {
     partition_tools_for_mcp_session_with_options(
         hint,
         client_tools,
-        McpSessionOptions {
-            enable_gateway_web_fetch,
-            enable_context_spill_reader: false,
-        },
+        McpSessionOptions::default(),
         spill,
     )
 }
@@ -265,7 +247,6 @@ pub fn partition_tools_for_mcp_session_with_options<S: TruncationSpillSink>(
 pub fn partition_tools_for_native_api<S: TruncationSpillSink>(
     hint: ProtocolHint,
     client_tools: &[CanonicalToolSpec],
-    enable_gateway_web_fetch: bool,
     budget_override: Option<VirtualizerBudget>,
     spill: &mut S,
 ) -> McpSessionCatalog {
@@ -274,7 +255,6 @@ pub fn partition_tools_for_native_api<S: TruncationSpillSink>(
         client_tools,
         VirtualizerPlanConfig {
             session: McpSessionOptions {
-                enable_gateway_web_fetch,
                 enable_context_spill_reader: false,
             },
             target_mode: VirtualizationTargetMode::NativeApiTools,
@@ -324,21 +304,13 @@ pub fn partition_tools_for_harness<S: TruncationSpillSink>(
     spill: &mut S,
 ) -> McpSessionCatalog {
     match harness {
-        DetectedHarness::Codex => {
-            plan_virtualization_with_options(CodexToolProfile, client_tools, false, spill)
-        }
+        DetectedHarness::Codex => plan_virtualization(CodexToolProfile, client_tools, spill),
         DetectedHarness::ClaudeCode => {
-            plan_virtualization_with_options(ClaudeCodeToolProfile, client_tools, false, spill)
+            plan_virtualization(ClaudeCodeToolProfile, client_tools, spill)
         }
-        DetectedHarness::OpenCode => {
-            plan_virtualization_with_options(OpenCodeToolProfile, client_tools, false, spill)
-        }
-        DetectedHarness::Omp => {
-            plan_virtualization_with_options(OmpToolProfile, client_tools, false, spill)
-        }
-        DetectedHarness::Generic => {
-            plan_virtualization_with_options(GenericToolProfile, client_tools, false, spill)
-        }
+        DetectedHarness::OpenCode => plan_virtualization(OpenCodeToolProfile, client_tools, spill),
+        DetectedHarness::Omp => plan_virtualization(OmpToolProfile, client_tools, spill),
+        DetectedHarness::Generic => plan_virtualization(GenericToolProfile, client_tools, spill),
     }
 }
 
@@ -349,24 +321,10 @@ pub fn plan_virtualization<P: HarnessToolProfile, S: TruncationSpillSink>(
     client_tools: &[CanonicalToolSpec],
     spill: &mut S,
 ) -> McpSessionCatalog {
-    plan_virtualization_with_options(profile, client_tools, false, spill)
-}
-
-/// Monomorphized zero-cost 3-tier virtualization planner with optional `gateway_web_fetch` mounting.
-#[must_use]
-pub fn plan_virtualization_with_options<P: HarnessToolProfile, S: TruncationSpillSink>(
-    profile: P,
-    client_tools: &[CanonicalToolSpec],
-    enable_gateway_web_fetch: bool,
-    spill: &mut S,
-) -> McpSessionCatalog {
     plan_virtualization_with_session_options(
         profile,
         client_tools,
-        McpSessionOptions {
-            enable_gateway_web_fetch,
-            enable_context_spill_reader: false,
-        },
+        McpSessionOptions::default(),
         spill,
     )
 }
@@ -586,9 +544,8 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
         .iter()
         .filter(|c| !c.is_orchestrator && !matches!(c.kind, CandidateKind::FoldedIntoOrchestrator))
         .fold(0usize, |acc, c| acc.saturating_add(c.est_wire_bytes));
-    let reserved_slots: usize = 2usize
-        .saturating_add(usize::from(options.enable_gateway_web_fetch))
-        .saturating_add(usize::from(options.enable_context_spill_reader));
+    let reserved_slots: usize =
+        2usize.saturating_add(usize::from(options.enable_context_spill_reader));
     let passthrough_max_tools = budget
         .direct_passthrough_max_tools
         .min(budget.max_eager_tools.saturating_sub(reserved_slots));
@@ -600,9 +557,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
         HashSet::with_capacity(budget.max_eager_tools.saturating_add(4));
     used_mcp_names.insert(SEARCH_CLIENT_TOOLS_MCP_NAME.to_owned());
     used_mcp_names.insert(CALL_CLIENT_TOOL_MCP_NAME.to_owned());
-    if options.enable_gateway_web_fetch {
-        used_mcp_names.insert(GATEWAY_WEB_FETCH_MCP_NAME.to_owned());
-    }
     if options.enable_context_spill_reader {
         used_mcp_names.insert(READ_CONTEXT_SPILL_MCP_NAME.to_owned());
     }
@@ -615,9 +569,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
     let mut orchestrator: Option<OwnedOrchestratorContract> = None;
     let call_tool_wire = build_call_client_tool_wire_tool();
     let search_tool_wire = build_search_client_tools_wire_tool(&budget);
-    let web_fetch_wire = options
-        .enable_gateway_web_fetch
-        .then(build_gateway_web_fetch_wire_tool);
     let spill_reader_wire = options
         .enable_context_spill_reader
         .then(build_read_context_spill_wire_tool);
@@ -626,8 +577,7 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
         let direct_cap = if config.disable_virtualization
             && matches!(target_mode, VirtualizationTargetMode::AcpLoopbackMcp)
         {
-            let aux_slots = usize::from(options.enable_gateway_web_fetch)
-                .saturating_add(usize::from(options.enable_context_spill_reader));
+            let aux_slots = usize::from(options.enable_context_spill_reader);
             budget.max_eager_tools.saturating_sub(aux_slots)
         } else {
             usize::MAX
@@ -676,9 +626,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
                 },
             );
             bridged_pairs.push((spec.name.clone(), mcp_name));
-        }
-        if let Some(wf_wire) = web_fetch_wire {
-            wire_tools.push(wf_wire);
         }
         if let Some(sp_wire) = spill_reader_wire {
             wire_tools.push(sp_wire);
@@ -781,14 +728,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
             search_tool_wire.description.as_deref(),
             &search_tool_wire.input_schema,
         ));
-        if let Some(ref wf_wire) = web_fetch_wire {
-            reserved_dispatch_bytes =
-                reserved_dispatch_bytes.saturating_add(estimate_wire_tool_bytes(
-                    &wf_wire.name,
-                    wf_wire.description.as_deref(),
-                    &wf_wire.input_schema,
-                ));
-        }
         if let Some(ref sp_wire) = spill_reader_wire {
             reserved_dispatch_bytes =
                 reserved_dispatch_bytes.saturating_add(estimate_wire_tool_bytes(
@@ -900,9 +839,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
             hub_names_by_namespace.insert(namespace, hub_mcp_name);
         }
 
-        if let Some(wf_wire) = web_fetch_wire {
-            wire_tools.push(wf_wire);
-        }
         if let Some(sp_wire) = spill_reader_wire {
             wire_tools.push(sp_wire);
         }
@@ -928,7 +864,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
         by_mcp_name.clone(),
         hub_names_by_namespace,
         has_virtualized_dispatch,
-        options.enable_gateway_web_fetch,
         options.enable_context_spill_reader,
         target_mode,
         budget,
@@ -946,7 +881,6 @@ pub fn plan_virtualization_with_config<P: HarnessToolProfile, S: TruncationSpill
         declared_tool_count: client_tools.len(),
         wire_tool_bytes,
         has_virtualized_dispatch,
-        has_gateway_web_fetch: options.enable_gateway_web_fetch,
         has_context_spill_reader: options.enable_context_spill_reader,
         routing_table,
         orchestrator,
@@ -1268,16 +1202,6 @@ fn build_call_client_tool_wire_tool() -> McpWireTool {
             },
             "required": ["name"]
         }),
-    }
-}
-
-fn build_gateway_web_fetch_wire_tool() -> McpWireTool {
-    McpWireTool {
-        name: GATEWAY_WEB_FETCH_MCP_NAME.to_owned(),
-        description: Some(
-            "Fetch the live content of an http:// or https:// URL server-side via the gateway and return extracted readable text/markdown in the current step.".to_owned(),
-        ),
-        input_schema: gateway_web_fetch_input_schema(),
     }
 }
 

@@ -54,7 +54,6 @@ interface Draft {
   proxyUrl: string;
   opt: OptChoice;
   nativeSearch: boolean | undefined;
-  gatewaySearch: boolean;
   freeform: boolean | undefined;
   enabled: boolean;
 }
@@ -116,7 +115,6 @@ function toDraft(profile: ProviderProfile, isNew: boolean): Draft {
     proxyUrl: profile.proxy ?? "",
     opt: optChoice(profile.optimization),
     nativeSearch: boolExtra("supports_native_web_search"),
-    gatewaySearch: boolExtra("gateway_web_search") ?? false,
     freeform: boolExtra("supports_custom_freeform_tools"),
     enabled: profile.enabled,
   };
@@ -146,8 +144,7 @@ function fromDraft(base: ProviderProfile, d: Draft): ProviderProfile {
     optimization: d.opt === "inherit" ? null : d.opt === "optimized" ? OPTIMIZED : PASSTHROUGH,
   };
   if (d.nativeSearch !== undefined) out.supports_native_web_search = d.nativeSearch;
-  if (d.gatewaySearch) out.gateway_web_search = true;
-  else delete out.gateway_web_search;
+  delete out.gateway_web_search; // Retire the legacy local-search opt-in when saving.
   if (d.freeform !== undefined) out.supports_custom_freeform_tools = d.freeform;
   return out;
 }
@@ -535,12 +532,6 @@ export function ProviderEditor({
                 hint={t.nativeSearchHint}
                 checked={draft.nativeSearch ?? false}
                 onChange={(nativeSearch) => patch({ nativeSearch })}
-              />
-              <SwitchRow
-                title={t.gatewaySearch}
-                hint={t.gatewaySearchHint}
-                checked={draft.gatewaySearch}
-                onChange={(gatewaySearch) => patch({ gatewaySearch })}
               />
               {draft.driver === "openai_responses" && (
                 <SwitchRow

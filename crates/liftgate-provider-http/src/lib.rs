@@ -80,10 +80,24 @@ mod tests {
             let raw_req = read_full_http_request(&mut sock).await;
             assert!(raw_req.starts_with("POST /v1/responses HTTP/1.1\r\n"));
             assert!(raw_req.contains("Authorization: Bearer sk-test-oai\r\n"));
+            let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
+            let request: Value = serde_json::from_str(body).unwrap();
+            let web = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["type"] == "web_search")
+                .unwrap();
+            assert_eq!(web["external_web_access"], false);
+            assert_eq!(
+                web["filters"],
+                json!({"allowed_domains":["example.org"],"blocked_domains":["ads.example.org"]})
+            );
 
             let sse_body = concat!(
                 "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan\"}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Checking files.\"}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"find_in_page\",\"url\":\"https://example.org/docs\",\"pattern\":\"release\"}}}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_2\",\"name\":\"exec\",\"input\":\"text(42)\"}}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":20},\"input_tokens_details\":{\"cached_tokens\":768}}}}\n\n",
@@ -125,7 +139,18 @@ mod tests {
                     custom_format: None,
                 },
             ],
-            enable_native_web_search: false,
+            enable_native_web_search: true,
+            enable_native_web_fetch: false,
+            hosted_web_policy: liftgate_types::canonical::HostedWebPolicy {
+                offline_only: true,
+                search: liftgate_types::canonical::HostedWebLimits {
+                    allowed_domains: vec!["example.org".into()],
+                    blocked_domains: vec!["ads.example.org".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: Some("sess_abc".to_owned()),
             align_cache_breakpoints: true,
@@ -146,6 +171,13 @@ mod tests {
         }
         assert!(events.contains(&NativeStreamEvent::ReasoningDelta("Plan".to_owned())));
         assert!(events.contains(&NativeStreamEvent::TextDelta("Checking files.".to_owned())));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, NativeStreamEvent::HostedWeb(
+            liftgate_provider_stateful::adapters::HostedWebActivity::Fetch {url,pattern:Some(p),..}
+        ) if url == "https://example.org/docs" && p == "release"))
+        );
         assert!(events.iter().any(|e| matches!(e, NativeStreamEvent::ToolCall { name, is_custom: false, .. } if name == "read_file")));
         assert!(events.iter().any(|e| matches!(e, NativeStreamEvent::ToolCall { name, is_custom: true, .. } if name == "exec")));
         assert!(events.iter().any(|e| matches!(
@@ -198,6 +230,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -278,6 +313,9 @@ mod tests {
                 custom_format: None,
             }],
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -343,6 +381,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -437,6 +478,9 @@ mod tests {
                 },
             ],
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -495,6 +539,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -546,6 +593,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -637,6 +687,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: true,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -696,6 +749,9 @@ mod tests {
             ],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: sigs,
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -835,6 +891,9 @@ mod tests {
             ],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,

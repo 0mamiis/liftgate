@@ -114,9 +114,9 @@ impl HostedWebActivity {
 
 /// Parses a Codex `item/completed` `webSearch` item (`action`: `search` / `open_page` /
 /// `find_in_page`).
-fn codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
+pub fn openai_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
     let ty = item.get("type").and_then(Value::as_str)?;
-    if !matches!(ty, "webSearch" | "web_search") {
+    if !matches!(ty, "webSearch" | "web_search" | "web_search_call") {
         return None;
     }
     let id = item
@@ -229,7 +229,7 @@ fn grok_hosted_web_activity(upd: &Value) -> Option<HostedWebActivity> {
 
 #[cfg(test)]
 pub(crate) fn test_codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
-    codex_hosted_web_activity(item)
+    openai_hosted_web_activity(item)
 }
 
 #[cfg(test)]
@@ -1338,7 +1338,8 @@ where
                 }
             }
             "item/completed" => {
-                if let Some(activity) = msg.params.get("item").and_then(codex_hosted_web_activity) {
+                if let Some(activity) = msg.params.get("item").and_then(openai_hosted_web_activity)
+                {
                     let _ = events_tx
                         .send(Ok(StatefulStreamEvent::HostedWeb(activity)))
                         .await;

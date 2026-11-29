@@ -78,10 +78,7 @@ use crate::{
     turn_runner::{
         ActiveTurnStream, GatewayRuntimeConfig, TurnEvent, execute_normalized_turn_with_provider,
     },
-    web_fetch::{
-        GATEWAY_WEB_SEARCH_TOOL, WebFetchOutcome, fetch_url_sanitized_with_options_and_pattern,
-        format_search_hits, gateway_web_search,
-    },
+    web_fetch::WebFetchOutcome,
 };
 
 pub const HEADER_PROVIDER_ID: &str = "x-liftgate-provider";
@@ -410,12 +407,19 @@ fn plain_forwarded_tools(wire_tools: &[NativeWireTool]) -> Vec<CapturedForwarded
 
 /// Rewrites captured catalog definitions that the HTTP codec sends as freeform custom tools.
 fn apply_native_wire_kinds(tools: &mut [CapturedForwardedTool], wire_tools: &[NativeWireTool]) {
+    let custom: HashMap<_, _> = wire_tools
+        .iter()
+        .filter(|w| w.is_custom_freeform)
+        .map(|w| (w.name.as_str(), w))
+        .collect();
     for tool in tools {
-        if let Some(wire) = wire_tools
-            .iter()
-            .find(|w| w.is_custom_freeform && w.name == tool.name)
-        {
+        if let Some(wire) = custom.get(tool.name.as_str()) {
+            let old_schema_bytes = tool.input_schema.len();
             (tool.kind, tool.input_schema) = native_wire_definition(wire);
+            tool.bytes = tool
+                .bytes
+                .saturating_sub(old_schema_bytes)
+                .saturating_add(tool.input_schema.len());
         }
     }
 }
@@ -509,6 +513,19 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
         req.allow_prompt_distillation = false;
     }
 
+    if req.enable_native_web_fetch || req.enable_native_web_search {
+        req.hosted_web_policy.validate(resolved.profile.driver)?;
+        if !resolved.capabilities.supports_native_web_search {
+            if req.force_native_web_search || req.force_native_web_fetch {
+                return Err(liftgate_types::error::ProtocolError::UnsupportedWebPolicy {
+                    reason: "hosted web tools are disabled",
+                }
+                .into());
+            }
+            req.enable_native_web_search = false;
+            req.enable_native_web_fetch = false;
+        }
+    }
     let mut client_keys = collect_all_session_lookup_keys(
         req_headers,
         body_session_keys,
@@ -766,29 +783,7 @@ fn first_message_anchor(
         liftgate_types::session_key::hash_dialogue_state(&tag, std::slice::from_ref(first_user));
     Some(format!("first:{}", format_conversation_hash_hex(&digest)))
 }
-
-/// Tells the model about web tools the gateway switched on for a harness that declares none
-/// (Oh My Pi, OpenCode): without it, Code Mode harnesses fetch through `eval`/shell or answer
-/// from memory. Only advertises tools actually mounted on the session wire.
-fn web_tools_note(
-    search_injected: bool,
-    fetch_injected: bool,
-    search_tool_label: &str,
-) -> Option<String> {
-    match (search_injected, fetch_injected) {
-        (false, false) => None,
-        (true, true) => Some(format!(
-            "<web_tools>\n- Web search and web fetch are available as top-level tools: use {search_tool_label} for current web information and `gateway_web_fetch` to read a URL. Invoke them directly as top-level tool calls — they are not mounted on `tool.*` / `tools.*` inside `eval` or Code Mode scripts, and shell/curl is not a substitute. Do not answer web questions from memory.\n</web_tools>"
-        )),
-        (true, false) => Some(format!(
-            "<web_tools>\n- Web search is available as a top-level tool: use {search_tool_label} for current web information (alongside your declared fetch tool to read URLs). Invoke {search_tool_label} directly as a top-level tool call — it is not mounted on `tool.*` / `tools.*` inside `eval` or Code Mode scripts, and shell/curl is not a substitute. Do not answer web questions from memory.\n</web_tools>"
-        )),
-        (false, true) => Some(
-            "<web_tools>\n- Web fetch is available as a top-level tool: use `gateway_web_fetch` to read a URL. Invoke it directly as a top-level tool call — it is not mounted on `tool.*` / `tools.*` inside `eval` or Code Mode scripts, and shell/curl is not a substitute.\n</web_tools>"
-                .to_owned(),
-        ),
-    }
-}
+const HOSTED_WEB_NOTE: &str = "<web_tools>Use the provider’s built-in web tools for current information. Invoke them directly, not through the workspace orchestrator.</web_tools>";
 
 fn response_id_stem(response_id: &str) -> &str {
     response_id
@@ -1218,6 +1213,14 @@ async fn execute_stateless_http_turn(
     }
 
     let resolved_model = resolve_non_agy_model(&resolved.profile, &req);
+    if matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
+        && (req.force_native_web_fetch || req.force_native_web_search)
+    {
+        return Err(liftgate_types::error::ProtocolError::UnsupportedWebPolicy {
+            reason: "this Gemini dialect cannot require a specific hosted tool",
+        }
+        .into());
+    }
     let requested_label = req
         .requested_model
         .clone()
@@ -1279,7 +1282,6 @@ async fn execute_stateless_http_turn(
             &req.client_tools,
             VirtualizerPlanConfig {
                 session: McpSessionOptions {
-                    enable_gateway_web_fetch: req.enable_native_web_fetch,
                     enable_context_spill_reader: false,
                 },
                 target_mode: VirtualizationTargetMode::NativeApiTools,
@@ -1369,32 +1371,19 @@ async fn execute_stateless_http_turn(
             .collect()
     };
 
-    // Harness web search goes to the provider's own hosted search. The gateway-hosted
-    // `gateway_web_search` tool replaces it only when the profile explicitly opts in
-    // (`gateway_web_search: true`); a provider without hosted search otherwise gets none.
-    let gateway_search =
-        req.enable_native_web_search && resolved.profile.gateway_web_search_enabled();
-    let native_search_usable = resolved.capabilities.supports_native_web_search && !gateway_search;
-    let mut wire_tools = wire_tools;
-    if gateway_search {
-        wire_tools.push(NativeWireTool {
-            name: GATEWAY_WEB_SEARCH_TOOL.to_owned(),
-            description: Some(
-                "Search the public web. Returns result titles, URLs and snippets; fetch a result to read it."
-                    .to_owned(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search query." }
-                },
-                "required": ["query"]
-            }),
-            is_custom_freeform: false,
-            custom_format: None,
-        });
-    }
-
+    let hosted_web = resolved.capabilities.supports_native_web_search
+        && (!matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
+            || wire_tools.is_empty()
+            || liftgate_provider_http::codecs::gemini_supports_tool_combination(
+                resolved_model.as_str(),
+            ));
+    let forced_web_tool = if req.force_native_web_fetch {
+        Some("web_fetch")
+    } else if req.force_native_web_search {
+        Some("web_search")
+    } else {
+        None
+    };
     let forwarded_tool_count = wire_tools.len();
     let forwarded_tool_bytes: usize = wire_tools.iter().fold(0usize, |acc, t| {
         acc.saturating_add(t.name.len())
@@ -1421,7 +1410,6 @@ async fn execute_stateless_http_turn(
                 cat.orchestrator_contract(),
                 &cat.virtualized_hubs,
                 cat.has_virtualized_dispatch,
-                cat.has_gateway_web_fetch,
             )
         })
     } else {
@@ -1430,24 +1418,11 @@ async fn execute_stateless_http_turn(
     if let Some(ref rules) = bridge_rules {
         sys_blocks.push(rules.clone());
     }
-    let has_gateway_fetch = native_catalog
-        .as_ref()
-        .is_some_and(|c| c.has_gateway_web_fetch);
-    let search_label = if gateway_search {
-        "`gateway_web_search`"
-    } else {
-        "the built-in web search tool"
-    };
     if !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough)
-        && let Some(note) = web_tools_note(
-            req.gateway_web_search_injected
-                && req.enable_native_web_search
-                && (gateway_search || native_search_usable),
-            req.gateway_web_fetch_injected && has_gateway_fetch,
-            search_label,
-        )
+        && (req.gateway_web_search_injected || req.gateway_web_fetch_injected)
+        && hosted_web
     {
-        sys_blocks.push(note);
+        sys_blocks.push(HOSTED_WEB_NOTE.to_owned());
     }
     if task_guard.captures_context() {
         let forwarded = native_catalog.as_ref().map_or_else(
@@ -1455,16 +1430,6 @@ async fn execute_stateless_http_turn(
             |cat| {
                 let mut tools = forwarded_tools_from_description(&cat.routing_table.describe(cat));
                 apply_native_wire_kinds(&mut tools, &wire_tools);
-                tools.extend(
-                    plain_forwarded_tools(&wire_tools)
-                        .into_iter()
-                        .filter(|t| t.name == GATEWAY_WEB_SEARCH_TOOL)
-                        .map(|mut t| {
-                            t.role = CatalogWireRole::Gateway;
-                            t.serves.clear();
-                            t
-                        }),
-                );
                 tools
             },
         );
@@ -1482,7 +1447,6 @@ async fn execute_stateless_http_turn(
     let cancel_child = turn_cancel.clone();
     let cancel_guard = turn_cancel.drop_guard();
     let timeout_secs = cfg.limits.turn_timeout_secs().get();
-    let spill_dir = cfg.spill_dir.clone();
     let resolved_model_for_worker = resolved_model.clone();
     let response_id_for_store = response_id.clone();
     let telemetry_for_worker = Arc::clone(telemetry);
@@ -1572,7 +1536,10 @@ async fn execute_stateless_http_turn(
                 system_blocks: sys_blocks.clone(),
                 messages: working_messages.clone(),
                 tools: wire_tools.clone(),
-                enable_native_web_search: req.enable_native_web_search && native_search_usable,
+                enable_native_web_search: req.enable_native_web_search && hosted_web,
+                enable_native_web_fetch: req.enable_native_web_fetch && hosted_web,
+                hosted_web_policy: req.hosted_web_policy.clone(),
+                forced_web_tool,
                 thought_signatures: step_thought_signatures,
                 prompt_cache_key: prompt_cache_key.clone(),
                 align_cache_breakpoints: matches!(
@@ -1678,6 +1645,17 @@ async fn execute_stateless_http_turn(
                                     task_guard.record_text(&d);
                                     let _ = events_tx.send(TurnEvent::TextDelta(d)).await;
                                 }
+                                NativeStreamEvent::HostedFetchResult { url, content } => {
+                                    let fetch = HostedWebActivity::Fetch { id: String::new(), url, pattern: None };
+                                    record_hosted_web_activity(
+                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, fetch, Some(content),
+                                    ).await;
+                                }
+                                NativeStreamEvent::HostedWeb(action) => {
+                                    record_hosted_web_activity(
+                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, action, None,
+                                    ).await;
+                                }
                                 NativeStreamEvent::WebSearch { query } => {
                                     record_hosted_web_activity(
                                         &task_guard,
@@ -1688,6 +1666,7 @@ async fn execute_stateless_http_turn(
                                             id: String::new(),
                                             query: (!query.is_empty()).then_some(query),
                                         },
+                                        None,
                                     )
                                     .await;
                                 }
@@ -1800,71 +1779,6 @@ async fn execute_stateless_http_turn(
 
             for (call_id, wire_name, raw_args, raw_is_custom) in emitted_raw_calls {
                 let started_ms = unix_timestamp_ms();
-                if gateway_search && wire_name == GATEWAY_WEB_SEARCH_TOOL {
-                    let query = serde_json::from_str::<Value>(&raw_args)
-                        .ok()
-                        .and_then(|v| v.get("query").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_default();
-                    task_guard.record_web_search();
-                    let (text, is_error) =
-                        match gateway_web_search(&query, resolved.effective_proxy.as_ref()).await {
-                            Ok(hits) => (format_search_hits(&query, &hits), false),
-                            Err(err) => (
-                                format!(
-                                    "Web search failed: {}",
-                                    liftgate_types::error::format_error_chain(&err)
-                                ),
-                                true,
-                            ),
-                        };
-                    let _ = events_tx
-                        .send(TurnEvent::WebSearch {
-                            call_id: format!("ws_{call_id}"),
-                            status: if is_error { "failed" } else { "completed" }.to_owned(),
-                            query: (!query.is_empty()).then(|| query.clone()),
-                        })
-                        .await;
-                    task_guard.record_local_tool_call(
-                        ToolCallStart {
-                            call_id: call_id.clone(),
-                            route: ToolCallRoute::GatewayManaged,
-                            wire_tool_name: wire_name.clone(),
-                            client_tool_name: None,
-                            is_orchestrator: false,
-                            code_language: None,
-                            wire_arguments: raw_args.clone(),
-                            client_arguments: None,
-                            v4a_auto_repaired: false,
-                        },
-                        ToolCallOutcome {
-                            status: if is_error {
-                                ToolCallStatus::Error
-                            } else {
-                                ToolCallStatus::Ok
-                            },
-                            error_kind: is_error.then_some(ToolCallErrorKind::ToolError),
-                            raw_bytes: text.len(),
-                            text: text.clone(),
-                            images: Vec::new(),
-                            forwarded_output: None,
-                            sanitized: false,
-                            spilled: false,
-                        },
-                        started_ms,
-                    );
-                    local_continuation_parts.push(CanonicalPart::ToolCall {
-                        call_id: call_id.clone(),
-                        name: wire_name,
-                        arguments: raw_args,
-                        is_custom: raw_is_custom,
-                    });
-                    local_result_parts.push(CanonicalPart::ToolResult {
-                        call_id,
-                        output: text,
-                        is_error,
-                    });
-                    continue;
-                }
                 if let Some(ref cat) = native_catalog {
                     let parsed_args = if raw_is_custom {
                         json!({ "code": raw_args, "patch": raw_args, "input": raw_args })
@@ -1953,65 +1867,6 @@ async fn execute_stateless_http_turn(
                                 call_id,
                                 output: text,
                                 is_error,
-                            });
-                        }
-                        VirtualizedCallDecision::GatewayWebFetch { url, pattern } => {
-                            task_guard.record_web_fetch();
-                            let outcome = fetch_url_sanitized_with_options_and_pattern(
-                                &url,
-                                &req.web_fetch_allowed_domains,
-                                &req.web_fetch_blocked_domains,
-                                resolved.effective_proxy.as_ref(),
-                                spill_dir.as_deref(),
-                                pattern.as_deref(),
-                            )
-                            .await;
-                            let (out_text, is_err) = match outcome {
-                                WebFetchOutcome::Success { content, .. } => (content, false),
-                                WebFetchOutcome::Error {
-                                    error_code,
-                                    message,
-                                    ..
-                                } => (format!("[{error_code}] {message}"), true),
-                            };
-                            task_guard.record_local_tool_call(
-                                ToolCallStart {
-                                    call_id: call_id.clone(),
-                                    route: ToolCallRoute::GatewayManaged,
-                                    wire_tool_name: wire_name.clone(),
-                                    client_tool_name: None,
-                                    is_orchestrator: false,
-                                    code_language: None,
-                                    wire_arguments: raw_args.clone(),
-                                    client_arguments: None,
-                                    v4a_auto_repaired: false,
-                                },
-                                ToolCallOutcome {
-                                    status: if is_err {
-                                        ToolCallStatus::Error
-                                    } else {
-                                        ToolCallStatus::Ok
-                                    },
-                                    error_kind: is_err.then_some(ToolCallErrorKind::ToolError),
-                                    raw_bytes: out_text.len(),
-                                    text: out_text.clone(),
-                                    images: Vec::new(),
-                                    forwarded_output: None,
-                                    sanitized: false,
-                                    spilled: false,
-                                },
-                                started_ms,
-                            );
-                            local_continuation_parts.push(CanonicalPart::ToolCall {
-                                call_id: call_id.clone(),
-                                name: wire_name,
-                                arguments: raw_args,
-                                is_custom: raw_is_custom,
-                            });
-                            local_result_parts.push(CanonicalPart::ToolResult {
-                                call_id,
-                                output: out_text,
-                                is_error: is_err,
                             });
                         }
                         VirtualizedCallDecision::ReadContextSpill { path, .. } => {
@@ -2319,7 +2174,9 @@ fn execute_stateful_dialect_turn(
     let codex_hosted_web = !is_passthrough
         && matches!(dialect, StatefulDialect::CodexAppServer)
         && (caller_search || caller_fetch);
-    let effective_native_web_search = req.enable_native_web_search || codex_hosted_web;
+    let effective_native_web_search =
+        (req.enable_native_web_search || req.enable_native_web_fetch || codex_hosted_web)
+            && resolved.capabilities.supports_native_web_search;
     let mut args = if resolved.profile.command_args.is_empty() {
         dialect.default_args_for_program(&program, effective_native_web_search)
     } else {
@@ -2430,7 +2287,6 @@ fn execute_stateful_dialect_turn(
             &req.client_tools,
             VirtualizerPlanConfig {
                 session: McpSessionOptions {
-                    enable_gateway_web_fetch: req.enable_native_web_fetch,
                     enable_context_spill_reader: false,
                 },
                 target_mode: VirtualizationTargetMode::AcpLoopbackMcp,
@@ -2446,7 +2302,6 @@ fn execute_stateful_dialect_turn(
                 catalog.orchestrator_contract(),
                 &catalog.virtualized_hubs,
                 catalog.has_virtualized_dispatch,
-                catalog.has_gateway_web_fetch,
             );
             if !rules.trim().is_empty() {
                 bridge_rules_for_mcp = Some(rules.clone());
@@ -2462,7 +2317,6 @@ fn execute_stateful_dialect_turn(
                 &req.client_tools,
                 VirtualizerPlanConfig {
                     session: McpSessionOptions {
-                        enable_gateway_web_fetch: req.enable_native_web_fetch,
                         enable_context_spill_reader: false,
                     },
                     target_mode: VirtualizationTargetMode::NativeApiTools,
@@ -2480,7 +2334,6 @@ fn execute_stateful_dialect_turn(
                             cat.orchestrator_contract(),
                             &cat.virtualized_hubs,
                             cat.has_virtualized_dispatch,
-                            cat.has_gateway_web_fetch,
                         );
                         if !rules.trim().is_empty() {
                             sys_blocks.push(rules);
@@ -2492,7 +2345,6 @@ fn execute_stateful_dialect_turn(
                             cat.orchestrator_contract(),
                             &cat.virtualized_hubs,
                             cat.has_virtualized_dispatch,
-                            cat.has_gateway_web_fetch,
                         ) {
                             sys_blocks.push(rules);
                         }
@@ -2544,7 +2396,7 @@ fn execute_stateful_dialect_turn(
         }
     }
 
-    if codex_hosted_web {
+    if codex_hosted_web && effective_native_web_search {
         // Only callers with deferred tools (Claude Code's `ToolSearch`) need the warning; for
         // OpenCode `webfetch` is an ordinary tool and stays usable.
         let defers_tools = req
@@ -2568,17 +2420,8 @@ fn execute_stateful_dialect_turn(
             "<web_tools>\n- Use the built-in `WebSearch` tool for anything that needs current web results and `WebFetch` to read a specific URL (top-level built-in tools, not inside `eval` or Code Mode scripts); do not answer such requests from memory.\n</web_tools>"
                 .to_owned(),
         );
-    } else if !is_passthrough {
-        let has_dynamic_gateway_fetch = dynamic_catalog
-            .as_ref()
-            .is_some_and(|c| c.has_gateway_web_fetch);
-        if let Some(note) = web_tools_note(
-            req.gateway_web_search_injected && effective_native_web_search,
-            req.gateway_web_fetch_injected && has_dynamic_gateway_fetch,
-            "your built-in web search",
-        ) {
-            sys_blocks.push(note);
-        }
+    } else if !is_passthrough && req.gateway_web_search_injected && effective_native_web_search {
+        sys_blocks.push(HOSTED_WEB_NOTE.to_owned());
     }
     // `codex app-server` rejects `mcp__*` names and silently shadows caller tools that share a
     // built-in's name (`apply_patch`, `update_plan`, …): expose those under reversible aliases.
@@ -2662,7 +2505,10 @@ fn execute_stateful_dialect_turn(
     }
 
     let joined_system_instructions = (!sys_blocks.is_empty()).then(|| sys_blocks.join("\n\n"));
-    let system_fp = hash_system_instructions(joined_system_instructions.as_deref());
+    let system_fp = hash_system_instructions(
+        joined_system_instructions.as_deref(),
+        effective_native_web_search,
+    );
     let tools_fp = hash_tool_specs(&dynamic_tools, forwarded_tool_count);
     let checkout = if req.auxiliary_task.is_some() {
         StatefulCheckout::ColdNew
@@ -2702,7 +2548,6 @@ fn execute_stateful_dialect_turn(
     let resolved_model_worker = resolved_model.clone();
     let response_id_for_store = response_id.clone();
     let telemetry_for_worker = Arc::clone(telemetry);
-    let spill_dir = cfg.spill_dir.clone();
     let timeout_secs = cfg.limits.turn_timeout_secs().get();
     let custom_tool_names: std::collections::HashSet<String> = req
         .client_tools
@@ -2725,16 +2570,10 @@ fn execute_stateful_dialect_turn(
 
         let dyn_cat_for_peer = dynamic_catalog.clone();
         let tools_for_peer = req.client_tools.clone();
-        let allowed_for_peer = req.web_fetch_allowed_domains.clone();
-        let blocked_for_peer = req.web_fetch_blocked_domains.clone();
-        let proxy_for_peer = resolved.effective_proxy.clone();
-        let spill_for_peer = spill_dir.clone();
         let dyn_searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dyn_heals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dyn_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dyn_searches_c = Arc::clone(&dyn_searches);
         let dyn_heals_c = Arc::clone(&dyn_heals);
-        let dyn_fetches_c = Arc::clone(&dyn_fetches);
         let conv_msgs_for_run = conv_msgs.clone();
         let provider_id_for_run = provider_id_str.clone();
         let model_str_for_run = resolved_model_worker.as_str().to_owned();
@@ -2756,13 +2595,8 @@ fn execute_stateful_dialect_turn(
                     .unwrap_or(wire_name);
                 let dyn_cat = dyn_cat_for_peer.clone();
                 let tools = tools_for_peer.clone();
-                let allowed = allowed_for_peer.clone();
-                let blocked = blocked_for_peer.clone();
-                let proxy = proxy_for_peer.clone();
-                let spill = spill_for_peer.clone();
                 let searches = Arc::clone(&dyn_searches_c);
                 let heals = Arc::clone(&dyn_heals_c);
-                let fetches = Arc::clone(&dyn_fetches_c);
                 async move {
                     if let Some(ref cat) = dyn_cat {
                         match cat
@@ -2784,27 +2618,6 @@ fn execute_stateful_dialect_turn(
                                     }
                                     LocalReplyKind::SpillRead => {}
                                 }
-                                return DynamicToolDisposition::LocalReply { text, is_error };
-                            }
-                            VirtualizedCallDecision::GatewayWebFetch { url, pattern } => {
-                                fetches.fetch_add(1, Ordering::Relaxed);
-                                let outcome = fetch_url_sanitized_with_options_and_pattern(
-                                    &url,
-                                    &allowed,
-                                    &blocked,
-                                    proxy.as_ref(),
-                                    spill.as_deref(),
-                                    pattern.as_deref(),
-                                )
-                                .await;
-                                let (text, is_error) = match outcome {
-                                    WebFetchOutcome::Success { content, .. } => (content, false),
-                                    WebFetchOutcome::Error {
-                                        error_code,
-                                        message,
-                                        ..
-                                    } => (format!("[{error_code}] {message}"), true),
-                                };
                                 return DynamicToolDisposition::LocalReply { text, is_error };
                             }
                             VirtualizedCallDecision::ReadContextSpill { path, .. } => {
@@ -2918,29 +2731,6 @@ fn execute_stateful_dialect_turn(
                                 LocalReplyKind::SpillRead => {}
                             }
                             let _ = reply_tx.send(reply);
-                        }
-                        ResolvedMcpIncoming::GatewayWebFetch { url, pattern, reply_tx } => {
-                            zero_rtt_count = zero_rtt_count.saturating_add(1);
-                            task_guard.record_web_fetch();
-                            let outcome = fetch_url_sanitized_with_options_and_pattern(
-                                &url,
-                                &req.web_fetch_allowed_domains,
-                                &req.web_fetch_blocked_domains,
-                                resolved.effective_proxy.as_ref(),
-                                spill_dir.as_deref(),
-                                pattern.as_deref(),
-                            )
-                            .await;
-                            let (text, is_error) = match outcome {
-                                WebFetchOutcome::Success { content, .. } => (content, false),
-                                WebFetchOutcome::Error { error_code, message, .. } => {
-                                    (format!("[{error_code}] {message}"), true)
-                                }
-                            };
-                            let _ = reply_tx.send(McpToolCallReply {
-                                content: vec![McpContentItem::Text { text }],
-                                is_error,
-                            });
                         }
                         ResolvedMcpIncoming::ReadContextSpill { path, reply_tx, .. } => {
                             let _ = reply_tx.send(McpToolCallReply {
@@ -3112,6 +2902,7 @@ fn execute_stateful_dialect_turn(
                                         &resp_stem,
                                         &mut hosted_web_seq,
                                         activity,
+                                        None,
                                     )
                                     .await;
                                 }
@@ -3167,9 +2958,6 @@ fn execute_stateful_dialect_turn(
             }
             for _ in 0..dyn_heals.load(Ordering::Relaxed) {
                 task_guard.record_zero_rtt_preflight_heal();
-            }
-            for _ in 0..dyn_fetches.load(Ordering::Relaxed) {
-                task_guard.record_web_fetch();
             }
             let acp_err = match err {
                 StatefulRpcError::RateLimited { message, .. } => AcpError::UpstreamRateLimited {
@@ -3291,17 +3079,13 @@ fn execute_stateful_dialect_turn(
 
         let ds = dyn_searches.load(Ordering::Relaxed);
         let dh = dyn_heals.load(Ordering::Relaxed);
-        let df = dyn_fetches.load(Ordering::Relaxed);
         for _ in 0..ds {
             task_guard.record_zero_rtt_search();
         }
         for _ in 0..dh {
             task_guard.record_zero_rtt_preflight_heal();
         }
-        for _ in 0..df {
-            task_guard.record_web_fetch();
-        }
-        zero_rtt_count = zero_rtt_count.saturating_add(ds + dh + df);
+        zero_rtt_count = zero_rtt_count.saturating_add(ds + dh);
 
         task_guard.set_upstream_wire_summary(UpstreamWireSummary {
             provider_id: provider_id_str,
@@ -3372,10 +3156,14 @@ async fn record_hosted_web_activity(
     resp_stem: &str,
     hosted_web_seq: &mut u64,
     activity: HostedWebActivity,
+    provider_result: Option<Value>,
 ) {
     *hosted_web_seq = hosted_web_seq.saturating_add(1);
     let seq = *hosted_web_seq;
     let started_ms = unix_timestamp_ms();
+    let succeeded = provider_result.as_ref().is_none_or(|content| {
+        content.get("type").and_then(Value::as_str) == Some("web_fetch_result")
+    });
     let (call_id, wire_tool, input, summary) = match activity {
         HostedWebActivity::Search { id: _, query } => {
             let call_id = format!("ws_{resp_stem}_{seq}");
@@ -3413,11 +3201,17 @@ async fn record_hosted_web_activity(
                 .send(TurnEvent::WebFetchComplete {
                     call_id: call_id.clone(),
                     pattern: pattern.clone(),
-                    outcome: WebFetchOutcome::Success {
-                        url: url.clone(),
-                        title: None,
-                        media_type: "text/html".to_owned(),
-                        content: "(fetched by the provider's built-in browser)".to_owned(),
+                    outcome: match provider_result {
+                        Some(content) => WebFetchOutcome::Provider {
+                            url: url.clone(),
+                            content,
+                        },
+                        None => WebFetchOutcome::Success {
+                            url: url.clone(),
+                            title: None,
+                            media_type: "text/plain".into(),
+                            content: String::new(),
+                        },
                     },
                 })
                 .await;
@@ -3425,7 +3219,10 @@ async fn record_hosted_web_activity(
                 call_id,
                 "web_fetch",
                 json!({ "url": url, "pattern": pattern }),
-                format!("fetched: {url}"),
+                format!(
+                    "{}: {url}",
+                    if succeeded { "fetched" } else { "fetch failed" }
+                ),
             )
         }
     };
@@ -3442,8 +3239,12 @@ async fn record_hosted_web_activity(
             v4a_auto_repaired: false,
         },
         ToolCallOutcome {
-            status: ToolCallStatus::Ok,
-            error_kind: None,
+            status: if succeeded {
+                ToolCallStatus::Ok
+            } else {
+                ToolCallStatus::Error
+            },
+            error_kind: (!succeeded).then_some(ToolCallErrorKind::ToolError),
             raw_bytes: summary.len(),
             text: summary,
             images: Vec::new(),

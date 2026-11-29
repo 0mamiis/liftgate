@@ -109,12 +109,22 @@ function forwardedText(tool: CapturedForwardedTool): string {
 function buildToolRows(client: readonly CapturedToolSpec[], forwarded: readonly CapturedForwardedTool[]): ToolRow[] {
   const rows: ToolRow[] = [];
   const consumed = new Set<string>();
+  // A captured catalog can contain thousands of caller tools. Index each upstream
+  // definition once; keep the first match, as in wire order.
+  const byName = new Map<string, CapturedForwardedTool>();
+  const single = new Map<string, CapturedForwardedTool>();
+  const hosts = new Map<string, CapturedForwardedTool>();
+  for (const tool of forwarded) {
+    if (!byName.has(tool.name)) byName.set(tool.name, tool);
+    const serves = tool.serves ?? [];
+    for (const name of serves) {
+      if (!hosts.has(name)) hosts.set(name, tool);
+      if (serves.length === 1 && !single.has(name)) single.set(name, tool);
+    }
+  }
   for (const spec of client) {
     const original = definitionText(spec.name, spec.kind, spec.description, spec.schema_or_format);
-    const direct =
-      forwarded.find((f) => f.name === spec.name) ??
-      forwarded.find((f) => f.serves?.length === 1 && f.serves[0] === spec.name) ??
-      null;
+    const direct = byName.get(spec.name) ?? single.get(spec.name);
     if (direct) {
       consumed.add(direct.name);
       const sent = forwardedText(direct);
@@ -130,7 +140,7 @@ function buildToolRows(client: readonly CapturedToolSpec[], forwarded: readonly 
       });
       continue;
     }
-    const host = forwarded.find((f) => (f.serves ?? []).includes(spec.name)) ?? null;
+    const host = hosts.get(spec.name) ?? null;
     rows.push({
       key: `c:${spec.name}`,
       name: spec.name,

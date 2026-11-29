@@ -1476,12 +1476,110 @@ async fn gemini_anthropic_ingress_preserves_thought_signature_across_toolu_id_re
 }
 
 #[tokio::test]
+async fn anthropic_hosted_fetch_preserves_policy_and_provider_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = "https://example.invalid/manual";
+    let policy = json!({
+        "type":"web_fetch_20260318", "name":"web_fetch", "allowed_domains":["example.invalid"],
+        "max_uses":1, "max_content_tokens":500, "citations":{"enabled":true}
+    });
+    let document = json!({"type":"web_fetch_result","url":url,"retrieved_at":"2026-01-01T00:00:00Z",
+        "content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Provider document"}}});
+    let failure = json!({"type":"web_fetch_tool_result_error","error_code":"max_uses_exceeded"});
+    let wire_policy = policy.clone();
+    let results = [document.clone(), failure.clone()];
+    let provider = tokio::spawn(async move {
+        for result in results {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_body(&mut peer).await;
+            let mut tools = req["tools"].as_array().unwrap().clone();
+            assert_eq!(tools.len(), 1);
+            tools[0].as_object_mut().unwrap().remove("cache_control");
+            assert_eq!(tools[0], wire_policy);
+            assert_eq!(
+                req["tool_choice"],
+                json!({"type":"tool","name":"web_fetch"})
+            );
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_test","name":"web_fetch","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json!({"url":url}).to_string()}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_test","content":result}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"message_stop"}),
+            ];
+            peer.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for event in events {
+                peer.write_all(format!("data: {event}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let registry = ProviderRuntimeRegistry::in_memory(ProviderRegistryConfig::default(), None);
+    let mut profile = ProviderProfileConfig::builtin(
+        ProviderId::anthropic(),
+        ProviderDriverKind::AnthropicMessages,
+    );
+    profile.endpoint = Some(format!("http://{addr}/v1"));
+    registry
+        .upsert_provider(profile, Some("test-key".to_owned()))
+        .unwrap();
+    let (router, _) = build_test_router(registry, None);
+    for expected in [document, failure] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/p/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model":"claude-sonnet-4-6","max_tokens":256,"tools":[policy],
+                            "tool_choice":{"type":"tool","name":"web_fetch"},
+                            "messages":[{"role":"user","content":url}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        let blocks = body["content"].as_array().unwrap();
+        let call = blocks
+            .iter()
+            .find(|b| b["type"] == "server_tool_use")
+            .unwrap();
+        let result = blocks
+            .iter()
+            .find(|b| b["type"] == "web_fetch_tool_result")
+            .unwrap();
+        assert_eq!(call["input"]["url"], url);
+        assert_eq!(result["tool_use_id"], call["id"]);
+        assert_eq!(result["content"], expected);
+        assert_eq!(body["usage"]["server_tool_use"]["web_fetch_requests"], 1);
+    }
+    provider.await.unwrap();
+}
+
+#[tokio::test]
 async fn gemini_web_search_with_function_tools_defaults_to_native_google_search() {
     gemini_web_search_with_function_tools(false).await;
 }
 
 #[tokio::test]
-async fn gemini_web_search_uses_gateway_search_tool_only_when_opted_in() {
+async fn legacy_gateway_search_opt_in_does_not_replace_provider_search() {
     gemini_web_search_with_function_tools(true).await;
 }
 
@@ -1498,13 +1596,21 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
             let seen = Arc::clone(&seen_clone);
             tokio::spawn(async move {
                 let req_json = read_raw_http_body(&mut sock).await;
+                let has_functions = req_json["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.get("functionDeclarations").is_some())
+                });
                 seen.lock().unwrap().push(req_json);
-                let sse = concat!(
-                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
-                    "{\"toolCall\":{\"toolType\":\"GOOGLE_SEARCH_WEB\",\"args\":{\"queries\":[\"latest release\"]},\"id\":\"s1\"}},",
-                    "{\"text\":\"ok\"}",
-                    "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1,\"totalTokenCount\":11}}\n\n"
-                );
+                let mut parts = Vec::new();
+                if has_functions {
+                    parts.push(json!({"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["latest release"]},"id":"s1"}}));
+                }
+                parts.push(json!({"text":"ok"}));
+                let frame = json!({"candidates":[{"content":{"role":"model","parts":parts},
+                    "groundingMetadata":{"webSearchQueries":["latest release"]},"finishReason":"STOP"}],
+                    "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}});
+                let sse = format!("data: {frame}\n\n");
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(hdr.as_bytes()).await;
                 let _ = sock.write_all(sse.as_bytes()).await;
@@ -1563,7 +1669,20 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
     ]))
     .await;
     // Hosted web search alone keeps Gemini's native `googleSearch`.
-    send(json!([{"type": "web_search"}])).await;
+    let metadata_only = send(json!([{"type": "web_search"}])).await;
+    for body in [&first, &metadata_only] {
+        assert_eq!(
+            body["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(
+                    |i| i["type"] == "web_search_call" && i["action"]["query"] == "latest release"
+                )
+                .count(),
+            1
+        );
+    }
     // Gemini's server-side `toolCall` (GOOGLE_SEARCH_WEB) surfaces as a hosted search item.
     let search = first["output"]
         .as_array()
@@ -1576,27 +1695,16 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
     assert_eq!(reqs.len(), 2);
     let with_fns = reqs[0]["tools"].to_string();
     assert!(with_fns.contains("\"read_file\""), "{with_fns}");
-    if gateway_opt_in {
-        // Explicit opt-in: the gateway-hosted search replaces Gemini's `googleSearch`.
-        assert!(with_fns.contains("\"gateway_web_search\""), "{with_fns}");
-        assert!(!with_fns.contains("googleSearch"), "{with_fns}");
-        assert!(reqs[0].get("toolConfig").is_none(), "{}", reqs[0]);
-        assert!(
-            reqs[1]["tools"]
-                .to_string()
-                .contains("\"gateway_web_search\"")
-        );
-    } else {
-        // Default: Gemini's own `googleSearch` next to the function declarations, with
-        // server-side tool invocations enabled as Gemini requires for that combination.
-        assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
-        assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
-        assert_eq!(
-            reqs[0]["toolConfig"],
-            json!({"includeServerSideToolInvocations": true})
-        );
-        assert_eq!(reqs[1]["tools"], json!([{"googleSearch": {}}]));
-    }
+    assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+    assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
+    assert_eq!(
+        reqs[0]["toolConfig"],
+        json!({"includeServerSideToolInvocations": true})
+    );
+    assert_eq!(
+        reqs[1]["tools"],
+        json!([{"googleSearch": {}}, {"urlContext":{}}])
+    );
 }
 
 #[tokio::test]
@@ -1901,7 +2009,7 @@ async fn streaming_http_provider_propagates_pre_sse_401_402_and_429_status_codes
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_app_server_handles_gateway_web_fetch_locally_and_forwards_images() {
+async fn codex_app_server_uses_hosted_web_and_forwards_images() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp_dir = std::env::temp_dir().join(format!("lg-codex-img-fetch-{}", uuid::Uuid::new_v4()));
@@ -1924,6 +2032,7 @@ for raw in it:
         dyn_tools = [t["name"] for t in (msg["params"].get("dynamicTools") or [])]
         with open(log_file, "a") as f:
             f.write("DYN:" + ",".join(dyn_tools) + "\n")
+            f.write(json.dumps(msg["params"].get("config")) + "\n")
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"thread":{{"id":"thr_img"}}}}}}) + "\n")
         sys.stdout.flush()
     elif method == "turn/start":
@@ -1932,13 +2041,7 @@ for raw in it:
             f.write("INPUT:" + json.dumps(inp) + "\n")
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"turn":{{"id":"t_img"}}}}}}) + "\n")
         sys.stdout.flush()
-        call = {{"jsonrpc":"2.0","id":88,"method":"item/tool/call","params":{{"callId":"call_wf_1","threadId":"thr_img","turnId":"t_img","tool":"gateway_web_fetch","arguments":{{"url":"http://127.0.0.1:9/ssrf-blocked"}}}}}}
-        sys.stdout.write(json.dumps(call) + "\n")
-        sys.stdout.flush()
-        reply = json.loads(next(it))
-        with open(log_file, "a") as f:
-            f.write("WF_REPLY:" + json.dumps(reply) + "\n")
-        delta = {{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Image inspected and web fetch handled locally."}}}}
+        delta = {{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Image inspected."}}}}
         done = {{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}
         sys.stdout.write(json.dumps(delta) + "\n" + json.dumps(done) + "\n")
         sys.stdout.flush()
@@ -1992,26 +2095,13 @@ for raw in it:
     let body_json: Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(body_json["stop_reason"], "end_turn");
-    assert!(
-        body_json["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("handled locally"),
-        "unexpected response body: {body_json}"
-    );
 
     let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(
-        logged.contains("gateway_web_fetch"),
-        "expected gateway_web_fetch in dynamicTools: {logged}"
-    );
+    assert!(!logged.contains("gateway_web_fetch"));
+    assert!(logged.contains("\"web_search\": \"live\""), "{logged}");
     assert!(
         logged.contains("data:image/png;base64,iVBORw0KGgo="),
         "expected base64 data URI image in turn/start input: {logged}"
-    );
-    assert!(
-        logged.contains("WF_REPLY:") && logged.contains("\"id\": 88"),
-        "expected in-band local reply for gateway_web_fetch: {logged}"
     );
 }
 

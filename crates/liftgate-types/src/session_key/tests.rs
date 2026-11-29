@@ -1101,7 +1101,6 @@ fn mcp_system_append_and_tools_delta_are_xml_free_and_nonce_deterministic() {
         bridged_tools: &bridged,
         virtualized_hubs: &hubs,
         has_virtualized_dispatch: true,
-        has_gateway_web_fetch: true,
         has_context_spill_reader: false,
         orchestrator: None,
     };
@@ -1137,7 +1136,8 @@ fn mcp_system_append_and_tools_delta_are_xml_free_and_nonce_deterministic() {
     assert!(!append_a.contains("<agy_tool_call_"));
     assert!(!append_a.contains("<client_tools>"));
     assert!(append_a.contains("mcp_lg_apply_patch"));
-    assert!(append_a.contains("mcp_lg_gateway_web_fetch"));
+    assert!(append_a.contains("built-in URL reader"));
+    assert!(!append_a.contains("gateway_web_fetch"));
 
     let next_tools = vec![CanonicalToolSpec {
         name: "sql_lark".to_owned(),
@@ -1184,7 +1184,6 @@ fn omp_eval_codemode_injects_unprefixed_bridge_rule_and_matches_compaction_promp
         bridged_tools: &bridged,
         virtualized_hubs: &hubs,
         has_virtualized_dispatch: true,
-        has_gateway_web_fetch: true,
         has_context_spill_reader: false,
         orchestrator: Some(McpOrchestratorContract::OmpPolyglotEval {
             mcp_name: "eval",
@@ -1267,7 +1266,6 @@ fn generic_eval_tool_does_not_receive_omp_polyglot_codemode_instructions() {
         bridged_tools: &bridged,
         virtualized_hubs: &[],
         has_virtualized_dispatch: false,
-        has_gateway_web_fetch: false,
         has_context_spill_reader: false,
         orchestrator: None,
     };
@@ -1331,7 +1329,6 @@ fn opencode_execute_contract_preserves_v1_catalog_and_classifies_summary_auxilia
         bridged_tools: &bridged,
         virtualized_hubs: &[],
         has_virtualized_dispatch: true,
-        has_gateway_web_fetch: false,
         has_context_spill_reader: false,
         orchestrator: Some(McpOrchestratorContract::OpenCodeExecute {
             mcp_name: "execute",
@@ -1491,7 +1488,6 @@ fn elastic_io_contracts_for_codex_and_claude_eliminate_serial_mcp_antipatterns()
             bridged_tools: &codex_bridged,
             virtualized_hubs: &[],
             has_virtualized_dispatch: true,
-            has_gateway_web_fetch: false,
             has_context_spill_reader: true,
             orchestrator: Some(McpOrchestratorContract::CodexExec {
                 mcp_name: "exec",
@@ -1539,7 +1535,6 @@ fn elastic_io_contracts_for_codex_and_claude_eliminate_serial_mcp_antipatterns()
             bridged_tools: &claude_bridged,
             virtualized_hubs: &[],
             has_virtualized_dispatch: true,
-            has_gateway_web_fetch: false,
             has_context_spill_reader: true,
             orchestrator: Some(McpOrchestratorContract::ClaudeBashFirst {
                 bash_mcp_name: "Bash",
