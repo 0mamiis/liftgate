@@ -3283,6 +3283,7 @@ fn main() {
                 display_name: "Gemini 4 Carbon (High)".to_owned(),
                 context_window: 500_000,
                 auto_compact_token_limit: 425_000,
+                ..Default::default()
             }],
         );
         apply_claude_desktop_3p_profile(&path_sets, &profile).unwrap();

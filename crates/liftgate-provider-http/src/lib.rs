@@ -743,6 +743,28 @@ mod tests {
         assert_eq!(props["kind"]["nullable"], true);
         assert_eq!(props["count"], json!({"type": "integer", "nullable": true}));
         assert!(props["untyped"].get("enum").is_none());
+
+        // 5. Native `googleSearch` combines with function declarations only on Gemini 3+;
+        // older models keep their function tools without the built-in search.
+        let mut combo_in = gem_tools_in.clone();
+        combo_in.enable_native_web_search = true;
+        let (combo_spec, _) =
+            crate::build_driver_http_request(&combo_in).expect("gemini combo build");
+        let combo_json: Value =
+            serde_json::from_slice(combo_spec.body.as_deref().expect("body")).expect("json");
+        assert_eq!(combo_json["tools"][0], json!({"googleSearch": {}}));
+        assert!(combo_json["tools"][1]["functionDeclarations"].is_array());
+        assert_eq!(
+            combo_json["toolConfig"],
+            json!({"includeServerSideToolInvocations": true})
+        );
+        combo_in.model = "gemini-2.5-flash".to_owned();
+        let (old_spec, _) = crate::build_driver_http_request(&combo_in).expect("gemini 2.5 build");
+        let old_json: Value =
+            serde_json::from_slice(old_spec.body.as_deref().expect("body")).expect("json");
+        assert_eq!(old_json["tools"].as_array().map(Vec::len), Some(1));
+        assert!(old_json["tools"][0]["functionDeclarations"].is_array());
+        assert!(old_json.get("toolConfig").is_none());
     }
 
     #[test]

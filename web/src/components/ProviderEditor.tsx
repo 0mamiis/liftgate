@@ -3,6 +3,13 @@ import { useEffect, useMemo, useState } from "react";
 import { CircleAlert, CircleCheck, Play, Save } from "lucide-react";
 import { Modal } from "@/components/ui/dialog";
 import { Button, Field, Note, Segmented, Select, SwitchRow } from "@/components/ui";
+import {
+  ModelLimitsEditor,
+  applyLimitDrafts,
+  invalidLimitModel,
+  limitDraftsFrom,
+  type LimitDrafts,
+} from "@/components/ProviderModelLimits";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -39,6 +46,7 @@ interface Draft {
   proxyUrl: string;
   opt: OptChoice;
   nativeSearch: boolean | undefined;
+  gatewaySearch: boolean;
   freeform: boolean | undefined;
   enabled: boolean;
 }
@@ -95,6 +103,7 @@ function toDraft(profile: ProviderProfile, isNew: boolean): Draft {
     proxyUrl: profile.proxy ?? "",
     opt: optChoice(profile.optimization),
     nativeSearch: boolExtra("supports_native_web_search"),
+    gatewaySearch: boolExtra("gateway_web_search") ?? false,
     freeform: boolExtra("supports_custom_freeform_tools"),
     enabled: profile.enabled,
   };
@@ -124,6 +133,8 @@ function fromDraft(base: ProviderProfile, d: Draft): ProviderProfile {
     optimization: d.opt === "inherit" ? null : d.opt === "optimized" ? OPTIMIZED : PASSTHROUGH,
   };
   if (d.nativeSearch !== undefined) out.supports_native_web_search = d.nativeSearch;
+  if (d.gatewaySearch) out.gateway_web_search = true;
+  else delete out.gateway_web_search;
   if (d.freeform !== undefined) out.supports_custom_freeform_tools = d.freeform;
   return out;
 }
@@ -145,6 +156,7 @@ export function ProviderEditor({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [hasStoredKey, setHasStoredKey] = useState(false);
   const [catalog, setCatalog] = useState<ProviderModelEntry[]>([]);
+  const [limitDrafts, setLimitDrafts] = useState<LimitDrafts>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<ProviderProbeReport | ProviderProbeFailure | null>(null);
@@ -165,6 +177,7 @@ export function ProviderEditor({
           setDraft(toDraft(detail.profile, false));
           setHasStoredKey(detail.has_stored_key);
           setCatalog(detail.catalog);
+          setLimitDrafts(limitDraftsFrom(detail.catalog));
         } else {
           const { templates: list } = await client.providerTemplates();
           if (cancelled) return;
@@ -176,6 +189,7 @@ export function ProviderEditor({
           }
           setHasStoredKey(false);
           setCatalog([]);
+          setLimitDrafts({});
         }
       } catch (err) {
         if (!cancelled) setError(errorMessage(err));
@@ -206,8 +220,10 @@ export function ProviderEditor({
     if (!ID_PATTERN.test(draft.id.trim())) return t.invalidId;
     if (HTTP_DRIVERS.has(draft.driver) && !draft.endpoint.trim()) return t.needEndpoint;
     if (!draft.defaultModel.trim()) return t.needModel;
+    const badLimit = invalidLimitModel(catalog, limitDrafts);
+    if (badLimit) return t.limitsInvalid(badLimit);
     return null;
-  }, [draft, t]);
+  }, [draft, t, catalog, limitDrafts]);
 
   const save = async (andTest: boolean): Promise<void> => {
     if (!draft || !base || validation) return;
@@ -216,6 +232,7 @@ export function ProviderEditor({
     setProbe(null);
     try {
       const profile = fromDraft(base, draft);
+      if (catalog.length > 0) profile.custom_models = applyLimitDrafts(base, catalog, limitDrafts);
       const key =
         draft.authKind === "stored" && draft.apiKey.trim()
           ? draft.apiKey.trim()
@@ -231,6 +248,7 @@ export function ProviderEditor({
         const detail = await client.providerDetail(profile.id).catch(() => null);
         if (detail) {
           setCatalog(detail.catalog);
+          setLimitDrafts(limitDraftsFrom(detail.catalog));
           setHasStoredKey(detail.has_stored_key);
         }
       } else {
@@ -408,6 +426,17 @@ export function ProviderEditor({
               ))}
             </div>
             <p className="lg-hint m-0">{t.modelsHint(catalog.length)}</p>
+            <ModelLimitsEditor
+              catalog={catalog}
+              drafts={limitDrafts}
+              onChange={(id, p) =>
+                setLimitDrafts((prev) => {
+                  const cur = prev[id];
+                  return cur ? { ...prev, [id]: { ...cur, ...p } } : prev;
+                })
+              }
+              t={t}
+            />
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -455,6 +484,11 @@ export function ProviderEditor({
                 title={t.nativeSearch}
                 checked={draft.nativeSearch ?? false}
                 onChange={(nativeSearch) => patch({ nativeSearch })}
+              />
+              <SwitchRow
+                title={t.gatewaySearch}
+                checked={draft.gatewaySearch}
+                onChange={(gatewaySearch) => patch({ gatewaySearch })}
               />
               {draft.driver === "openai_responses" && (
                 <SwitchRow

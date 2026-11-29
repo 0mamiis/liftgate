@@ -27,14 +27,15 @@ use liftgate_types::{
         CacheHitThresholdBps, ContextCaptureDiskMib, ContextCaptureRecordLimit, LowCacheRecordLimit,
     },
     openai::{
-        CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata, ModelListResponse,
-        ModelModalities, OutputMessageContentPart, ReasoningSummaryPart, ResponseInlineError,
-        ResponseObject, ResponseOutputItem, ResponseTextFormatConfig, ResponsesUsage,
-        WebSearchAction, WebSearchSource, build_codex_model_catalog_with_tool_mode,
+        CodexCatalogLimits, CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata,
+        ModelListResponse, ModelModalities, OutputMessageContentPart, ReasoningSummaryPart,
+        ResponseInlineError, ResponseObject, ResponseOutputItem, ResponseTextFormatConfig,
+        ResponsesUsage, WebSearchAction, WebSearchSource, build_codex_model_catalog_with_limits,
         extract_openai_body_session_keys, normalize_responses_request_with_options,
         split_namespaced_tool_name,
     },
     pricing::{MAX_PRICING_KEY_BYTES, ModelPrice},
+    provider::{ModelContextLimits, ProviderDriverKind, ProviderModelEntry, ProviderProfileConfig},
     session_key::{INTERNAL_CODEX_LOCAL_SHELL_TOOL, INTERNAL_CODEX_TOOL_SEARCH_TOOL},
     telemetry::{GatewayTelemetrySnapshot, TaskProtocol},
 };
@@ -514,15 +515,18 @@ async fn handle_claude_desktop_models<B: AcpBackend>(
         }
     }
 
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
     let data: Vec<Value> = ordered
         .into_iter()
         .map(|(model_id, display_name)| {
             let route_id = liftgate_types::model::encode_claude_desktop_route_id(&model_id);
-            let (window, _) = liftgate_types::model::context_limits(&model_id);
+            // Claude Desktop is a harness: advertise the harness window (1M+ -> 500K).
+            let window = meta.limits(&model_id).harness_context_window;
             let supports_extended = window > liftgate_types::model::CLAUDE_DEFAULT_WINDOW;
             let raw_desc = format!(
-                "{}k ctx \u{00b7} Antigravity ACP ({model_id})",
-                window / 1_000
+                "{}k ctx \u{00b7} {} ({model_id})",
+                window / 1_000,
+                meta.label
             );
             let description: String = raw_desc.chars().take(MAX_DESCRIPTION_CHARS).collect();
             let mut item = json!({
@@ -560,11 +564,57 @@ async fn handle_claude_desktop_models<B: AcpBackend>(
     .into_response()
 }
 
-fn build_model_card(id: String, display_name: String, created: u64) -> ModelCard {
-    let (context_window, auto_compact_token_limit) = liftgate_types::model::context_limits(&id);
+/// Per-provider model metadata source for `/v1/models`-style listings: the provider's merged
+/// catalog (curated + discovered + user overrides) with a curated per-driver fallback.
+struct ProviderModelMeta {
+    driver: ProviderDriverKind,
+    catalog: Vec<ProviderModelEntry>,
+    label: String,
+}
+
+impl ProviderModelMeta {
+    fn new<B: AcpBackend>(state: &AppState<B>, profile: &ProviderProfileConfig) -> Self {
+        let catalog = state
+            .telemetry
+            .provider_registry()
+            .catalog_for(&profile.id)
+            .unwrap_or_default();
+        let label = match profile.driver {
+            // Managed Claude settings detect Liftgate options by this marker.
+            ProviderDriverKind::AgyAcp => "Antigravity ACP".to_owned(),
+            driver if profile.display_name.trim().is_empty() => driver.display_name().to_owned(),
+            _ => profile.display_name.trim().to_owned(),
+        };
+        Self {
+            driver: profile.driver,
+            catalog,
+            label,
+        }
+    }
+
+    fn limits(&self, model_id: &str) -> ModelContextLimits {
+        ModelContextLimits::for_model(model_id, self.driver, &self.catalog)
+    }
+
+    const fn owned_by(&self) -> &'static str {
+        match self.driver {
+            ProviderDriverKind::AgyAcp => "antigravity",
+            driver => driver.as_str(),
+        }
+    }
+}
+
+fn build_model_card(
+    id: String,
+    display_name: String,
+    created: u64,
+    meta: &ProviderModelMeta,
+) -> ModelCard {
+    let limits = meta.limits(&id);
     let description = format!(
-        "{}k ctx \u{00b7} Antigravity ACP ({id})",
-        context_window / 1_000
+        "{}k ctx \u{00b7} {} ({id})",
+        limits.context_window / 1_000,
+        meta.label
     );
     ModelCard {
         id,
@@ -574,11 +624,13 @@ fn build_model_card(id: String, display_name: String, created: u64) -> ModelCard
         description,
         created,
         created_at: "2026-01-01T00:00:00Z",
-        owned_by: "antigravity",
-        context_window,
-        auto_compact_token_limit,
-        max_input_tokens: context_window,
-        max_output_tokens: 65_536,
+        owned_by: meta.owned_by(),
+        context_window: limits.context_window,
+        auto_compact_token_limit: limits.auto_compact_token_limit,
+        max_input_tokens: limits.context_window,
+        max_output_tokens: limits.max_output_tokens,
+        harness_context_window: limits.harness_context_window,
+        harness_auto_compact_token_limit: limits.harness_auto_compact_token_limit,
         chat: ModelChatMetadata {
             modalities: ModelModalities {
                 input: vec!["text", "image"],
@@ -618,6 +670,7 @@ async fn handle_list_models<B: AcpBackend>(
         &agy_models,
         &state.config.default_model,
     );
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
     let mut data: Vec<ModelCard> = models
         .into_iter()
         .map(|m| {
@@ -626,13 +679,18 @@ async fn handle_list_models<B: AcpBackend>(
             } else {
                 m.name
             };
-            build_model_card(m.model_id, display, now)
+            build_model_card(m.model_id, display, now, &meta)
         })
         .collect();
 
     if data.is_empty() {
         let fallback_id = default_model_id.as_str().to_owned();
-        data.push(build_model_card(fallback_id.clone(), fallback_id, now));
+        data.push(build_model_card(
+            fallback_id.clone(),
+            fallback_id,
+            now,
+            &meta,
+        ));
     }
 
     let first_id = data.first().map(|m| m.id.clone());
@@ -688,8 +746,21 @@ async fn handle_codex_model_catalog<B: AcpBackend>(
     let preferred_default =
         query_param(&uri, "default_model").unwrap_or_else(|| prov_default.as_str());
     let tool_mode = query_param(&uri, "tool_mode");
-    let catalog =
-        build_codex_model_catalog_with_tool_mode(&available, preferred_default, tool_mode);
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+    let catalog = build_codex_model_catalog_with_limits(
+        &available,
+        preferred_default,
+        tool_mode,
+        &meta.label,
+        |id| {
+            let limits = meta.limits(id);
+            CodexCatalogLimits {
+                context_window: limits.harness_context_window,
+                max_context_window: limits.context_window,
+                auto_compact_token_limit: limits.harness_auto_compact_token_limit,
+            }
+        },
+    );
     Json(catalog).into_response()
 }
 
@@ -751,7 +822,14 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         } else {
             exact.name.clone()
         };
-        return Json(build_model_card(exact.model_id.clone(), display, now)).into_response();
+        let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+        return Json(build_model_card(
+            exact.model_id.clone(),
+            display,
+            now,
+            &meta,
+        ))
+        .into_response();
     }
 
     let resolved =
@@ -762,7 +840,8 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         .filter(|m| !m.name.is_empty())
         .map_or_else(|| resolved.as_str().to_owned(), |m| m.name.clone());
 
-    let mut card = build_model_card(resolved.as_str().to_owned(), display, now);
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+    let mut card = build_model_card(resolved.as_str().to_owned(), display, now, &meta);
     card.id = model_id;
     Json(card).into_response()
 }

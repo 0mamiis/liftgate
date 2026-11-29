@@ -34,6 +34,7 @@ fn claude_settings_merge_and_uninstall_preserve_unrelated_user_keys() {
             display_name: "Gemini 4 Carbon (High)".to_owned(),
             context_window: 500_000,
             auto_compact_token_limit: 425_000,
+            ..Default::default()
         }],
     };
 
@@ -524,6 +525,7 @@ command = \"npx\"
                 display_name: "Gemini 4 Carbon (High)".to_owned(),
                 context_window: 500_000,
                 auto_compact_token_limit: 425_000,
+                ..Default::default()
             }],
             "gemini-4-carbon-high",
             None,
@@ -551,6 +553,7 @@ fn opencode_config_merge_and_uninstall_preserve_unrelated_user_fields() {
             display_name: "Gemini 4 Carbon (High)".to_owned(),
             context_window: 500_000,
             auto_compact_token_limit: 425_000,
+            ..Default::default()
         }],
     };
 
@@ -1007,12 +1010,14 @@ tools:
                 display_name: "Gemini 4 Carbon (High)".to_owned(),
                 context_window: 500_000,
                 auto_compact_token_limit: 425_000,
+                ..Default::default()
             },
             DiscoveredModel {
                 id: "claude-opus-4-6-thinking".to_owned(),
                 display_name: "Claude Opus 4.6 (Thinking)".to_owned(),
                 context_window: 200_000,
                 auto_compact_token_limit: 170_000,
+                ..Default::default()
             },
         ],
     };

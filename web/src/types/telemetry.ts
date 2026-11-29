@@ -111,6 +111,10 @@ export interface ProviderModelEntry {
   context_window_tokens: number;
   auto_compact_token_limit: number;
   max_output_tokens?: number;
+  harness_context_window_tokens?: number;
+  harness_auto_compact_token_limit?: number;
+  supports_reasoning?: boolean;
+  supports_vision?: boolean;
 }
 
 /** Editable provider profile, as persisted in `providers.json`. */

@@ -825,7 +825,8 @@ pub struct WebSearchHit {
 }
 
 /// Searches the public web through DuckDuckGo's HTML endpoint (no API key), returning up to
-/// eight hits. Used when the selected provider has no native search tool.
+/// eight hits. Used only when the provider's `gateway_web_search` opt-in is enabled; turns
+/// otherwise rely on the provider's native search tool.
 pub async fn gateway_web_search(
     query: &str,
     proxy: Option<&ProxyUrl>,

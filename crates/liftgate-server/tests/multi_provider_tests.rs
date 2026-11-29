@@ -1420,7 +1420,16 @@ async fn gemini_anthropic_ingress_preserves_thought_signature_across_toolu_id_re
 }
 
 #[tokio::test]
-async fn gemini_web_search_with_function_tools_uses_gateway_search_tool() {
+async fn gemini_web_search_with_function_tools_defaults_to_native_google_search() {
+    gemini_web_search_with_function_tools(false).await;
+}
+
+#[tokio::test]
+async fn gemini_web_search_uses_gateway_search_tool_only_when_opted_in() {
+    gemini_web_search_with_function_tools(true).await;
+}
+
+async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
     let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gem_addr = gem_listener.local_addr().unwrap();
     let seen_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1436,6 +1445,7 @@ async fn gemini_web_search_with_function_tools_uses_gateway_search_tool() {
                 seen.lock().unwrap().push(req_json);
                 let sse = concat!(
                     "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
+                    "{\"toolCall\":{\"toolType\":\"GOOGLE_SEARCH_WEB\",\"args\":{\"queries\":[\"latest release\"]},\"id\":\"s1\"}},",
                     "{\"text\":\"ok\"}",
                     "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1,\"totalTokenCount\":11}}\n\n"
                 );
@@ -1452,6 +1462,10 @@ async fn gemini_web_search_with_function_tools_uses_gateway_search_tool() {
     gem.endpoint = Some(format!("http://{gem_addr}"));
     gem.auth = ApiKeySource::None;
     gem.force_direct_proxy = true;
+    if gateway_opt_in {
+        gem.extra
+            .insert("gateway_web_search".to_owned(), Value::Bool(true));
+    }
     cfg.upsert(gem);
     let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
     let (router, _) = build_test_router(registry, None);
@@ -1479,26 +1493,54 @@ async fn gemini_web_search_with_function_tools_uses_gateway_search_tool() {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
         }
     };
 
-    // Function tools + hosted web search: Gemini cannot take `googleSearch` next to function
-    // declarations here, so the gateway search tool is declared instead.
-    send(json!([
+    // Function tools + hosted web search.
+    let first = send(json!([
         {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
         {"type": "web_search"}
     ]))
     .await;
     // Hosted web search alone keeps Gemini's native `googleSearch`.
     send(json!([{"type": "web_search"}])).await;
+    // Gemini's server-side `toolCall` (GOOGLE_SEARCH_WEB) surfaces as a hosted search item.
+    let search = first["output"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["type"] == "web_search_call"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(search["action"]["query"], "latest release", "{first}");
 
     let reqs = seen_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 2);
     let with_fns = reqs[0]["tools"].to_string();
-    assert!(with_fns.contains("\"gateway_web_search\""), "{with_fns}");
     assert!(with_fns.contains("\"read_file\""), "{with_fns}");
-    assert!(!with_fns.contains("googleSearch"), "{with_fns}");
-    assert_eq!(reqs[1]["tools"], json!([{"googleSearch": {}}]));
+    if gateway_opt_in {
+        // Explicit opt-in: the gateway-hosted search replaces Gemini's `googleSearch`.
+        assert!(with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+        assert!(!with_fns.contains("googleSearch"), "{with_fns}");
+        assert!(reqs[0].get("toolConfig").is_none(), "{}", reqs[0]);
+        assert!(
+            reqs[1]["tools"]
+                .to_string()
+                .contains("\"gateway_web_search\"")
+        );
+    } else {
+        // Default: Gemini's own `googleSearch` next to the function declarations, with
+        // server-side tool invocations enabled as Gemini requires for that combination.
+        assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+        assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
+        assert_eq!(
+            reqs[0]["toolConfig"],
+            json!({"includeServerSideToolInvocations": true})
+        );
+        assert_eq!(reqs[1]["tools"], json!([{"googleSearch": {}}]));
+    }
 }
 
 #[tokio::test]
@@ -3112,4 +3154,78 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(templates["templates"].as_array().map(Vec::len), Some(6));
+}
+
+#[tokio::test]
+async fn model_listings_report_public_windows_and_500k_harness_windows_with_overrides() {
+    let get_json = |router: axum::Router, uri: &'static str| async move {
+        let resp = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+
+    let mut cfg = ProviderRegistryConfig::default();
+    let mut gem =
+        ProviderProfileConfig::builtin(ProviderId::gemini(), ProviderDriverKind::GoogleGemini);
+    gem.auth = ApiKeySource::None;
+    // User override from the dashboard: argon keeps its public window but uses a 700K harness window.
+    let mut argon = gem
+        .effective_models()
+        .into_iter()
+        .find(|m| m.id == "gemini-4-argon")
+        .expect("curated gemini-4-argon");
+    argon.harness_context_window_tokens = Some(700_000);
+    gem.custom_models.push(argon);
+    cfg.upsert(gem);
+    let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
+    let (router, _) = build_test_router(registry, None);
+
+    let models = get_json(router.clone(), "/p/gemini/v1/models").await;
+    let card = |id: &str| {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in /v1/models"))
+            .clone()
+    };
+    let carbon = card("gemini-4-carbon");
+    assert_eq!(carbon["context_window"], 1_048_576);
+    assert_eq!(carbon["max_input_tokens"], 1_048_576);
+    assert_eq!(carbon["auto_compact_token_limit"], 890_000);
+    assert_eq!(carbon["harness_context_window"], 500_000);
+    assert_eq!(carbon["harness_auto_compact_token_limit"], 425_000);
+    assert_eq!(carbon["owned_by"], "google_gemini");
+    assert!(
+        !carbon["description"]
+            .as_str()
+            .unwrap()
+            .contains("Antigravity"),
+        "{carbon}"
+    );
+    let argon = card("gemini-4-argon");
+    assert_eq!(argon["context_window"], 1_048_576);
+    assert_eq!(argon["harness_context_window"], 700_000);
+    assert_eq!(argon["harness_auto_compact_token_limit"], 595_000);
+
+    let codex = get_json(router, "/p/gemini/v1/codex-models").await;
+    let entry = |slug: &str| {
+        codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug} in /v1/codex-models"))
+            .clone()
+    };
+    let carbon = entry("gemini-4-carbon");
+    assert_eq!(carbon["context_window"], 500_000);
+    assert_eq!(carbon["max_context_window"], 1_048_576);
+    assert_eq!(carbon["auto_compact_token_limit"], 425_000);
+    assert_eq!(entry("gemini-4-argon")["context_window"], 700_000);
 }

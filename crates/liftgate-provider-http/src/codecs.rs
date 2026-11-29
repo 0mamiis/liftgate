@@ -400,7 +400,8 @@ fn parse_model_list(driver: ProviderDriverKind, body: &Value) -> Vec<DiscoveredH
                     context_window_tokens: as_u64(
                         m.get("context_window")
                             .or_else(|| m.get("context_length"))
-                            .or_else(|| m.get("max_context_length")),
+                            .or_else(|| m.get("max_context_length"))
+                            .or_else(|| m.get("max_input_tokens")),
                     ),
                     max_output_tokens: as_u64(
                         m.get("max_tokens").or_else(|| m.get("max_output_tokens")),
@@ -1733,6 +1734,16 @@ fn sanitize_gemini_schema(raw: &Value) -> Value {
     }
 }
 
+/// Whether a Gemini model accepts built-in tools (`googleSearch`) next to
+/// `functionDeclarations` ("tool context circulation"), documented for Gemini 3 and 4 only.
+fn gemini_supports_tool_combination(model: &str) -> bool {
+    let Some(rest) = model.trim().strip_prefix("gemini-") else {
+        return false;
+    };
+    let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    major.parse::<u32>().is_ok_and(|m| m >= 3)
+}
+
 fn build_google_gemini_request(
     input: &NativeDriverInput,
 ) -> Result<(HttpRequestSpec, PreparedWireMetrics), PlatformApiError> {
@@ -1893,10 +1904,25 @@ fn build_google_gemini_request(
                 d
             })
             .collect();
-        body.insert(
-            "tools".to_owned(),
-            json!([{ "functionDeclarations": decls }]),
-        );
+        if input.enable_native_web_search && gemini_supports_tool_combination(model_clean) {
+            // Gemini 3+ combines built-in tools with function calling only when the request
+            // opts into server-side tool invocations ("tool context circulation"). Replaying
+            // the signed `functionCall` parts is enough to continue; the server-side
+            // `toolCall` / `toolResponse` parts need not be echoed back.
+            body.insert(
+                "tools".to_owned(),
+                json!([{ "googleSearch": {} }, { "functionDeclarations": decls }]),
+            );
+            body.insert(
+                "toolConfig".to_owned(),
+                json!({ "includeServerSideToolInvocations": true }),
+            );
+        } else {
+            body.insert(
+                "tools".to_owned(),
+                json!([{ "functionDeclarations": decls }]),
+            );
+        }
     } else if input.enable_native_web_search {
         body.insert("tools".to_owned(), json!([{ "googleSearch": {} }]));
     }
@@ -2027,6 +2053,31 @@ async fn decode_gemini_sse(
                                 .send(Ok(NativeStreamEvent::TextDelta(text.to_owned())))
                                 .await;
                         }
+                    }
+                    // Server-side built-in tool invocations (`includeServerSideToolInvocations`):
+                    // surface hosted Google Search queries; the gateway never executes them.
+                    if let Some(tc) = part.get("toolCall")
+                        && tc
+                            .get("toolType")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.starts_with("GOOGLE_SEARCH"))
+                    {
+                        let queries = tc
+                            .get("args")
+                            .and_then(|a| a.get("queries"))
+                            .and_then(Value::as_array)
+                            .map(|qs| {
+                                qs.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|q| !q.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" | ")
+                            })
+                            .unwrap_or_default();
+                        let _ = tx
+                            .send(Ok(NativeStreamEvent::WebSearch { query: queries }))
+                            .await;
                     }
                     if let Some(fc) = part.get("functionCall") {
                         call_seq += 1;

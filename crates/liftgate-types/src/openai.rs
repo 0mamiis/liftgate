@@ -1486,6 +1486,11 @@ pub struct ModelCard {
     pub auto_compact_token_limit: u64,
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
+    /// Window launched harnesses (`lg cx` / `cc` / `oc` / `omp` / `cd`) should declare; 1M+
+    /// models default to 500K so harness auto-compact fires well before the provider limit.
+    pub harness_context_window: u64,
+    /// Auto-compact threshold paired with [`Self::harness_context_window`].
+    pub harness_auto_compact_token_limit: u64,
     /// Every Antigravity ACP model accepts text and image input and emits
     /// text; the Codex picker catalog below makes the same claim through
     /// `input_modalities`.
@@ -1578,6 +1583,42 @@ pub fn build_codex_model_catalog_with_tool_mode(
     default_model: &str,
     tool_mode: Option<&str>,
 ) -> CodexModelCatalogResponse {
+    build_codex_model_catalog_with_limits(
+        available,
+        default_model,
+        tool_mode,
+        "Antigravity ACP",
+        |slug| {
+            let (window, compact) = crate::model::context_limits(slug);
+            CodexCatalogLimits {
+                context_window: window,
+                max_context_window: window,
+                auto_compact_token_limit: compact,
+            }
+        },
+    )
+}
+
+/// Context limits written into one Codex catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexCatalogLimits {
+    /// Window Codex plans against (the harness window, e.g. 500K for 1M models).
+    pub context_window: u64,
+    /// Provider's public window.
+    pub max_context_window: u64,
+    pub auto_compact_token_limit: u64,
+}
+
+/// Builds a Codex `model_catalog_json` document whose per-model limits come from `limits_for`
+/// and whose descriptions name `provider_label`.
+#[must_use]
+pub fn build_codex_model_catalog_with_limits(
+    available: &[AvailableModel],
+    default_model: &str,
+    tool_mode: Option<&str>,
+    provider_label: &str,
+    limits_for: impl Fn(&str) -> CodexCatalogLimits,
+) -> CodexModelCatalogResponse {
     let resolved_tool_mode = match tool_mode.map(str::trim) {
         None | Some("") => Some("code_mode"),
         Some(m) if m.eq_ignore_ascii_case("code_mode") => Some("code_mode"),
@@ -1618,9 +1659,13 @@ pub fn build_codex_model_catalog_with_tool_mode(
         .enumerate()
         .map(|(rank, (_, _, slug, display_name))| {
             let lower = slug.to_ascii_lowercase();
-            let (window, compact) = crate::model::context_limits(slug);
+            let limits = limits_for(slug);
+            let window = limits.context_window;
             let context_window = i64::try_from(window).unwrap_or(i64::MAX);
-            let auto_compact = i64::try_from(compact).unwrap_or(i64::MAX);
+            let max_context_window =
+                i64::try_from(limits.max_context_window.max(window)).unwrap_or(i64::MAX);
+            let auto_compact =
+                i64::try_from(limits.auto_compact_token_limit.min(window)).unwrap_or(i64::MAX);
             let default_effort = if lower.ends_with("-xhigh") {
                 "xhigh"
             } else if lower.ends_with("-medium") {
@@ -1633,7 +1678,7 @@ pub fn build_codex_model_catalog_with_tool_mode(
             let supported_reasoning_levels =
                 supported_reasoning_levels_for_model(slug, default_effort, available);
             let ctx_k = context_window / 1_000;
-            let description = format!("{ctx_k}k ctx · Antigravity ACP ({slug})");
+            let description = format!("{ctx_k}k ctx · {provider_label} ({slug})");
             let priority = i32::try_from(rank).unwrap_or(i32::MAX);
 
             CodexModelCatalogEntry {
@@ -1656,7 +1701,7 @@ pub fn build_codex_model_catalog_with_tool_mode(
                 },
                 supports_parallel_tool_calls: true,
                 context_window,
-                max_context_window: context_window,
+                max_context_window,
                 auto_compact_token_limit: auto_compact,
                 effective_context_window_percent: 95,
                 experimental_supported_tools: vec![
