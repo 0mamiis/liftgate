@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - **Gemini rejected Codex tool declarations** (`400 Invalid value at 'tools[0].function_declarations[N].parameters…enum[0]' (TYPE_STRING), true` under `lg cx`): the Gemini schema sanitizer now keeps only string `enum`s, folds `null` members into `nullable`, turns a string `const` into a one-member enum, and drops boolean/numeric enums.
 - **Gateway-injected web tools are tracked per tool**: search and fetch injection are recorded separately, so OpenCode (which declares `webfetch`) only gets gateway search. Injection is skipped for `tool_choice: "none"` and Passthrough providers, and the `<web_tools>` note only names tools actually mounted on the session.
 - **Hosted web activity ids**: provider-hosted web search/fetch events get unique per-response call ids (`ws_<resp>_<n>` / `wf_<resp>_<n>`). Empty Grok queries no longer lock in de-duplication, and OpenAI `action.queries` is read when `action.query` is empty. The dashboard labels these calls as provider built-in tools.
+- **Harness launchers correct a stale `PWD`**: when `lg` is started by a parent that changed directory without updating `PWD` (for example Python `subprocess.run(cwd=...)`), the child harness now gets `PWD` set to the real working directory. OpenCode reports `$PWD` to the model, so it used to work in the parent's directory.
 
 ## [0.3.1] - 2026-11-29
 

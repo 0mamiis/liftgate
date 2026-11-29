@@ -7,7 +7,8 @@ mod codex;
 mod omp;
 mod opencode;
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use liftgate_types::config::DEFAULT_TURN_TIMEOUT_SECS;
@@ -68,6 +69,12 @@ pub(super) async fn spawn_and_wait_interactive(
 ) -> Result<i32, CliError> {
     let _active_session_guard = state_paths.register_active_client_session(tool);
     if let Ok(cwd) = std::env::current_dir() {
+        // Harnesses such as OpenCode report `$PWD` as their working directory. A parent that
+        // changed directory without updating `PWD` (e.g. Python `subprocess.run(cwd=...)`)
+        // would otherwise point the model at the wrong project.
+        if let Some(pwd) = stale_pwd_override(&cwd, std::env::var_os("PWD").as_deref()) {
+            cmd.env("PWD", pwd);
+        }
         cmd.current_dir(cwd);
     }
     cmd.stdin(Stdio::inherit())
@@ -93,6 +100,18 @@ pub(super) async fn spawn_and_wait_interactive(
         })?;
 
     Ok(status.code().unwrap_or(1))
+}
+
+/// Returns `cwd` when an inherited `PWD` is set but does not name the same directory, keeping a
+/// matching (possibly symlinked, e.g. `/tmp` vs `/private/tmp`) `PWD` untouched.
+fn stale_pwd_override(cwd: &Path, pwd: Option<&OsStr>) -> Option<PathBuf> {
+    let pwd = Path::new(pwd?);
+    let same_dir = pwd.is_absolute()
+        && match (std::fs::canonicalize(pwd), std::fs::canonicalize(cwd)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => pwd == cwd,
+        };
+    (!same_dir).then(|| cwd.to_path_buf())
 }
 
 #[cfg(test)]
