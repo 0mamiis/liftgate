@@ -1,11 +1,14 @@
 import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, CircleCheck, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
-import { ProseBlock } from "@/components/CodeBlock";
+import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
+import { CodeBlock, ProseBlock } from "@/components/CodeBlock";
 import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
 import { MessageTimeline } from "@/components/MessageTimeline";
-import { AcpRequestView, ClientToolsView } from "@/components/PayloadViews";
+import { AcpRequestView } from "@/components/PayloadViews";
+import { RequestStructureView } from "@/components/RequestStructure";
+import { InspectorTitle } from "@/components/ToolCallInspector";
+import { ToolInputView, ToolOutputView } from "@/components/ToolExchange";
 import { Sheet } from "@/components/ui/dialog";
 import {
   Button,
@@ -30,12 +33,13 @@ import {
 import { useGateway } from "@/hooks/gateway";
 import { useResource, useRevisionResource } from "@/hooks/useResource";
 import { errorMessage } from "@/lib/api";
-import { formatBytes, formatDateTime, formatNumber, formatSmartTime, shortId } from "@/lib/format";
+import { byteLength, formatBytes, formatDateTime, formatNumber, formatSmartTime, shortId } from "@/lib/format";
 import { harnessMeta, sortHarnessIds } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
 import { providerMeta, sortProviderIds } from "@/lib/provider";
+import { prettyJson } from "@/lib/toolcalls";
 import { UNKNOWN_HARNESS } from "@/lib/taskfilter";
-import type { ContextCaptureRecord, ContextCaptureSummary } from "@/types/telemetry";
+import type { ContextCaptureRecord, ContextCaptureSummary, ToolCallDetail } from "@/types/telemetry";
 import type { ViewProps } from "@/views/types";
 
 const MB = 1024 * 1024;
@@ -45,7 +49,10 @@ interface Banner {
   text: string;
 }
 
-type TabId = "timeline" | "rewrites" | "request" | "output" | "tools";
+type TabId = "timeline" | "structure" | "rewrites" | "request" | "toolcalls" | "output" | "raw";
+
+/** Raw bodies above this size are shown as received instead of re-indented. */
+const MAX_PRETTY_RAW_BYTES = 2 * 1024 * 1024;
 
 interface CaptureFilter {
   /** Harness profile id, {@link UNKNOWN_HARNESS}, or `"all"`. */
@@ -55,6 +62,7 @@ interface CaptureFilter {
   model: string;
   rewrittenOnly: boolean;
   lowCacheOnly: boolean;
+  failedOnly: boolean;
   /** Case-insensitive substring over ids, model, and prompt preview. */
   query: string;
 }
@@ -66,6 +74,7 @@ const EMPTY_CAPTURE_FILTER: CaptureFilter = {
   model: "all",
   rewrittenOnly: false,
   lowCacheOnly: false,
+  failedOnly: false,
   query: "",
 };
 
@@ -77,19 +86,25 @@ function captureProvider(rec: ContextCaptureRecord): string {
   return (rec.provider_id ?? "agy").trim().toLowerCase() || "agy";
 }
 
+/** A turn that failed, or completed while carrying errored tool calls. */
+function hasFailure(rec: ContextCaptureRecord): boolean {
+  return Boolean(rec.error) || (rec.tool_error_count ?? 0) > 0;
+}
+
 function matchesCapture(rec: ContextCaptureRecord, filter: CaptureFilter, thresholdBps: number): boolean {
   if (filter.harness !== "all" && captureHarness(rec) !== filter.harness) return false;
   if (filter.provider !== "all" && captureProvider(rec) !== filter.provider) return false;
   if (filter.session !== "all" && rec.session_id !== filter.session) return false;
   if (filter.model !== "all" && rec.resolved_model !== filter.model) return false;
   if (filter.rewrittenOnly && (rec.rewrite_count ?? 0) === 0) return false;
+  if (filter.failedOnly && !hasFailure(rec)) return false;
   if (filter.lowCacheOnly && !(typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps)) {
     return false;
   }
   const query = filter.query.trim().toLowerCase();
   return (
     query === "" ||
-    [rec.task_id, rec.session_id, rec.provider_id, rec.resolved_model, rec.prompt_preview].some(
+    [rec.task_id, rec.session_id, rec.provider_id, rec.resolved_model, rec.prompt_preview, rec.error].some(
       (field) => typeof field === "string" && field.toLowerCase().includes(query),
     )
   );
@@ -106,6 +121,76 @@ function tally(
     if (k) out.set(k, (out.get(k) ?? 0) + 1);
   }
   return out;
+}
+
+/** Tool calls kept with a failed turn, one collapsible card each. */
+function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.context.sheet;
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="lg-hint m-0">{t.toolCallsHint}</p>
+      {calls.map((call, idx) => (
+        <details
+          key={call.call_id}
+          className="rounded-md border border-line bg-surface"
+          open={idx === calls.length - 1 || call.status === "error"}
+        >
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2">
+            <span className="min-w-0 flex-1">
+              <InspectorTitle record={call} />
+            </span>
+            <span className="lg-num text-[11.5px] text-fg-4">{shortId(call.call_id)}</span>
+          </summary>
+          <div className="flex flex-col gap-3 px-3 pb-3">
+            <ToolInputView
+              toolName={call.client_tool_name ?? call.wire_tool_name}
+              raw={call.client_arguments ?? call.wire_arguments}
+              isOrchestrator={call.is_orchestrator}
+              language={call.code_language}
+              label={t.toolCallArgs}
+              maxHeight={320}
+            />
+            <ToolOutputView
+              blocks={call.output_blocks}
+              toolName={call.client_tool_name ?? call.wire_tool_name}
+              failed={call.status === "error"}
+              maxHeight={320}
+            />
+          </div>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+/** Body of a request lg could not parse or normalize, re-indented when it is JSON. */
+function RawRequestView({
+  raw,
+  bytes,
+  truncated,
+}: {
+  raw: string;
+  bytes: number;
+  truncated: boolean;
+}): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.context.sheet;
+  const pretty = useMemo(() => (raw.length <= MAX_PRETTY_RAW_BYTES ? prettyJson(raw) : null), [raw]);
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="lg-hint m-0">{t.rawHint}</p>
+      <CodeBlock
+        code={pretty ?? raw}
+        language={pretty ? "json" : "text"}
+        title={t.rawBody}
+        meta={t.rawMeta(formatBytes(bytes), pretty !== null)}
+        maxHeight={520}
+        wrap
+      />
+      {truncated && <p className="lg-hint m-0">{t.rawCut}</p>}
+    </div>
+  );
 }
 
 function ContextSheet({
@@ -137,6 +222,16 @@ function ContextSheet({
   const payload = detail.data?.payload ?? null;
   const rewrites = payload?.rewrites ?? [];
   const tracksRewrites = payload?.rewrites !== undefined || record?.rewrite_count !== undefined;
+  // Only agy turns hand `session/prompt` blocks to ACP; other drivers have nothing more to show.
+  const hasAcpRequest =
+    (payload?.outbound_acp_prompt_blocks.length ?? 0) > 0 || Boolean(payload?.tools_delta_xml);
+  const toolCalls = payload?.tool_calls ?? [];
+  const errorText = payload?.error ?? record?.error ?? null;
+  // A request lg could not parse has no messages or tools, only the body it received.
+  const rawOnly = payload?.raw_request != null || record?.raw_request_bytes != null;
+  const shownTab: TabId = rawOnly ? (tab === "toolcalls" && toolCalls.length > 0 ? tab : "raw") : tab;
+  const toolCallsTab =
+    toolCalls.length > 0 ? [{ value: "toolcalls" as const, label: t.tabToolCalls, count: toolCalls.length }] : [];
 
   return (
     <Sheet
@@ -162,35 +257,51 @@ function ContextSheet({
       description={
         record && (
           <span className="lg-num">
-            {t.description(
-              record.resolved_model,
-              shortId(record.session_id),
-              record.session_turn_index,
-              formatDateTime(record.recorded_at_unix_ms),
-            )}
+            {record.raw_request_bytes != null
+              ? t.rawDescription(record.resolved_model, formatDateTime(record.recorded_at_unix_ms))
+              : t.description(
+                  record.resolved_model,
+                  shortId(record.session_id),
+                  record.session_turn_index,
+                  formatDateTime(record.recorded_at_unix_ms),
+                )}
           </span>
         )
       }
     >
       {record && (
         <>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <Figure
-              label={t.hitRate}
-              value={<HitRate bps={record.cache_hit_rate_bps} thresholdBps={thresholdBps} digits={2} />}
-            />
-            <Figure
-              label={t.io}
-              value={`${formatNumber(record.total_prompt_tokens)} / ${formatNumber(record.output_tokens)}`}
-              sub="tokens"
-            />
-            <Figure
-              label={t.messages}
-              value={t.messageCount(record.message_count)}
-              sub={t.deltaCount(record.delta_message_count)}
-            />
-            <Figure label={t.payload} value={formatBytes(record.payload_bytes)} />
-          </div>
+          {!rawOnly && (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Figure
+                label={t.hitRate}
+                value={<HitRate bps={record.cache_hit_rate_bps} thresholdBps={thresholdBps} digits={2} />}
+              />
+              <Figure
+                label={t.io}
+                value={`${formatNumber(record.total_prompt_tokens)} / ${formatNumber(record.output_tokens)}`}
+                sub="tokens"
+              />
+              <Figure
+                label={t.messages}
+                value={t.messageCount(record.message_count)}
+                sub={t.deltaCount(record.delta_message_count)}
+              />
+              <Figure label={t.payload} value={formatBytes(record.payload_bytes)} />
+            </div>
+          )}
+
+          {errorText && (
+            <Note tone="err" icon={<CircleX />}>
+              <strong>{t.failedTitle}</strong>
+              <pre className="lg-num m-0 mt-1 max-h-[200px] overflow-auto whitespace-pre-wrap text-[12px]">{errorText}</pre>
+            </Note>
+          )}
+          {!errorText && record.tool_error_count ? (
+            <Note tone="warn" icon={<CircleX />}>
+              <strong>{t.toolErrorTitle(record.tool_error_count)}</strong>
+            </Note>
+          ) : null}
 
           {payload?.upstream_wire && <ThreeStagePipelineBanner wire={payload.upstream_wire} />}
 
@@ -198,27 +309,36 @@ function ContextSheet({
             <div className="min-w-0 flex-1">
               <Tabs<TabId>
                 ariaLabel={t.tabsAria}
-                value={tab}
+                value={shownTab}
                 onChange={(next) => {
                   setTab(next);
                   setFocusMessage(null);
                   setFocusRewrite(null);
                 }}
-                tabs={[
-                  { value: "timeline", label: t.tabTimeline, count: payload?.messages.length ?? record.message_count },
-                  ...(tracksRewrites
-                    ? [
+                tabs={
+                  rawOnly
+                    ? [{ value: "raw" as const, label: t.tabRaw }, ...toolCallsTab]
+                    : [
                         {
-                          value: "rewrites" as const,
-                          label: t.tabRewrites,
-                          count: payload ? rewrites.length : record.rewrite_count,
+                          value: "timeline" as const,
+                          label: t.tabTimeline,
+                          count: payload?.messages.length ?? record.message_count,
                         },
+                        { value: "structure" as const, label: t.tabStructure },
+                        ...(tracksRewrites
+                          ? [
+                              {
+                                value: "rewrites" as const,
+                                label: t.tabRewrites,
+                                count: payload ? rewrites.length : record.rewrite_count,
+                              },
+                            ]
+                          : []),
+                        ...(hasAcpRequest ? [{ value: "request" as const, label: t.tabRequest }] : []),
+                        ...toolCallsTab,
+                        { value: "output" as const, label: t.tabOutput },
                       ]
-                    : []),
-                  { value: "request", label: t.tabRequest },
-                  { value: "output", label: t.tabOutput },
-                  { value: "tools", label: t.tabTools, count: payload?.client_tools.length },
-                ]}
+                }
               />
             </div>
             {payload && <CopyButton value={() => JSON.stringify(detail.data, null, 2)} label={t.copyJson} />}
@@ -232,7 +352,14 @@ function ContextSheet({
           )}
           {detail.status === "unsupported" && <Note icon={<CircleAlert />}>{t.reclaimed}</Note>}
 
-          {payload && tab === "timeline" && (
+          {payload && shownTab === "raw" && (
+            <RawRequestView
+              raw={payload.raw_request ?? ""}
+              bytes={record.raw_request_bytes ?? byteLength(payload.raw_request ?? "")}
+              truncated={payload.payload_truncated}
+            />
+          )}
+          {payload && shownTab === "timeline" && (
             <MessageTimeline
               key={record.task_id}
               messages={payload.messages}
@@ -244,7 +371,10 @@ function ContextSheet({
               }}
             />
           )}
-          {payload && tab === "rewrites" && (
+          {payload && shownTab === "structure" && (
+            <RequestStructureView key={record.task_id} payload={payload} onOpenTimeline={() => setTab("timeline")} />
+          )}
+          {payload && shownTab === "rewrites" && (
             <ContextRewritesView
               rewrites={rewrites}
               focus={focusRewrite}
@@ -254,14 +384,15 @@ function ContextSheet({
               }}
             />
           )}
-          {payload && tab === "request" && (
+          {payload && shownTab === "request" && (
             <AcpRequestView
               systemAppend={payload.acp_system_append}
               toolsDelta={payload.tools_delta_xml}
               promptBlocks={payload.outbound_acp_prompt_blocks}
             />
           )}
-          {payload && tab === "output" && (
+          {payload && shownTab === "toolcalls" && <CapturedToolCalls calls={toolCalls} />}
+          {payload && shownTab === "output" && (
             <div className="flex flex-col gap-3">
               {payload.assistant_reasoning && (
                 <ProseBlock
@@ -283,8 +414,7 @@ function ContextSheet({
               />
             </div>
           )}
-          {payload && tab === "tools" && <ClientToolsView tools={payload.client_tools} />}
-          {payload?.payload_truncated && <p className="lg-hint m-0">{t.truncated}</p>}
+          {payload?.payload_truncated && !rawOnly && <p className="lg-hint m-0">{t.truncated}</p>}
         </>
       )}
     </Sheet>
@@ -359,6 +489,18 @@ function ControlCard({
               void apply(
                 () => client.updateContextCapture({ enabled: next }),
                 next ? t.enabled : t.disabled,
+              )
+            }
+          />
+          <SwitchRow
+            title={t.failuresTitle}
+            hint={t.failuresHint}
+            checked={summary.capture_failures ?? false}
+            disabled={busy || summary.capture_failures === undefined}
+            onChange={(next) =>
+              void apply(
+                () => client.updateContextCapture({ capture_failures: next }),
+                next ? t.failuresEnabled : t.failuresDisabled,
               )
             }
           />
@@ -477,6 +619,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
     filter.model !== "all" ||
     filter.rewrittenOnly ||
     filter.lowCacheOnly ||
+    filter.failedOnly ||
     filter.query.trim() !== "";
   const filtered = useMemo(
     () => records.filter((rec) => matchesCapture(rec, filter, thresholdBps)),
@@ -492,6 +635,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
       bySession: tally(without({ session: "all" }), (rec) => rec.session_id),
       byModel: tally(without({ model: "all" }), (rec) => rec.resolved_model),
       rewritten: without({ rewrittenOnly: false }).filter((rec) => (rec.rewrite_count ?? 0) > 0).length,
+      failed: without({ failedOnly: false }).filter(hasFailure).length,
       lowCache: without({ lowCacheOnly: false }).filter(
         (rec) => typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps,
       ).length,
@@ -613,6 +757,19 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                   <span className="lg-seg-count">{facets.rewritten}</span>
                 </button>
               )}
+              {(facets.failed > 0 || filter.failedOnly) && (
+                <button
+                  type="button"
+                  className="lg-chip"
+                  aria-pressed={filter.failedOnly}
+                  title={fv.failedHint}
+                  onClick={() => patchFilter({ failedOnly: !filter.failedOnly })}
+                >
+                  <CircleX />
+                  {fv.failed}
+                  <span className="lg-seg-count">{facets.failed}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="lg-chip"
@@ -673,8 +830,8 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
         ) : records.length === 0 ? (
           <EmptyState
             icon={<ScrollText />}
-            title={summary?.enabled ? t.noneYet : t.off}
-            hint={summary?.enabled ? t.noneYetHint : t.offHint}
+            title={summary?.enabled ? t.noneYet : summary?.capture_failures ? t.failuresOnly : t.off}
+            hint={summary?.enabled ? t.noneYetHint : summary?.capture_failures ? t.failuresOnlyHint : t.offHint}
           />
         ) : filtered.length === 0 ? (
           <EmptyState icon={<ScrollText />} title={fv.noMatch} />
@@ -709,6 +866,21 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                   >
                     <td className="lg-num whitespace-nowrap text-[12px] text-fg-3">
                       {formatSmartTime(rec.recorded_at_unix_ms)}
+                      {rec.error && (
+                        <span className="ml-2" title={rec.error}>
+                          <Pill tone="err">{t.failedPill}</Pill>
+                        </span>
+                      )}
+                      {!rec.error && rec.tool_error_count ? (
+                        <span className="ml-2">
+                          <Pill tone="warn">{t.toolErrorPill(rec.tool_error_count)}</Pill>
+                        </span>
+                      ) : null}
+                      {rec.raw_request_bytes != null && (
+                        <span className="ml-1.5">
+                          <Pill>{t.rawPill}</Pill>
+                        </span>
+                      )}
                     </td>
                     <td className="whitespace-nowrap">
                       <button

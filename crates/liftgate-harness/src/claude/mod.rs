@@ -159,6 +159,7 @@ pub fn merged_claude_settings_into(existing: &mut Map<String, Value>, params: &H
             display_name: params.primary_model.clone(),
             context_window: 0,
             auto_compact_token_limit: 0,
+            ..Default::default()
         }]
     } else {
         params.discovered_models.clone()

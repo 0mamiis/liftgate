@@ -101,6 +101,74 @@ mod tests {
     }
 
     #[test]
+    fn hosted_web_activity_is_parsed_for_codex_items_and_grok_tool_calls() {
+        use crate::adapters::HostedWebActivity;
+        let codex_search = json!({"type": "webSearch", "id": "ws_1", "query": "", "action": {"type": "search", "queries": ["rfc 2606"]}});
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_search),
+            Some(HostedWebActivity::Search {
+                id: "ws_1".to_owned(),
+                query: Some("rfc 2606".to_owned())
+            })
+        );
+        let codex_multi_queries =
+            json!({"type": "webSearch", "action": {"type": "search", "queries": ["", "rfc 9110"]}});
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_multi_queries),
+            Some(HostedWebActivity::Search {
+                id: String::new(),
+                query: Some("rfc 9110".to_owned())
+            })
+        );
+        let codex_open = json!({"type": "webSearch", "id": "ws_2", "action": {"type": "openPage", "url": "https://example.com"}});
+        assert!(matches!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_open),
+            Some(HostedWebActivity::Fetch { ref url, .. }) if url == "https://example.com"
+        ));
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&json!({"type": "agentMessage"})),
+            None
+        );
+        let grok_search = json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "search", "title": "Web search: iana example", "rawInput": {}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_search),
+            Some(HostedWebActivity::Search {
+                id: "t1".to_owned(),
+                query: Some("iana example".to_owned())
+            })
+        );
+        let grok_grep = json!({"toolCallId": "t2", "kind": "search", "title": "Grep TODO", "rawInput": {"pattern": "TODO"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_grep),
+            None
+        );
+        let grok_fetch = json!({"toolCallId": "t3", "kind": "fetch", "title": "Fetch: https://example.com", "rawInput": {}});
+        assert!(matches!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_fetch),
+            Some(HostedWebActivity::Fetch { ref url, .. }) if url == "https://example.com"
+        ));
+        // Initial `tool_call` notifications without a populated query or URL wait for `tool_call_update`.
+        let grok_pending_search = json!({"sessionUpdate": "tool_call", "toolCallId": "t4", "kind": "search", "title": "Web search: ", "rawInput": {"variant": "WebSearch"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_pending_search),
+            None
+        );
+        let grok_updated_search = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t4", "kind": "search", "title": "Web search: iana", "rawInput": {"variant": "WebSearch", "query": "iana"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_updated_search),
+            Some(HostedWebActivity::Search {
+                id: "t4".to_owned(),
+                query: Some("iana".to_owned())
+            })
+        );
+        let grok_pending_fetch = json!({"sessionUpdate": "tool_call", "toolCallId": "t5", "kind": "fetch", "title": "Fetch: ", "rawInput": {}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_pending_fetch),
+            None
+        );
+    }
+
+    #[test]
     fn codex_dynamic_tools_alias_reserved_shadowed_and_invalid_names_reversibly() {
         let spec = |name: &str| StatefulClientToolSpec {
             name: name.to_owned(),
@@ -834,7 +902,11 @@ mod tests {
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"}}}),
             is_custom_freeform: false,
         }];
-        let sys_fp = hash_system_instructions(Some("Follow repo rules."));
+        let sys_fp = hash_system_instructions(Some("Follow repo rules."), false);
+        assert_ne!(
+            sys_fp,
+            hash_system_instructions(Some("Follow repo rules."), true)
+        );
         let tools_fp = hash_tool_specs(&dyn_tools, 1);
         let custom_names = HashSet::new();
 

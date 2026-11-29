@@ -50,6 +50,8 @@ export function orchestratorModeLabel(mode: string | null | undefined): string {
       return "exec";
     case "claude_bash_first":
       return msg().common.modeBashFirst;
+    case "claude_repl":
+      return "REPL";
     case "opencode_execute_full":
       return "execute · Full";
     case "opencode_execute":

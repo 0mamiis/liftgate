@@ -24,6 +24,15 @@ pub enum McpOrchestratorContract<'a> {
     ClaudeBashFirst {
         /// Sanitized MCP tool name for `Bash` (e.g. `"Bash"` -> `mcp_lg_Bash`).
         bash_mcp_name: &'a str,
+        /// Optional dedicated file tools the caller declared, so the rules never name a tool
+        /// the session lacks.
+        file_tools: ClaudeFileTools,
+    },
+    /// Anthropic Claude Code Mode (`REPL` Bun sandbox with `$`, `view`, `edit`, `create` helpers
+    /// and `allowed_callers` nested tools).
+    ClaudeCodeRepl {
+        /// Sanitized MCP tool name mounted on `lg` (e.g. `"REPL"` -> `mcp_lg_REPL`).
+        mcp_name: &'a str,
     },
     /// OpenCode (`@opencode/codemode` / `@opencode-ai/codemode`) `execute` JavaScript runtime.
     OpenCodeExecute {
@@ -51,6 +60,7 @@ impl McpOrchestratorContract<'_> {
         match self {
             Self::CodexExec { .. } => "codex_exec",
             Self::ClaudeBashFirst { .. } => "claude_bash_first",
+            Self::ClaudeCodeRepl { .. } => "claude_repl",
             Self::OpenCodeExecute {
                 full_code_mode: true,
                 ..
@@ -61,6 +71,74 @@ impl McpOrchestratorContract<'_> {
             } => "opencode_execute",
             Self::OmpPolyglotEval { .. } => "omp_eval",
         }
+    }
+
+    /// `true` when the orchestrator script can reach the session's workspace tools (shell,
+    /// reads, searches), so batching inside one script must be the default instead of
+    /// parallel top-level calls (Codex `exec`, Claude Code `REPL`, OpenCode full Code Mode
+    /// `execute`, OMP `eval`).
+    #[must_use]
+    pub const fn batches_workspace_calls(&self) -> bool {
+        match self {
+            Self::CodexExec { .. } | Self::ClaudeCodeRepl { .. } | Self::OmpPolyglotEval { .. } => {
+                true
+            }
+            Self::OpenCodeExecute { full_code_mode, .. } => *full_code_mode,
+            Self::ClaudeBashFirst { .. } => false,
+        }
+    }
+}
+
+/// Claude Code's optional dedicated file tools. Claude Code 2.1.3xx no longer declares `Grep`,
+/// `Glob` or `MultiEdit` and searches through `Bash`, so bridge rules check this before naming
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeFileTools {
+    /// The session declares `Grep`.
+    pub grep: bool,
+    /// The session declares `Glob`.
+    pub glob: bool,
+    /// The session declares `MultiEdit`.
+    pub multi_edit: bool,
+}
+
+impl ClaudeFileTools {
+    /// Reads which optional file tools `tools` declares.
+    #[must_use]
+    pub fn declared_in(tools: &[CanonicalToolSpec]) -> Self {
+        let mut out = Self::default();
+        for tool in tools {
+            match tool.name.as_str() {
+                "Grep" => out.grep = true,
+                "Glob" => out.glob = true,
+                "MultiEdit" => out.multi_edit = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `true` when `Grep` or `Glob` is declared; otherwise searches run inside `Bash`.
+    #[must_use]
+    pub const fn has_search_tools(self) -> bool {
+        self.grep || self.glob
+    }
+
+    /// File tools a Bash-first turn issues in parallel: `Read` plus the declared search tools,
+    /// each rendered as `` `{prefix}<name>` `` and joined by `/`.
+    #[must_use]
+    pub fn parallel_read_list(self, prefix: &str) -> String {
+        let names: &[&str] = match (self.grep, self.glob) {
+            (true, true) => &["Read", "Grep", "Glob"],
+            (true, false) => &["Read", "Grep"],
+            (false, true) => &["Read", "Glob"],
+            (false, false) => &["Read"],
+        };
+        names
+            .iter()
+            .map(|name| format!("`{prefix}{name}`"))
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 

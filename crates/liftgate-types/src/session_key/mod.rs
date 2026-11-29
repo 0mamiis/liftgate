@@ -13,10 +13,10 @@ use crate::canonical::{CanonicalMessage, CanonicalPart, CanonicalRole, Canonical
 use crate::config::ModelId;
 
 pub use codemode::{
-    McpOrchestratorContract, compact_mcp_tool_description, is_code_mode_custom_exec,
-    is_code_mode_orchestrator_tool, is_codex_exec_orchestrator_tool, is_omp_eval_orchestrator_tool,
-    is_opencode_execute_orchestrator_tool, is_opencode_full_code_mode_exec,
-    split_code_mode_ts_declaration,
+    ClaudeFileTools, McpOrchestratorContract, compact_mcp_tool_description,
+    is_code_mode_custom_exec, is_code_mode_orchestrator_tool, is_codex_exec_orchestrator_tool,
+    is_omp_eval_orchestrator_tool, is_opencode_execute_orchestrator_tool,
+    is_opencode_full_code_mode_exec, split_code_mode_ts_declaration,
 };
 pub use prompt_plan::{
     MAX_ACP_PROMPT_TEXT_BYTES, build_acp_prompt_blocks, build_acp_prompt_blocks_with_spill,
@@ -29,14 +29,13 @@ pub use spill::{
     scrub_terminal_control_noise, truncate_head_tail_lines, truncate_head_tail_lines_with_spill,
 };
 pub use system_append::{
-    INTERNAL_CODEX_LOCAL_SHELL_TOOL, INTERNAL_CODEX_TOOL_SEARCH_TOOL,
-    INTERNAL_GATEWAY_WEB_FETCH_TOOL, MAX_SYSTEM_APPEND_BYTES, McpBridgePromptSpec,
-    WebToolBridgeConfig, build_client_tools_delta_xml, build_client_tools_delta_xml_with_spill,
-    build_compaction_directive_xml, build_compaction_directive_xml_with_spill,
-    build_mcp_virtualized_tools_delta_xml_with_spill, build_session_system_append,
-    build_session_system_append_for_mcp_with_spill_sink, build_session_system_append_with_sink,
-    build_session_system_append_with_spill, build_session_system_append_with_spill_sink,
-    orchestrator_contract_rules,
+    INTERNAL_CODEX_LOCAL_SHELL_TOOL, INTERNAL_CODEX_TOOL_SEARCH_TOOL, MAX_SYSTEM_APPEND_BYTES,
+    McpBridgePromptSpec, WebToolBridgeConfig, build_client_tools_delta_xml,
+    build_client_tools_delta_xml_with_spill, build_compaction_directive_xml,
+    build_compaction_directive_xml_with_spill, build_mcp_virtualized_tools_delta_xml_with_spill,
+    build_session_system_append, build_session_system_append_for_mcp_with_spill_sink,
+    build_session_system_append_with_sink, build_session_system_append_with_spill,
+    build_session_system_append_with_spill_sink, orchestrator_contract_rules,
 };
 
 pub type ConversationHash = [u8; 32];

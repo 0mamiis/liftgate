@@ -111,7 +111,7 @@ lg provider add corp --driver anthropic --endpoint https://llm.corp.example \
 
 模型：HTTP Provider 会列出端点实际提供的模型（启动时、修改后及每次 `test` 时自动发现），Harness 的模型选择器因此保持准确。
 
-Web 搜索：当 Harness 请求托管 Web 搜索而 Provider 不支持（自定义端点常见）时，网关会提供自有的 `gateway_web_search` 工具；若端点支持原生搜索，可在面板「编辑 → 端点能力」中开启以关闭该兜底。
+托管网页搜索和抓取只由所选 Provider 执行；自定义端点需显式启用原生能力。Provider 无法表达的访问限制会报错，网关不会自行联网兜底。
 
 `add` 的常用选项：`--fast-model` / `--title-model`（标题、分类器等辅助请求使用）、`--bin`
 （本地 CLI Provider 的可执行文件）、`--proxy <url|端口|direct|inherit>`、
@@ -157,7 +157,7 @@ Liftgate 在转发前会改写 Harness 的流量。优化策略包含五个开�
 | 进程 | 每个会话一个受监管子进程（进程组 / Job Object），运行在隔离的空目录中 | 无子进程；HTTP 走纯 Rust HTTP/1.1，HTTPS 由 `curl` 从标准输入读取配置（含密钥） |
 | 复用 | 热会话池，只发送新一轮 | 从 `~/.liftgate/continuations.json` 恢复 `previous_response_id` 历史 |
 | 工具 | `agy`/`grok`：本地回环 MCP（`mcp_lg_*`）；`codex`：动态工具 | 原生 API 工具，无前缀 |
-| 网关本地工具 | 搜索、Spill 读取、`web_fetch` 无需模型往返 | 同上，以 0-RTT 续接步骤在同一条客户端流中自动完成 |
+| 网关本地工具 | 工具目录搜索与 Spill 读取 无需模型往返 | 同上，以 0-RTT 续接步骤在同一条客户端流中自动完成 |
 | 缓存 | 会话 KV | 隐式前缀缓存；Anthropic `cache_control` 断点自动对齐 |
 | 推理回放 | 会话内 | 工具续接时回放 Gemini thought signature 与 Anthropic 签名思考块 |
 

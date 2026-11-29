@@ -13,10 +13,6 @@ use super::spill::{
 };
 use super::{strip_billing_noise, strip_tag_blocks};
 
-/// Internal tool name used when server-side `web_fetch` (`web_fetch_20250910` / `web_fetch`)
-/// is requested on `/v1/messages` or `/v1/responses`.
-pub const INTERNAL_GATEWAY_WEB_FETCH_TOOL: &str = "__gateway_web_fetch";
-
 /// Internal tool name used when OpenAI Codex declares built-in `{"type": "local_shell"}`.
 pub const INTERNAL_CODEX_LOCAL_SHELL_TOOL: &str = "__codex_local_shell";
 
@@ -96,8 +92,6 @@ pub struct McpBridgePromptSpec<'a> {
     pub virtualized_hubs: &'a [(String, String, usize)],
     /// Whether `mcp_lg_search_client_tools` and `mcp_lg_call_client_tool` are mounted on `lg`.
     pub has_virtualized_dispatch: bool,
-    /// Whether server-managed `mcp_lg_gateway_web_fetch` is mounted on `lg`.
-    pub has_gateway_web_fetch: bool,
     /// Whether gateway-local 0-RTT `mcp_lg_read_context_spill` is mounted on `lg`.
     pub has_context_spill_reader: bool,
     /// Active Code Mode orchestrator contract supplied by the selected harness tool profile.
@@ -116,7 +110,7 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
             has_update_plan,
         } => {
             out.push_str(&format!(
-                "- Codex Code Mode & Elastic I/O (`mcp_lg_{mcp_name}`): pass raw JS in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`), fan out parallel reads via `await Promise.all([tools.exec_command(...), ...])`, cache raw state in `store`/`load`, emit `<= 8 KB` via `text(...)`, call `mcp_lg_wait` on `cell_id`, and emit a concise 1-sentence progress commentary (ending with `.` / `。`, no pleasantries or filler) in the same turn right before calling `mcp_lg_*` when starting tool work, shifting phases, or reporting key findings. `tools.exec_command(...)` resolves to `{{ output, exit_code, session_id, wall_time_seconds }}` where `output` merges `stdout` + `stderr` and prepends truncation headers past `max_output_tokens`: before calling `JSON.parse(r.output)`, redirect `2>/dev/null` and emit a single JSON document (never NDJSON like `--jq '.[]'` or chained `&&` banners)."
+                "- Codex Code Mode & Elastic I/O (`mcp_lg_{mcp_name}`) is the default for workspace work: run any step that needs 2+ commands, reads, searches, or checks as ONE `mcp_lg_{mcp_name}` script (dependent calls chained in the same script) and call `mcp_lg_exec_command` only for a single command, an interactive PTY session (`mcp_lg_write_stdin`), or a long-running process you poll. Pass raw JS in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`), fan out parallel reads via `await Promise.all([tools.exec_command(...), ...])`, cache raw state in `store`/`load`, emit `<= 8 KB` via `text(...)`, call `mcp_lg_wait` on `cell_id`, and emit a concise 1-sentence progress commentary (ending with `.` / `。`, no pleasantries or filler) in the same turn right before calling `mcp_lg_*` when starting tool work, shifting phases, or reporting key findings. `tools.exec_command(...)` resolves to `{{ output, exit_code, session_id, wall_time_seconds }}` where `output` merges `stdout` + `stderr` and prepends truncation headers past `max_output_tokens`: before calling `JSON.parse(r.output)`, redirect `2>/dev/null` and emit a single JSON document (never NDJSON like `--jq '.[]'` or chained `&&` banners)."
             ));
             if has_update_plan {
                 out.push_str(&format!(
@@ -130,9 +124,22 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
             }
             out.push('\n');
         }
-        McpOrchestratorContract::ClaudeBashFirst { bash_mcp_name } => {
+        McpOrchestratorContract::ClaudeBashFirst {
+            bash_mcp_name,
+            file_tools,
+        } => {
+            let edit_tools = if file_tools.multi_edit {
+                "`mcp_lg_Edit` (or `mcp_lg_MultiEdit`)"
+            } else {
+                "`mcp_lg_Edit`"
+            };
             out.push_str(&format!(
-                "- Elastic Bash-First I/O (`mcp_lg_{bash_mcp_name}`): override default single-command habits — combine multi-file search and ranged inspection (`rg -n`, `rg --files`, `sed -n 'start,endp'`, `git status -sb`) into ONE `mcp_lg_{bash_mcp_name}` call returning `<= 8 KB` line-numbered slices; use `mcp_lg_Read` directly for images/PDFs/notebooks, single known slices, or when `Bash` requires manual approval while `Read` is pre-approved. For edits: use `mcp_lg_Edit` (or `mcp_lg_MultiEdit`) for surgical 1-3 file changes to preserve `/rewind` checkpoints and UI diffs; when write permissions are non-interactive (`acceptEdits` / `auto` / `bypassPermissions` — NEVER in `Plan Mode`, `read-only`, or manual shell approval), stream large new files or mechanical 5+-file rewrites plus verification (`git diff --stat`, tests) in a single `mcp_lg_{bash_mcp_name}` script (`python3 - <<'PY'` or `cat <<'EOF' > path`).\n"
+                "- Elastic Bash-First I/O (`mcp_lg_{bash_mcp_name}`): override default single-command habits — combine multi-file search and ranged inspection (`rg -n`, `rg --files`, `sed -n 'start,endp'`, `git status -sb`) into ONE `mcp_lg_{bash_mcp_name}` call returning `<= 8 KB` line-numbered slices; use `mcp_lg_Read` directly for images/PDFs/notebooks, single known slices, or when `Bash` requires manual approval while `Read` is pre-approved. For edits: use {edit_tools} for surgical 1-3 file changes to preserve `/rewind` checkpoints and UI diffs; when write permissions are non-interactive (`acceptEdits` / `auto` / `bypassPermissions` — NEVER in `Plan Mode`, `read-only`, or manual shell approval), stream large new files or mechanical 5+-file rewrites plus verification (`git diff --stat`, tests) in a single `mcp_lg_{bash_mcp_name}` script (`python3 - <<'PY'` or `cat <<'EOF' > path`).\n"
+            ));
+        }
+        McpOrchestratorContract::ClaudeCodeRepl { mcp_name } => {
+            out.push_str(&format!(
+                "- Claude Code Mode (`mcp_lg_{mcp_name}`) is the default for workspace work: invoke native `mcp_lg_{mcp_name}` with `{{\"code\": \"<plain JavaScript>\"}}` (no markdown fences) and run any step that needs 2+ shell commands, reads, searches, or checks as ONE script (`await Promise.all([$`cmd`.text(), view(path), ...])`, dependent calls chained in the same script, `edit(path, old, new)` / `create(path, content)` for mechanical edits), returning `<= 8 KB`. Inside the script call nested tools by their unprefixed client names (never `mcp_lg_*`); call `mcp_lg_Read` / `mcp_lg_Edit` / `mcp_lg_Write` / `mcp_lg_Bash` directly only for a single step, images/PDFs/notebooks, or edits that need `/rewind` checkpoints and UI diffs.\n"
             ));
         }
         McpOrchestratorContract::OpenCodeExecute {
@@ -181,10 +188,7 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
     tool_nonce: &str,
     spill: &mut S,
 ) -> (String, Option<String>) {
-    if mcp_spec.bridged_tools.is_empty()
-        && !mcp_spec.has_virtualized_dispatch
-        && !mcp_spec.has_gateway_web_fetch
-    {
+    if mcp_spec.bridged_tools.is_empty() && !mcp_spec.has_virtualized_dispatch {
         return build_session_system_append_with_spill_sink(
             caller_system,
             &[],
@@ -200,8 +204,15 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         Some(McpOrchestratorContract::CodexExec { mcp_name, .. }) => format!(
             "Top-level `mcp_lg_*` calls execute sequentially; batch multi-step searches and ranged reads into a SINGLE `mcp_lg_{mcp_name}` Code Mode cell (`<= 8 KB` output)."
         ),
-        Some(McpOrchestratorContract::ClaudeBashFirst { bash_mcp_name }) => format!(
-            "Top-level `mcp_lg_*` calls execute sequentially (~1.3s overhead per call); coalesce multi-file searches, ranged reads, and checks into a SINGLE compound `mcp_lg_{bash_mcp_name}` command instead of separate `Read`/`Grep`/`Glob` calls, keeping stdout <= 8 KB (~200 lines)."
+        Some(McpOrchestratorContract::ClaudeBashFirst {
+            bash_mcp_name,
+            file_tools,
+        }) => format!(
+            "Top-level `mcp_lg_*` calls execute sequentially (~1.3s overhead per call); coalesce multi-file searches, ranged reads, and checks into a SINGLE compound `mcp_lg_{bash_mcp_name}` command instead of separate {} calls, keeping stdout <= 8 KB (~200 lines).",
+            file_tools.parallel_read_list("")
+        ),
+        Some(McpOrchestratorContract::ClaudeCodeRepl { mcp_name }) => format!(
+            "Top-level `mcp_lg_*` calls execute sequentially; batch multi-step shell commands, reads, and searches inside a SINGLE `mcp_lg_{mcp_name}` Code Mode script (`Promise.all`), returning <= 8 KB."
         ),
         Some(McpOrchestratorContract::OpenCodeExecute {
             mcp_name,
@@ -321,25 +332,11 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         ));
     } else {
         header_rules.push_str(
-            "- You MAY still use built-in `search_web` if the user explicitly asks to search the live web \
-             and no client web-search tool is provided.\n",
+            "- No hosted web search was enabled for this turn; do not invoke `search_web`.\n",
         );
     }
 
-    if mcp_spec.has_gateway_web_fetch || web_cfg.enable_native_web_fetch {
-        if web_cfg.force_native_web_fetch {
-            header_rules.push_str(
-                "- MANDATORY SERVER WEB FETCH: Before answering, fetch the requested web URL by invoking \
-                 native `mcp_lg_gateway_web_fetch` (`{\"url\": \"https://...\", \"pattern\"?: \"...\"}`) directly.\n",
-            );
-        } else {
-            header_rules.push_str(
-                "- Server-managed URL fetching IS enabled: to read the full content of any `http://` or `https://` URL, \
-                 invoke native `mcp_lg_gateway_web_fetch` (`{\"url\": \"https://...\", \"pattern\"?: \"...\"}`) directly \
-                 (pass optional `\"pattern\"` to scan/filter within a page).\n",
-            );
-        }
-    }
+    append_hosted_fetch_rule(&mut header_rules, web_cfg);
 
     if mcp_spec.has_context_spill_reader {
         header_rules.push_str(
@@ -465,23 +462,16 @@ pub fn build_session_system_append_with_sink<S: TruncationSpillSink>(
         ));
     } else {
         out.push_str(
-            "- You MAY still use built-in `search_web` if the user explicitly asks to search the live web \
-             and no client web-search tool is provided.\n",
+            "- No hosted web search was enabled for this turn; do not invoke `search_web`.\n",
         );
     }
 
     let has_custom_tools = client_tools
         .iter()
         .any(|t| matches!(t.kind, CanonicalToolKind::Custom { .. }));
-    let need_xml_protocol = !client_tools.is_empty() || web_cfg.enable_native_web_fetch;
-    if need_xml_protocol {
-        append_xml_invocation_bridge_rules(
-            &mut out,
-            &open_tag,
-            &close_tag,
-            web_cfg,
-            has_custom_tools,
-        );
+    append_hosted_fetch_rule(&mut out, web_cfg);
+    if !client_tools.is_empty() {
+        append_xml_invocation_bridge_rules(&mut out, &open_tag, &close_tag, has_custom_tools);
 
         if !client_tools.is_empty() {
             out.push_str("<client_tools>\n");
@@ -523,7 +513,6 @@ fn append_xml_invocation_bridge_rules(
     out: &mut String,
     open_tag: &str,
     close_tag: &str,
-    web_cfg: WebToolBridgeConfig,
     has_custom_tools: bool,
 ) {
     out.push_str(
@@ -554,21 +543,13 @@ fn append_xml_invocation_bridge_rules(
              inside the XML block with 1-3 exact context lines per `@@` hunk, or pass `\"input\"`.)\n",
         );
     }
+}
 
-    if web_cfg.enable_native_web_fetch {
-        if web_cfg.force_native_web_fetch {
-            out.push_str(&format!(
-                "- MANDATORY SERVER WEB FETCH: Before answering, fetch the requested web URL by emitting \
-                 `{open_tag}\n{{\"name\": \"{INTERNAL_GATEWAY_WEB_FETCH_TOOL}\", \"arguments\": {{\"url\": \"https://...\", \"pattern\"?: \"...\"}}}}\n{close_tag}` \
-                 and stop; the gateway will immediately fetch the live page and deliver `<gateway_web_fetch_result>`.\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "- Server-managed URL fetching IS enabled: to read the full content of any `http://` or `https://` URL, \
-                 emit `{open_tag}\n{{\"name\": \"{INTERNAL_GATEWAY_WEB_FETCH_TOOL}\", \"arguments\": {{\"url\": \"https://...\", \"pattern\"?: \"...\"}}}}\n{close_tag}` \
-                 and stop; the gateway will fetch the URL server-side and return `<gateway_web_fetch_result>` in the same turn.\n"
-            ));
-        }
+fn append_hosted_fetch_rule(out: &mut String, config: WebToolBridgeConfig) {
+    if config.force_native_web_fetch {
+        out.push_str("- Before answering, use your provider's built-in URL reader to fetch the requested page.\n");
+    } else if config.enable_native_web_fetch {
+        out.push_str("- Use your provider's built-in URL reader when you need page content.\n");
     }
 }
 
@@ -660,13 +641,7 @@ pub fn build_session_system_append_with_spill_sink<S: TruncationSpillSink>(
         return (full, None);
     }
 
-    let base_web_cfg = WebToolBridgeConfig {
-        enable_native_web_fetch: false,
-        force_native_web_fetch: false,
-        ..web_cfg
-    };
-    let mut header =
-        build_session_system_append_with_sink(None, &[], base_web_cfg, tool_nonce, spill);
+    let mut header = build_session_system_append_with_sink(None, &[], web_cfg, tool_nonce, spill);
     if let Some(base_prefix) = header.strip_suffix("</api_gateway_bridge_rules>\n") {
         let mut bounded = String::with_capacity(MAX_SYSTEM_APPEND_BYTES);
         bounded.push_str(base_prefix);
@@ -675,13 +650,7 @@ pub fn build_session_system_append_with_spill_sink<S: TruncationSpillSink>(
         let has_custom_tools = client_tools
             .iter()
             .any(|t| matches!(t.kind, CanonicalToolKind::Custom { .. }));
-        append_xml_invocation_bridge_rules(
-            &mut bounded,
-            &open_tag,
-            &close_tag,
-            web_cfg,
-            has_custom_tools,
-        );
+        append_xml_invocation_bridge_rules(&mut bounded, &open_tag, &close_tag, has_custom_tools);
 
         let close_rules = "</client_tools>\n</api_gateway_bridge_rules>\n";
         let mut inline_count = 0usize;

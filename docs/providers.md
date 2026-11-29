@@ -123,10 +123,7 @@ lg provider add corp --driver anthropic --endpoint https://llm.corp.example \
 Models: HTTP providers list the models their endpoint actually serves (discovered
 at startup, after edits, and on `test`), so harness pickers stay accurate.
 
-Web search: when a harness asks for hosted web search but the provider has
-none (typical for custom endpoints), the gateway offers its own
-`gateway_web_search` tool; turn it off by marking the endpoint as supporting
-native search (dashboard → Edit → capabilities).
+Hosted web search and URL fetch run on the selected provider, never the gateway. Custom endpoints must opt in to native web tools. Restrictions the upstream cannot enforce are rejected instead of silently dropped.
 
 Useful `add` options: `--fast-model` / `--title-model` (auxiliary requests
 such as titles and classifiers), `--bin` (executable of a stdio provider),
@@ -181,7 +178,7 @@ header). Changes never affect sessions already running.
 | Process | one supervised child per session (process group / Job Object), in an isolated empty directory | none; pure-Rust HTTP/1.1, or `curl` reading its config (and the key) from stdin for HTTPS |
 | Reuse | warm session pool; only the new turn is sent | `previous_response_id` history is restored from `~/.liftgate/continuations.json` |
 | Tools | `agy`/`grok`: loopback MCP (`mcp_lg_*`); `codex`: dynamic tools | native API tools, unprefixed |
-| Gateway-local tools | search, spill reader, `web_fetch` answered without a model round-trip | same, as automatic 0-RTT continuation steps on one open client stream |
+| Gateway-local tools | tool-catalog search and spill reads answered without a model round-trip | same, as automatic 0-RTT continuation steps on one open client stream |
 | Caching | session KV | implicit prefix caching; Anthropic `cache_control` breakpoints aligned automatically |
 | Reasoning replay | in-session | Gemini thought signatures and Anthropic signed thinking replayed on tool continuations |
 

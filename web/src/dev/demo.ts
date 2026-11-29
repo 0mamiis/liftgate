@@ -35,6 +35,7 @@ import type {
   ModelPricingEntry,
   ModelUsage,
   PricingResponse,
+  ProviderModelEntry,
   ProviderTelemetrySummary,
   SessionSummary,
   SessionToolCatalog,
@@ -378,8 +379,8 @@ const drafts = {
   },
   webFetch(): Draft {
     return {
-      wire: "mcp_lg_gateway_web_fetch",
-      route: "gateway_managed",
+      wire: "web_fetch",
+      route: "provider_hosted",
       wireArgs: JSON.stringify({ url: "https://github.com/acking-you/liftgate/issues/21", max_bytes: 65536 }),
       blocks: [
         textBlock(
@@ -829,7 +830,7 @@ function buildTasks(): TaskSnapshot[] {
         output_chars: between(80, 1800),
         client_tool_calls: calls.filter((c) => c.route === "client_roundtrip" || c.client_tool_name).map((c) => c.client_tool_name ?? c.wire_tool_name),
         native_web_searches: 0,
-        native_web_fetches: calls.filter((c) => c.route === "gateway_managed").length,
+        native_web_fetches: calls.filter((c) => c.wire_tool_name === "web_fetch" && c.route === "provider_hosted").length,
         vision_offloaded_images: 0,
         zero_rtt_mcp_ops: calls.filter((c) => c.route.startsWith("zero_rtt")).length,
         spilled_tool_results: calls.filter((c) => c.output_spilled).length,
@@ -998,7 +999,6 @@ function buildCatalog(session: DemoSession): SessionToolCatalog {
       ["mcp_lg_search_client_tools", "Search the full client tool catalog by keyword. Answers locally (0-RTT)."],
       ["mcp_lg_call_client_tool", "Call any client tool by its exact name with a JSON arguments object."],
       ["mcp_lg_read_context_spill", "Page through a tool output that was spilled because it exceeded the inline limit."],
-      ["mcp_lg_gateway_web_fetch", "Fetch a public URL through the gateway's SSRF-safe fetcher."],
     ] as const) {
       const schema = JSON.stringify({ type: "object", properties: { query: { type: "string" } }, required: ["query"] });
       wire.push({ wire_name: name, role: "gateway", description, input_schema: schema, bytes: bytes(description) + bytes(schema), folded_actions: [] });
@@ -1205,7 +1205,34 @@ function buildPayload(session: DemoSession, turn: number, taskId: string): FullC
     assistant_reasoning: "需要先看遥测存储的结构，再决定工具调用记录放在哪一层。环形缓冲要同时限制条数和总字节数。",
     assistant_output: "已完成这一步，接下来继续校验编译并补充测试。\n\n- 新增 `tool_calls.rs`，实现有界环形缓冲\n- `telemetry.rs` 接入淘汰逻辑\n- 下一步：补上 `/api/telemetry/tool-calls` 路由",
     rewrites,
+    forwarded_tools: catalog.wire_tools.map((w) => {
+      const serves = catalog.tools.filter((t) => t.wire_name === w.wire_name).map((t) => t.client_name);
+      for (const folded of w.folded_actions) if (!serves.includes(folded)) serves.push(folded);
+      return { name: w.wire_name, role: w.role, description: w.description, input_schema: w.input_schema, bytes: w.bytes, serves };
+    }),
+    injected_system: session.passthrough
+      ? []
+      : [
+          {
+            kind: "web_tools",
+            text: "<web_tools>\n- For web search use your built-in web search (it can also open a page by URL); do not answer web questions from memory.\n</web_tools>",
+            bytes: 132,
+          },
+        ],
   };
+}
+
+/** Built-in models of a demo provider; `edited` applies one user override to show the limits editor. */
+function demoModelCatalog(defaultModel: string, edited: boolean): ProviderModelEntry[] {
+  const base: ProviderModelEntry[] = [
+    { id: defaultModel, display_name: defaultModel, context_window_tokens: 1_000_000, auto_compact_token_limit: 850_000, harness_context_window_tokens: 500_000, harness_auto_compact_token_limit: 425_000 },
+    { id: `${defaultModel}-mini`, display_name: `${defaultModel} mini`, context_window_tokens: 400_000, auto_compact_token_limit: 340_000 },
+    { id: `${defaultModel}-long`, display_name: `${defaultModel} long`, context_window_tokens: 2_000_000, auto_compact_token_limit: 1_700_000, harness_context_window_tokens: 500_000, harness_auto_compact_token_limit: 425_000 },
+  ];
+  if (!edited) return base;
+  return base.map((m, idx) =>
+    idx === 1 ? { ...m, context_window_tokens: 272_000, auto_compact_token_limit: 230_000, harness_context_window_tokens: 256_000 } : m,
+  );
 }
 
 /* ---------- client ---------- */
@@ -1481,6 +1508,7 @@ export function createDemoClient(): GatewayClient {
   const contextSummary: ContextCaptureSummary = {
     revision: 1,
     enabled: true,
+    capture_failures: true,
     max_records: 200,
     max_total_bytes: 512 * 1024 * 1024,
     stored_records: 0,
@@ -1512,6 +1540,45 @@ export function createDemoClient(): GatewayClient {
         rewrite_count: session ? buildPayload(session, turn, task.task_id).rewrites?.length : 0,
       };
     });
+  // One failed turn, so the failure filter, error note and tool-call tab have something to show.
+  const failedDemo = contextRecords[1];
+  if (failedDemo) {
+    failedDemo.error =
+      "upstream provider kiro returned HTTP 500: stream ended without a terminal event after tool call `exec`";
+    failedDemo.output_tokens = 0;
+  }
+  // One completed turn that carried errored tool results.
+  const toolErrorDemo = contextRecords[3];
+  if (toolErrorDemo) toolErrorDemo.tool_error_count = 2;
+  // One request lg could not parse: no messages or tools, only the body it received.
+  // `input` must be a string or an item array; an object fails to parse.
+  const rawDemoBody = JSON.stringify({
+    model: "gpt-5.5",
+    stream: true,
+    input: { role: "user", content: "Summarize the open PR." },
+  });
+  const firstRecord = contextRecords[0];
+  if (firstRecord) {
+    contextRecords.splice(2, 0, {
+      task_id: "resp_demo_unparsed",
+      recorded_at_unix_ms: firstRecord.recorded_at_unix_ms - 90_000,
+      provider_id: "unresolved",
+      session_id: null,
+      harness_profile: null,
+      resolved_model: "gpt-5.5",
+      session_turn_index: 0,
+      cache_hit_rate_bps: null,
+      total_prompt_tokens: 0,
+      output_tokens: 0,
+      message_count: 0,
+      delta_message_count: 0,
+      payload_bytes: rawDemoBody.length + 400,
+      prompt_preview: "",
+      error:
+        "invalid HTTP request body: malformed JSON request body: data did not match any variant of untagged enum ResponseInput at line 1 column 92",
+      raw_request_bytes: rawDemoBody.length,
+    });
+  }
   const refreshContextSummary = (): void => {
     contextSummary.stored_records = contextRecords.length;
     contextSummary.stored_bytes = contextRecords.reduce((sum, r) => sum + r.payload_bytes, 0);
@@ -2101,7 +2168,8 @@ export function createDemoClient(): GatewayClient {
         builtin: ["agy", "openai", "anthropic", "gemini", "codex-app-server", "grok-acp"].includes(p.id),
         has_stored_key: p.auth_source === "stored:vault",
         status: p.status ?? null,
-        catalog: [{ id: p.default_model, display_name: p.default_model, context_window_tokens: 1_000_000, auto_compact_token_limit: 850_000 }],
+        catalog: demoModelCatalog(p.default_model, true),
+        default_catalog: demoModelCatalog(p.default_model, false),
       });
     },
     providerTemplates() {
@@ -2201,12 +2269,43 @@ export function createDemoClient(): GatewayClient {
     contextCaptures: (): Promise<ContextCapturesResponse> => wait({ summary: { ...contextSummary }, records: contextRecords }),
     contextCaptureDetail(taskId: string): Promise<ContextCaptureDetailResponse> {
       const record = contextRecords.find((r) => r.task_id === taskId);
+      if (record?.raw_request_bytes != null) {
+        return wait(
+          {
+            record,
+            payload: {
+              task_id: record.task_id,
+              recorded_at_unix_ms: record.recorded_at_unix_ms,
+              outbound_acp_prompt_blocks: [],
+              messages: [],
+              client_tools: [],
+              assistant_output_preview: "",
+              payload_truncated: false,
+              error: record.error,
+              raw_request: rawDemoBody,
+            },
+          },
+          200,
+        );
+      }
       const session = sessionOf(record?.session_id ?? null);
       if (!record || !session) return Promise.reject(new ApiError(404, "capture not found"));
-      return wait({ record, payload: buildPayload(session, record.session_turn_index, taskId) }, 200);
+      const payload = buildPayload(session, record.session_turn_index, taskId);
+      const toolErrors = record.tool_error_count ?? 0;
+      if (record.error || toolErrors > 0) {
+        if (record.error) payload.error = record.error;
+        // Failed turns mark their last call errored; tool-error turns mark as many as they report.
+        const errored = record.error ? 1 : toolErrors;
+        payload.tool_calls = [...details.values()]
+          .filter((d) => d.session_id === record.session_id)
+          .slice(-Math.max(3, errored))
+          .map((d, idx, arr) => (idx >= arr.length - errored ? { ...d, status: "error" as const } : d));
+      }
+      return wait({ record, payload }, 200);
     },
     updateContextCapture(update: ContextCaptureConfigUpdate): Promise<ContextCaptureSummary> {
       if (update.enabled !== undefined) contextSummary.enabled = update.enabled;
+      if (update.capture_failures !== undefined) contextSummary.capture_failures = update.capture_failures;
       if (update.max_records !== undefined) contextSummary.max_records = update.max_records;
       if (update.max_total_mib !== undefined) contextSummary.max_total_bytes = update.max_total_mib * 1024 * 1024;
       contextRecords = contextRecords.slice(0, contextSummary.max_records);

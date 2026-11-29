@@ -16,9 +16,8 @@ pub mod resolve;
 pub mod yaml_edit;
 
 use liftgate_types::{
-    acp::AvailableModel,
-    config::ModelId,
-    model::{GEMINI_DEFAULT_WINDOW, select_fastest_gemini_model},
+    acp::AvailableModel, config::ModelId, model::select_fastest_gemini_model,
+    provider::harness_context_limits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,29 +26,51 @@ pub use fs_util::{extract_url_host, merge_endpoint_no_proxy, merge_loopback_no_p
 pub use resolve::ResolvedCommand;
 
 /// Model metadata discovered from `/v1/models` on a running Liftgate daemon.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DiscoveredModel {
     pub id: String,
     #[serde(default)]
     pub display_name: String,
+    /// Provider's public context window.
     #[serde(default)]
     pub context_window: u64,
     #[serde(default)]
     pub auto_compact_token_limit: u64,
+    /// Harness-facing window (1M+ models default to 500K); `0` on servers that predate it.
+    #[serde(default)]
+    pub harness_context_window: u64,
+    #[serde(default)]
+    pub harness_auto_compact_token_limit: u64,
 }
 
 impl DiscoveredModel {
-    /// Uses the live gateway's complete context policy, or a conservative fallback for old servers.
+    /// `(context_window, auto_compact_token_limit)` a launched harness should declare: the
+    /// gateway's harness limits, else the public limits with the 1M+ -> 500K harness default,
+    /// else a conservative per-model fallback for servers that report nothing usable.
     #[must_use]
     pub fn context_limits(&self) -> (u64, u64) {
-        if self.auto_compact_token_limit >= 100_000
-            && self.auto_compact_token_limit <= self.context_window
-            && self.context_window <= GEMINI_DEFAULT_WINDOW
-        {
-            (self.context_window, self.auto_compact_token_limit)
-        } else {
-            liftgate_types::model::context_limits(&self.id)
+        let valid = |window: u64, compact: u64| window > 0 && compact > 0 && compact <= window;
+        if valid(
+            self.harness_context_window,
+            self.harness_auto_compact_token_limit,
+        ) {
+            return (
+                self.harness_context_window,
+                self.harness_auto_compact_token_limit,
+            );
         }
+        if self.context_window > 0
+            && (self.auto_compact_token_limit == 0
+                || valid(self.context_window, self.auto_compact_token_limit))
+        {
+            return harness_context_limits(
+                self.context_window,
+                self.auto_compact_token_limit,
+                None,
+                None,
+            );
+        }
+        liftgate_types::model::context_limits(&self.id)
     }
 
     #[must_use]

@@ -102,25 +102,6 @@ pub fn freeform_custom_input_schema() -> Value {
     })
 }
 
-/// Input JSON Schema for the gateway-managed server-side `gateway_web_fetch` MCP tool.
-#[must_use]
-pub fn gateway_web_fetch_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "url": {
-                "type": "string",
-                "description": "Full http:// or https:// URL to fetch server-side."
-            },
-            "pattern": {
-                "type": "string",
-                "description": "Optional case-insensitive substring or keyword to scan for within the fetched page (hosted `find_in_page`)."
-            }
-        },
-        "required": ["url"]
-    })
-}
-
 /// Input JSON Schema for the gateway-local 0-RTT `read_context_spill` MCP tool.
 #[must_use]
 pub fn read_context_spill_input_schema() -> Value {

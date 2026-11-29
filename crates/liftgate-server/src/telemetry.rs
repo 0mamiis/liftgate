@@ -14,7 +14,7 @@ use liftgate_types::{
     acp::{AcpPromptBlock, AcpUsage, AvailableModel, compute_cache_hit_bps},
     canonical::{
         AuxiliaryTaskKind, CanonicalMessage, CanonicalPart, CanonicalRole, CanonicalToolKind,
-        CanonicalToolSpec, ProtocolDeveloperSlot, ReasoningEffort,
+        CanonicalToolSpec, NormalizedTurnRequest, ProtocolDeveloperSlot, ReasoningEffort,
     },
     config::{
         CacheHitThresholdBps, ContextCaptureDiskMib, ContextCaptureRecordLimit, LowCacheRecordLimit,
@@ -27,10 +27,11 @@ use liftgate_types::{
     session_key::{WebToolBridgeConfig, truncate_head_tail_lines},
     telemetry::{
         AutoUpdateTelemetrySummary, CacheTelemetrySummary, CapturedAcpPromptBlock,
-        CapturedFullMessage, CapturedFullPart, CapturedMessageSummary, CapturedToolSpec,
-        ContextCaptureDetailResponse, ContextCaptureRecord, ContextCaptureSummary,
-        ContextCapturesResponse, ContextRewrite, ContextRewriteKind, ContextSegment,
-        ContextSegmentKey, ElasticIoTelemetry, FullContextPayload, GatewayMetricsSummary,
+        CapturedForwardedTool, CapturedFullMessage, CapturedFullPart, CapturedInjectedBlock,
+        CapturedMessageSummary, CapturedToolSpec, ContextCaptureDetailResponse,
+        ContextCaptureRecord, ContextCaptureSummary, ContextCapturesResponse, ContextRewrite,
+        ContextRewriteKind, ContextSegment, ContextSegmentKey, ElasticIoTelemetry,
+        ForwardedToolKind, FullContextPayload, GatewayMetricsSummary, InjectedBlockKind,
         LowCacheDiagnosticCause, LowCacheFullRequestPayload, LowCacheHitReason, LowCacheHitRecord,
         LowCacheHitsResponse, LowCachePayloadDetailResponse, LowCacheRequestCapture,
         LowCacheRequestMetrics, LowCacheRoutingStrategy, TaskPhase, TaskProtocol, TaskSnapshot,
@@ -44,11 +45,12 @@ use uuid::Uuid;
 
 use crate::context_capture::{
     CaptureCommit, CaptureTicket, ContextCaptureConfig, ContextCaptureIoError, ContextCaptureStore,
-    encode_payload, payload_file_name, read_payload,
+    ContextCaptureUpdate, encode_payload, payload_file_name, read_payload,
 };
 use crate::provider_runtime::ProviderRuntimeRegistry;
 use crate::tool_calls::{
     ToolCallLimits, ToolCallOutcome, ToolCallStart, ToolCallStore, ToolCallTaskContext,
+    TurnCallSelection,
 };
 use crate::usage_ledger::{PreparedLedger, PriceBook, PriceUpdate, UsageLedger};
 
@@ -91,6 +93,21 @@ const CONTEXT_REWRITE_BUDGET: PayloadBudget = PayloadBudget {
     per_image: 0,
     images_total: 0,
 };
+/// Bounds for forwarded tool definitions and injected system blocks kept per capture.
+const CONTEXT_STRUCTURE_BUDGET: PayloadBudget = PayloadBudget {
+    per_part: 256 * 1024,
+    total: 4 * 1024 * 1024,
+    per_image: 0,
+    images_total: 0,
+};
+/// Error text kept in a failed turn's capture payload, and its preview on the index row.
+const MAX_CAPTURED_ERROR_BYTES: usize = 16 * 1024;
+const MAX_CAPTURED_ERROR_PREVIEW_CHARS: usize = 240;
+/// Request body kept verbatim when the gateway could not parse or normalize it.
+const MAX_CAPTURED_RAW_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// Tool-call details attached to a failed turn's capture.
+const MAX_FAILURE_TOOL_CALLS: usize = 64;
+const MAX_FAILURE_TOOL_CALL_BYTES: usize = 4 * 1024 * 1024;
 /// Reasoning / output text retained per turn for full-context capture.
 const MAX_CAPTURED_TURN_TEXT_BYTES: usize = 1024 * 1024;
 /// Sessions whose latest context composition is kept for the tool catalog view.
@@ -102,6 +119,7 @@ const _: () = assert!(
     LOW_CACHE_PAYLOAD_BUDGET.per_part <= LOW_CACHE_PAYLOAD_BUDGET.total
         && CONTEXT_CAPTURE_PAYLOAD_BUDGET.per_part <= CONTEXT_CAPTURE_PAYLOAD_BUDGET.total
         && CONTEXT_REWRITE_BUDGET.per_part <= CONTEXT_REWRITE_BUDGET.total
+        && CONTEXT_STRUCTURE_BUDGET.per_part <= CONTEXT_STRUCTURE_BUDGET.total
         && LOW_CACHE_PAYLOAD_BUDGET.per_image <= LOW_CACHE_PAYLOAD_BUDGET.images_total
         && CONTEXT_CAPTURE_PAYLOAD_BUDGET.per_image <= CONTEXT_CAPTURE_PAYLOAD_BUDGET.images_total,
     "a single payload part must fit inside its payload budget"
@@ -195,7 +213,39 @@ pub struct TurnCompletionDiagnostics<'a> {
     pub developer_slots: &'a [ProtocolDeveloperSlot],
 }
 
-impl TurnCompletionDiagnostics<'_> {
+impl<'a> TurnCompletionDiagnostics<'a> {
+    /// Context of a turn that failed before completing: the whole request as the harness sent
+    /// it, plus the bridge prompt the gateway appended (`acp_system_append`).
+    #[must_use]
+    pub fn for_failure(req: &'a NormalizedTurnRequest, acp_system_append: Option<&'a str>) -> Self {
+        Self {
+            routing_strategy: LowCacheRoutingStrategy::ColdNewSession,
+            delta_start_index: 0,
+            session_turn_index: 0,
+            session_idle_ms: None,
+            previous_session_context_tokens: 0,
+            model_switched: false,
+            previous_model: None,
+            previous_response_id: req.previous_response_id.as_deref(),
+            prefix_hash_hex: None,
+            base_state_hash_hex: "",
+            reasoning_effort: req.reasoning_effort,
+            web_cfg: WebToolBridgeConfig {
+                enable_native_web_search: req.enable_native_web_search,
+                force_native_web_search: req.force_native_web_search,
+                enable_native_web_fetch: req.enable_native_web_fetch,
+                force_native_web_fetch: req.force_native_web_fetch,
+            },
+            acp_system_append,
+            tools_delta_xml: None,
+            outbound_acp_blocks: &[],
+            messages: &req.messages,
+            client_tools: &req.client_tools,
+            distill_harness: req.distillation_harness(),
+            developer_slots: &req.developer_slots,
+        }
+    }
+
     fn clamped_delta_start(&self) -> usize {
         self.delta_start_index.min(self.messages.len())
     }
@@ -924,6 +974,63 @@ impl TelemetryHub {
         let _ = self.shutdown_tx.send_replace(true);
     }
 
+    /// Records a turn rejected before its driver started (unroutable provider, unknown
+    /// continuation, missing endpoint or key, unsupported dialect) as a failed task so failure
+    /// capture keeps its request. `opt_mode` is `None` when no provider was resolved.
+    pub fn record_rejected_turn(
+        self: &Arc<Self>,
+        task_id: String,
+        protocol: TaskProtocol,
+        provider_id: Option<&str>,
+        opt_mode: Option<OptimizationMode>,
+        req: &NormalizedTurnRequest,
+        error_message: String,
+    ) {
+        let guard = self.begin_task(
+            task_id,
+            protocol,
+            req.stream,
+            req.requested_model.clone().unwrap_or_default(),
+            req.auxiliary_task,
+            &req.messages,
+        );
+        if let Some(provider_id) = provider_id {
+            guard.set_provider(provider_id, opt_mode);
+        }
+        if let Some(harness) = req.detected_harness {
+            guard.set_tool_context(harness.id(), None, 0);
+        }
+        guard.fail_with_context(
+            error_message,
+            Some(TurnCompletionDiagnostics::for_failure(req, None)),
+        );
+    }
+
+    /// Records an authenticated turn whose body could not be parsed or normalized (malformed
+    /// JSON, unknown item shape, no input, unsupported image URL) as a failed task; failure
+    /// capture keeps the body verbatim, up to 8 MiB, with the error.
+    /// `provider_id` is `None` when the body failed before routing (recorded as `unresolved`).
+    pub fn record_unparsed_turn(
+        self: &Arc<Self>,
+        task_id: String,
+        protocol: TaskProtocol,
+        requested_model: Option<String>,
+        provider_id: Option<&str>,
+        raw_body: &[u8],
+        error_message: String,
+    ) {
+        let guard = self.begin_task(
+            task_id,
+            protocol,
+            false,
+            requested_model.unwrap_or_default(),
+            None,
+            &[],
+        );
+        guard.set_provider(provider_id.unwrap_or("unresolved"), None);
+        guard.fail_with_raw_request(error_message, raw_body);
+    }
+
     /// Registers a newly arrived API turn and returns an RAII `ActiveTaskGuard` that guarantees
     /// cleanup into `recent_tasks` even on SSE client disconnect, timeout, or early `?`.
     #[must_use]
@@ -987,7 +1094,9 @@ impl TelemetryHub {
             }
             guard.active_tasks.insert(task_id.clone(), snapshot);
             guard.metrics.active_requests = guard.active_tasks.len();
-            auxiliary_task.is_none() && guard.context_store.is_capturing()
+            // Failure-only capture also needs the turn's forwarded tools and output text.
+            auxiliary_task.is_none()
+                && (guard.context_store.is_capturing() || guard.context_store.captures_failures())
         };
         self.notify_change();
 
@@ -1228,17 +1337,10 @@ impl TelemetryHub {
 
     /// Updates capture settings at runtime, enforcing a smaller quota immediately and syncing
     /// `settings.json` (and this process' `daemon.json`).
-    pub fn update_context_capture(
-        &self,
-        enabled: Option<bool>,
-        max_records: Option<ContextCaptureRecordLimit>,
-        max_disk: Option<ContextCaptureDiskMib>,
-    ) -> ContextCaptureSummary {
+    pub fn update_context_capture(&self, update: ContextCaptureUpdate) -> ContextCaptureSummary {
         let (summary, evicted, prepared, dir, settings) = {
             let mut guard = self.lock_inner();
-            let evicted = guard
-                .context_store
-                .update_config(enabled, max_records, max_disk);
+            let evicted = guard.context_store.update_config(update);
             let prepared = if evicted.is_empty() {
                 None
             } else {
@@ -1255,15 +1357,27 @@ impl TelemetryHub {
         remove_capture_files(dir.as_deref(), &evicted);
         self.flush_context_index(prepared);
         if let Some(path) = self.settings_path.as_deref() {
-            let (flag, limit, quota) = settings;
+            let ContextCaptureUpdate {
+                enabled,
+                capture_failures,
+                max_records,
+                max_disk,
+            } = settings;
             sync_settings_json_fields(
                 path,
                 &[
-                    ("capture_full_context", serde_json::Value::from(flag)),
-                    ("max_context_captures", serde_json::Value::from(limit.get())),
+                    ("capture_full_context", serde_json::Value::from(enabled)),
+                    (
+                        "capture_failed_turns",
+                        serde_json::Value::from(capture_failures),
+                    ),
+                    (
+                        "max_context_captures",
+                        serde_json::Value::from(max_records.map(ContextCaptureRecordLimit::get)),
+                    ),
                     (
                         "max_context_capture_mib",
-                        serde_json::Value::from(quota.get()),
+                        serde_json::Value::from(max_disk.map(ContextCaptureDiskMib::get)),
                     ),
                 ],
             );
@@ -1765,6 +1879,9 @@ struct TurnTextCapture {
     output_truncated: bool,
     tool_result_rewrites: Vec<PendingToolResultRewrite>,
     tool_result_rewrite_bytes: usize,
+    forwarded_tools: Vec<CapturedForwardedTool>,
+    injected_system: Vec<CapturedInjectedBlock>,
+    structure_truncated: bool,
 }
 
 /// A client tool result the gateway changed before handing it back to the model.
@@ -1783,6 +1900,50 @@ struct PendingToolResultRewrite {
 }
 
 /// Head/tail bounds `raw` within both the per-part and remaining turn rewrite budgets.
+/// Names the origin of a gateway-injected system block from its leading tag.
+fn classify_injected_block(text: &str) -> InjectedBlockKind {
+    let head = text.trim_start();
+    if head.starts_with("<web_tools>") {
+        InjectedBlockKind::WebTools
+    } else if head.starts_with("<caller_tool_aliases>") {
+        InjectedBlockKind::ToolAliases
+    } else {
+        InjectedBlockKind::BridgeRules
+    }
+}
+
+/// Converts a described `lg` catalog into captured upstream tool definitions, keeping `tools/list` order.
+#[must_use]
+pub fn forwarded_tools_from_description(
+    desc: &liftgate_tool_virtualizer::CatalogDescription,
+) -> Vec<CapturedForwardedTool> {
+    desc.wire_tools
+        .iter()
+        .map(|wire| {
+            let mut serves: Vec<String> = desc
+                .tools
+                .iter()
+                .filter(|t| t.wire_name.as_deref() == Some(wire.wire_name.as_str()))
+                .map(|t| t.client_name.clone())
+                .collect();
+            for folded in &wire.folded_actions {
+                if !serves.contains(folded) {
+                    serves.push(folded.clone());
+                }
+            }
+            CapturedForwardedTool {
+                name: wire.wire_name.clone(),
+                role: wire.role,
+                kind: ForwardedToolKind::Function,
+                description: wire.description.clone(),
+                input_schema: wire.input_schema.clone(),
+                bytes: wire.bytes,
+                serves,
+            }
+        })
+        .collect()
+}
+
 fn bound_rewrite_text(raw: &str, used_bytes: &mut usize, truncated: &mut bool) -> String {
     let remaining = CONTEXT_REWRITE_BUDGET.total.saturating_sub(*used_bytes);
     let cap = remaining.min(CONTEXT_REWRITE_BUDGET.per_part);
@@ -1965,6 +2126,10 @@ impl ActiveTaskGuard {
 
     /// Tags this turn with its resolved upstream provider ID and optimization mode.
     pub fn set_provider_and_optimization(&self, provider_id: &str, opt_mode: OptimizationMode) {
+        self.set_provider(provider_id, Some(opt_mode));
+    }
+
+    fn set_provider(&self, provider_id: &str, opt_mode: Option<OptimizationMode>) {
         {
             let mut ctx = self.lock_tool_ctx();
             provider_id.clone_into(&mut ctx.provider_id);
@@ -1973,7 +2138,7 @@ impl ActiveTaskGuard {
             let mut guard = self.hub.lock_inner();
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
                 provider_id.clone_into(&mut task.provider_id);
-                task.optimization_mode = Some(opt_mode);
+                task.optimization_mode = opt_mode;
             }
         }
         self.hub.notify_change();
@@ -1985,6 +2150,48 @@ impl ActiveTaskGuard {
             Ok(mut g) => *g = Some(summary),
             Err(p) => *p.into_inner() = Some(summary),
         }
+    }
+
+    /// `true` when this turn keeps a full-context capture; callers skip building capture-only data otherwise.
+    #[must_use]
+    pub const fn captures_context(&self) -> bool {
+        self.text_capture.is_some()
+    }
+
+    /// Keeps the tool definitions sent upstream and the system blocks the gateway injected.
+    pub fn record_forwarded_context(&self, tools: Vec<CapturedForwardedTool>, injected: &[String]) {
+        let Some(capture) = self.text_capture.as_ref() else {
+            return;
+        };
+        let per_part = CONTEXT_STRUCTURE_BUDGET.per_part;
+        let mut remaining = CONTEXT_STRUCTURE_BUDGET.total;
+        let mut truncated = false;
+        let injected_system = injected
+            .iter()
+            .map(|text| CapturedInjectedBlock {
+                kind: classify_injected_block(text),
+                bytes: text.len(),
+                text: bound_part_string(text, &mut remaining, per_part, &mut truncated),
+            })
+            .collect();
+        let forwarded_tools = tools
+            .into_iter()
+            .map(|mut tool| {
+                tool.description = tool
+                    .description
+                    .map(|d| bound_part_string(&d, &mut remaining, per_part, &mut truncated));
+                tool.input_schema =
+                    bound_part_string(&tool.input_schema, &mut remaining, per_part, &mut truncated);
+                tool
+            })
+            .collect();
+        let mut buf = match capture.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        buf.forwarded_tools = forwarded_tools;
+        buf.injected_system = injected_system;
+        buf.structure_truncated = truncated;
     }
 
     pub fn bind_session(&self, session_id: &str, reused: bool, resolved_model: &str) {
@@ -2430,8 +2637,13 @@ impl ActiveTaskGuard {
             .as_ref()
             .zip(measure.as_ref())
             .map(|(d, m)| message_context_segments(m, d.tools_delta_xml.map_or(0, str::len)));
-        let full_context_capture =
-            self.build_full_context_capture(diagnostics.as_ref(), measure.as_ref(), usage, now_ms);
+        let full_context_capture = self.build_full_context_capture(
+            diagnostics.as_ref(),
+            measure.as_ref(),
+            usage,
+            now_ms,
+            None,
+        );
 
         let (capture_settings, task_snapshot_preview) = {
             let guard = match self.hub.inner.lock() {
@@ -2719,24 +2931,41 @@ impl ActiveTaskGuard {
         self.hub.notify_change();
     }
 
-    /// Materializes the full-context capture of a completed turn while its borrowed state is
-    /// still alive; `None` unless capture was enabled when the turn began.
+    /// Materializes the full-context capture of a finished turn while its borrowed state is
+    /// still alive. Completed turns (`error == None`) are captured only while full capture is on;
+    /// failed turns also while failure capture is on, together with their tool calls.
     fn build_full_context_capture(
         &self,
         diagnostics: Option<&TurnCompletionDiagnostics<'_>>,
         measure: Option<&MessageMeasure>,
         usage: AcpUsage,
         now_ms: u64,
+        error: Option<&str>,
     ) -> Option<PendingContextCapture> {
         let capture = self.text_capture.as_ref()?;
         let diag = diagnostics?;
+        let selection = TurnCallSelection::new(&self.task_id, diag.messages);
         let (
             slot,
             ticket,
             (provider_id, opt_mode, session_id, resolved_model, prompt_preview, output_preview),
+            tool_calls,
+            tool_errors,
         ) = {
             let mut guard = self.hub.lock_inner();
-            if !guard.context_store.is_capturing() {
+            // A turn that completes while carrying errored tool calls (results answered with an
+            // error, preflight rejections) is kept like a failed turn.
+            let tool_errors = if guard.context_store.captures_failures() {
+                guard.tool_calls.error_count_for_task(&selection)
+            } else {
+                0
+            };
+            let wanted = if error.is_some() {
+                guard.context_store.captures_failures()
+            } else {
+                guard.context_store.is_capturing() || tool_errors > 0
+            };
+            if !wanted {
                 return None;
             }
             let task = guard.active_tasks.get(&self.task_id)?;
@@ -2758,9 +2987,25 @@ impl ActiveTaskGuard {
                 );
                 return None;
             };
+            let tool_calls = if error.is_some() || tool_errors > 0 {
+                guard.tool_calls.details_for_task(
+                    &selection,
+                    MAX_FAILURE_TOOL_CALLS,
+                    MAX_FAILURE_TOOL_CALL_BYTES,
+                )
+            } else {
+                (Vec::new(), false)
+            };
             // Reserved now, in completion order; the blocking writer may finish later.
-            (slot, guard.context_store.reserve(), fields)
+            (
+                slot,
+                guard.context_store.reserve(),
+                fields,
+                tool_calls,
+                tool_errors,
+            )
         };
+        let (tool_calls, tool_calls_truncated) = tool_calls;
         let TurnTextCapture {
             reasoning,
             output,
@@ -2768,6 +3013,9 @@ impl ActiveTaskGuard {
             output_truncated,
             tool_result_rewrites,
             tool_result_rewrite_bytes: _,
+            forwarded_tools,
+            injected_system,
+            structure_truncated,
         } = {
             let mut buf = match capture.lock() {
                 Ok(g) => g,
@@ -2800,6 +3048,9 @@ impl ActiveTaskGuard {
             payload_bytes: 0,
             prompt_preview,
             rewrite_count: None,
+            error: error.map(|e| truncate_chars(e.trim(), MAX_CAPTURED_ERROR_PREVIEW_CHARS)),
+            tool_error_count: (tool_errors > 0).then_some(tool_errors),
+            raw_request_bytes: None,
         };
         let (rewrites, rewrites_truncated) = collect_context_rewrites(diag, tool_result_rewrites);
         record.rewrite_count = Some(rewrites.len());
@@ -2815,10 +3066,18 @@ impl ActiveTaskGuard {
             assistant_reasoning_truncated: reasoning_truncated,
             assistant_output_truncated: output_truncated,
             rewrites,
+            forwarded_tools,
+            injected_system,
+            error: error.map(|e| capped_error(e, MAX_CAPTURED_ERROR_BYTES)),
+            tool_calls,
+            raw_request: None,
         };
         // One indicator for "this capture is incomplete", wherever the cut happened.
-        payload.request.payload_truncated |=
-            reasoning_truncated || output_truncated || rewrites_truncated;
+        payload.request.payload_truncated |= reasoning_truncated
+            || output_truncated
+            || rewrites_truncated
+            || structure_truncated
+            || tool_calls_truncated;
         Some(PendingContextCapture {
             slot,
             ticket,
@@ -2827,9 +3086,117 @@ impl ActiveTaskGuard {
         })
     }
 
-    pub fn fail(mut self, error_message: String) {
-        self.armed = false;
+    /// Marks the turn failed and, when failure capture is on, persists its request context, the
+    /// error and the tool calls involved so the failing exchange can be inspected later.
+    pub fn fail_with_context(
+        self,
+        error_message: String,
+        diagnostics: Option<TurnCompletionDiagnostics<'_>>,
+    ) {
         let now_ms = unix_timestamp_ms();
+        let failure_capture = diagnostics.as_ref().and_then(|diag| {
+            let measure = measure_messages(diag.messages, diag.delta_start_index);
+            self.build_full_context_capture(
+                Some(diag),
+                Some(&measure),
+                AcpUsage::default(),
+                now_ms,
+                Some(&error_message),
+            )
+        });
+        self.finish_failed(error_message, now_ms, failure_capture);
+    }
+
+    /// Marks the turn failed and, when failure capture is on, keeps the request body the
+    /// gateway could not parse or normalize (bounded) with the error.
+    pub fn fail_with_raw_request(self, error_message: String, raw_body: &[u8]) {
+        let now_ms = unix_timestamp_ms();
+        let capture = self.build_raw_request_capture(raw_body, now_ms, &error_message);
+        self.finish_failed(error_message, now_ms, capture);
+    }
+
+    /// Capture of a turn that never became a normalized request: no messages or tools, only the
+    /// received body and the error.
+    fn build_raw_request_capture(
+        &self,
+        raw_body: &[u8],
+        now_ms: u64,
+        error: &str,
+    ) -> Option<PendingContextCapture> {
+        let (slot, ticket, (provider_id, opt_mode, resolved_model)) = {
+            let mut guard = self.hub.lock_inner();
+            if !guard.context_store.captures_failures() {
+                return None;
+            }
+            let task = guard.active_tasks.get(&self.task_id)?;
+            let fields = (
+                task.provider_id.clone(),
+                task.optimization_mode,
+                task.resolved_model.clone(),
+            );
+            let Ok(slot) = Arc::clone(&self.hub.context_write_slots).try_acquire_owned() else {
+                guard.context_store.note_skipped();
+                tracing::warn!(
+                    task_id = %self.task_id,
+                    "skipping raw request capture: earlier captures are still being written"
+                );
+                return None;
+            };
+            (slot, guard.context_store.reserve(), fields)
+        };
+        let (raw_request, raw_truncated) =
+            bounded_body_text(raw_body, MAX_CAPTURED_RAW_REQUEST_BYTES);
+        let record = ContextCaptureRecord {
+            task_id: self.task_id.clone(),
+            recorded_at_unix_ms: now_ms,
+            provider_id,
+            optimization_mode: opt_mode,
+            session_id: None,
+            harness_profile: None,
+            resolved_model,
+            session_turn_index: 0,
+            cache_hit_rate_bps: None,
+            total_prompt_tokens: 0,
+            output_tokens: 0,
+            message_count: 0,
+            delta_message_count: 0,
+            payload_bytes: 0,
+            prompt_preview: String::new(),
+            rewrite_count: None,
+            error: Some(truncate_chars(
+                error.trim(),
+                MAX_CAPTURED_ERROR_PREVIEW_CHARS,
+            )),
+            tool_error_count: None,
+            raw_request_bytes: Some(u64::try_from(raw_body.len()).unwrap_or(u64::MAX)),
+        };
+        let payload = FullContextPayload {
+            request: LowCacheFullRequestPayload {
+                task_id: self.task_id.clone(),
+                recorded_at_unix_ms: now_ms,
+                payload_truncated: raw_truncated,
+                ..LowCacheFullRequestPayload::default()
+            },
+            error: Some(capped_error(error, MAX_CAPTURED_ERROR_BYTES)),
+            raw_request: Some(raw_request),
+            ..FullContextPayload::default()
+        };
+        Some(PendingContextCapture {
+            slot,
+            ticket,
+            record,
+            payload,
+        })
+    }
+
+    /// Moves the task to `recent_tasks` as failed and persists `capture`, if any.
+    fn finish_failed(
+        mut self,
+        error_message: String,
+        now_ms: u64,
+        capture: Option<PendingContextCapture>,
+    ) {
+        self.armed = false;
         {
             let mut guard = match self.hub.inner.lock() {
                 Ok(g) => g,
@@ -2844,6 +3211,9 @@ impl ActiveTaskGuard {
             }
             guard.metrics.active_requests = guard.active_tasks.len();
             guard.metrics.failed_requests += 1;
+        }
+        if let Some(capture) = capture {
+            self.hub.persist_context_capture(capture);
         }
         self.hub.notify_change();
     }
@@ -2902,6 +3272,44 @@ fn extract_last_user_preview(messages: &[CanonicalMessage]) -> String {
         }
     }
     String::new()
+}
+
+/// `error` cut to `max_bytes` on a char boundary, marked with `…` when cut.
+fn capped_error(error: &str, max_bytes: usize) -> String {
+    if error.len() <= max_bytes {
+        return error.to_owned();
+    }
+    let end = error.floor_char_boundary(max_bytes);
+    let mut out = error.get(..end).unwrap_or_default().to_owned();
+    out.push('…');
+    out
+}
+
+/// UTF-8 preview bounded in both input and output bytes. Replacing an invalid input byte
+/// can cost three output bytes; never split a character or allocate for the expanded body.
+fn bounded_body_text(body: &[u8], max_bytes: usize) -> (String, bool) {
+    let kept = body.get(..max_bytes).unwrap_or(body);
+    let mut text = String::with_capacity(kept.len());
+    for chunk in kept.utf8_chunks() {
+        let valid = chunk.valid();
+        let remaining = max_bytes.saturating_sub(text.len());
+        if valid.len() > remaining {
+            text.push_str(
+                valid
+                    .get(..valid.floor_char_boundary(remaining))
+                    .unwrap_or_default(),
+            );
+            return (text, true);
+        }
+        text.push_str(valid);
+        if !chunk.invalid().is_empty() {
+            if max_bytes.saturating_sub(text.len()) < char::REPLACEMENT_CHARACTER.len_utf8() {
+                return (text, true);
+            }
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    (text, kept.len() < body.len())
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
@@ -3845,6 +4253,303 @@ mod tests {
             distill_harness: None,
             developer_slots: &[],
         }
+    }
+
+    #[test]
+    fn failed_turns_are_captured_with_tool_calls_while_full_capture_is_off() {
+        use liftgate_types::telemetry::ToolCallRoute;
+
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-failed-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        assert!(hub.context_capture_summary().capture_failures);
+        let messages = vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("run the tests".to_owned())],
+        }];
+
+        let ok = hub.begin_task(
+            "task_ok".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &messages,
+        );
+        ok.complete_with_diagnostics(
+            "end_turn".to_owned(),
+            AcpUsage::default(),
+            Some(capture_test_diagnostics(&messages)),
+        );
+        assert!(
+            hub.context_capture_detail("task_ok")
+                .expect("read capture")
+                .is_none()
+        );
+
+        let failed = hub.begin_task(
+            "task_failed".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &messages,
+        );
+        failed.begin_tool_call(ToolCallStart {
+            call_id: "call_exec1".to_owned(),
+            route: ToolCallRoute::ClientRoundtrip,
+            wire_tool_name: "exec".to_owned(),
+            client_tool_name: Some("exec".to_owned()),
+            is_orchestrator: true,
+            code_language: Some("js".to_owned()),
+            wire_arguments: r#"{"code":"text(1)"}"#.to_owned(),
+            client_arguments: None,
+            v4a_auto_repaired: false,
+        });
+        failed.fail_with_context(
+            "upstream returned 500".to_owned(),
+            Some(capture_test_diagnostics(&messages)),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_failed")
+            .expect("read capture")
+            .expect("failed turn captured");
+        assert_eq!(
+            detail.record.error.as_deref(),
+            Some("upstream returned 500")
+        );
+        assert_eq!(
+            detail.payload.error.as_deref(),
+            Some("upstream returned 500")
+        );
+        assert_eq!(detail.payload.request.messages.len(), 1);
+        let calls: Vec<&str> = detail
+            .payload
+            .tool_calls
+            .iter()
+            .map(|c| c.record.wire_tool_name.as_str())
+            .collect();
+        assert_eq!(calls, ["exec"]);
+        assert_eq!(hub.context_captures().records.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_turns_with_tool_errors_are_captured_while_full_capture_is_off() {
+        use liftgate_types::telemetry::ToolCallRoute;
+
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-toolerr-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let first = vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("run the tests".to_owned())],
+        }];
+        let emit = hub.begin_task(
+            "task_emit".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &first,
+        );
+        emit.begin_tool_call(ToolCallStart {
+            call_id: "call_exec1".to_owned(),
+            route: ToolCallRoute::ClientRoundtrip,
+            wire_tool_name: "exec".to_owned(),
+            client_tool_name: Some("exec".to_owned()),
+            is_orchestrator: true,
+            code_language: Some("js".to_owned()),
+            wire_arguments: r#"{"code":"text(1)"}"#.to_owned(),
+            client_arguments: None,
+            v4a_auto_repaired: false,
+        });
+        emit.complete_with_diagnostics(
+            "tool_use".to_owned(),
+            AcpUsage::default(),
+            Some(capture_test_diagnostics(&first)),
+        );
+        assert!(
+            hub.context_capture_detail("task_emit")
+                .expect("read capture")
+                .is_none()
+        );
+
+        let mut second = first.clone();
+        second.push(CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            parts: vec![CanonicalPart::Text("calling exec".to_owned())],
+        });
+        second.push(CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::ToolResult {
+                call_id: "call_exec1".to_owned(),
+                output: "ReferenceError: foo is not defined".to_owned(),
+                is_error: true,
+            }],
+        });
+        let answer = hub.begin_task(
+            "task_answer".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &second,
+        );
+        answer.complete_with_diagnostics(
+            "end_turn".to_owned(),
+            AcpUsage::default(),
+            Some(capture_test_diagnostics(&second)),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_answer")
+            .expect("read capture")
+            .expect("tool-error turn captured");
+        assert!(detail.record.error.is_none());
+        assert_eq!(detail.record.tool_error_count, Some(1));
+        let calls: Vec<&str> = detail
+            .payload
+            .tool_calls
+            .iter()
+            .map(|c| c.record.wire_tool_name.as_str())
+            .collect();
+        assert_eq!(calls, ["exec"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turns_rejected_before_the_driver_starts_are_captured() {
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-rejected-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let wire: liftgate_types::openai::CreateResponseRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "input": "continue the refactor",
+                "previous_response_id": "resp_gone"
+            }))
+            .expect("valid request");
+        let req =
+            liftgate_types::openai::normalize_responses_request(&wire).expect("normalized turn");
+        hub.record_rejected_turn(
+            "task_rejected".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            Some("kiro"),
+            Some(OptimizationMode::Optimized),
+            &req,
+            "previous response `resp_gone` not found".to_owned(),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_rejected")
+            .expect("read capture")
+            .expect("rejected turn captured");
+        assert_eq!(detail.record.provider_id, "kiro");
+        assert_eq!(
+            detail.record.error.as_deref(),
+            Some("previous response `resp_gone` not found")
+        );
+        assert_eq!(detail.payload.request.messages.len(), 1);
+        let (metrics, _, active, recent) = hub.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, 1);
+        assert!(active.is_empty());
+        assert_eq!(
+            recent.first().map(|t| (t.provider_id.as_str(), t.phase)),
+            Some(("kiro", TaskPhase::Failed))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requests_that_fail_to_parse_are_captured_with_their_raw_body() {
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-unparsed-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let body = br#"{"model":"m","input":[{"type":"mystery_item"}]}"#;
+        hub.record_unparsed_turn(
+            "task_unparsed".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            Some("m".to_owned()),
+            None,
+            body,
+            "malformed JSON request body: unknown variant `mystery_item`".to_owned(),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_unparsed")
+            .expect("read capture")
+            .expect("unparsed turn captured");
+        assert_eq!(detail.record.provider_id, "unresolved");
+        assert_eq!(
+            detail.record.raw_request_bytes,
+            u64::try_from(body.len()).ok()
+        );
+        assert!(
+            detail
+                .record
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("mystery_item"))
+        );
+        assert_eq!(
+            detail.payload.raw_request.as_deref(),
+            std::str::from_utf8(body).ok()
+        );
+        assert!(detail.payload.request.messages.is_empty());
+        assert!(!detail.payload.request.payload_truncated);
+        let (metrics, _, active, recent) = hub.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, 1);
+        assert!(active.is_empty());
+        assert_eq!(
+            recent
+                .first()
+                .map(|t| (t.provider_id.as_str(), t.requested_model.as_str(), t.phase)),
+            Some(("unresolved", "m", TaskPhase::Failed))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_request_bodies_are_bounded_and_lossy() {
+        assert_eq!(bounded_body_text(b"abcdef", 4), ("abcd".to_owned(), true));
+        assert_eq!(bounded_body_text(b"ab", 4), ("ab".to_owned(), false));
+        assert_eq!(bounded_body_text(b"\xff\xff", 4), ("�".to_owned(), true));
+        assert_eq!(bounded_body_text(b"\xff\xff", 6), ("��".to_owned(), false));
+        assert_eq!(
+            bounded_body_text("a汉".as_bytes(), 2),
+            ("a".to_owned(), true)
+        );
+        assert_eq!(bounded_body_text(b"\xff", 0), (String::new(), true));
+        assert_eq!(
+            bounded_body_text(b"a\xffb", 8),
+            ("a\u{fffd}b".to_owned(), false)
+        );
     }
 
     #[test]

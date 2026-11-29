@@ -27,10 +27,11 @@ use liftgate_types::{
         SessionNewResult, SessionUpdatePayload,
     },
     config::{AcpModeId, GatewayLimits, ModelId, SessionId},
+    provider::OptimizationMode,
     provider::{
         ApiKeySource, ProviderDriverKind, ProviderId, ProviderProfileConfig, ProviderRegistryConfig,
     },
-    telemetry::AcpProcessTelemetry,
+    telemetry::{AcpProcessTelemetry, ForwardedToolKind},
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -346,6 +347,8 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
     let addr = listener.local_addr().unwrap();
     let observed_instructions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_srv = Arc::clone(&observed_instructions);
+    let observed_tools: Arc<Mutex<Vec<Vec<Value>>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_tools_srv = Arc::clone(&observed_tools);
 
     tokio::spawn(async move {
         for _ in 0..2 {
@@ -353,6 +356,8 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
             let req = read_raw_http_body(&mut s).await;
             let instr = req["instructions"].as_str().unwrap_or("").to_owned();
             observed_srv.lock().unwrap().push(instr);
+            let tools = req["tools"].as_array().cloned().unwrap_or_default();
+            observed_tools_srv.lock().unwrap().push(tools);
             let sse = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ack\"}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":5}}}\n\n",
@@ -479,6 +484,57 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
     assert_eq!(wire.provider_id, "openai");
     assert!(wire.isomorphic_wire);
     assert!(!wire.spill_enabled);
+
+    // The captured request structure must match what the upstream actually received.
+    let sent_tools = observed_tools.lock().unwrap().clone();
+    for record in &caps.records {
+        let passthrough = record.optimization_mode == Some(OptimizationMode::Passthrough);
+        let turn = usize::from(passthrough);
+        let payload = telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        let upstream_named: Vec<&Value> = sent_tools[turn]
+            .iter()
+            .filter(|t| t.get("name").is_some())
+            .collect();
+        assert_eq!(
+            payload.forwarded_tools.len(),
+            upstream_named.len(),
+            "captured tools {:?} vs upstream {upstream_named:?}",
+            payload.forwarded_tools
+        );
+        for tool in &payload.forwarded_tools {
+            let upstream = upstream_named
+                .iter()
+                .find(|t| t["name"] == tool.name.as_str())
+                .unwrap_or_else(|| panic!("{} was captured but never sent", tool.name));
+            assert_eq!(
+                tool.kind == ForwardedToolKind::Custom,
+                upstream["type"] == "custom",
+                "{} kind",
+                tool.name
+            );
+        }
+        let exec = payload
+            .forwarded_tools
+            .iter()
+            .find(|t| t.name == "exec_command")
+            .expect("exec_command forwarded");
+        assert_eq!(exec.serves, vec!["exec_command".to_owned()]);
+        assert!(exec.input_schema.contains("\"cmd\""));
+        for block in &payload.injected_system {
+            assert!(
+                captured_instrs[turn].contains(&block.text),
+                "injected block missing from upstream instructions: {}",
+                block.text
+            );
+        }
+        if passthrough {
+            assert!(payload.injected_system.is_empty());
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -1081,6 +1137,136 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
 }
 
 #[tokio::test]
+async fn hosted_web_policy_rejections_record_one_failed_task_on_the_requested_provider() {
+    let mut config = ProviderRegistryConfig::default();
+    let mut openai =
+        ProviderProfileConfig::builtin(ProviderId::openai(), ProviderDriverKind::OpenAiResponses);
+    openai
+        .extra
+        .insert("supports_native_web_search".into(), json!(false));
+    config.upsert(openai);
+    let (app, telemetry) =
+        build_test_router(ProviderRuntimeRegistry::in_memory(config, None), None);
+    for (idx, (provider, tool, reason)) in [
+        ("openai", json!({"type":"web_search"}), "disabled"),
+        ("gemini", json!({"type":"web_search"}), "cannot require"),
+        (
+            "agy",
+            json!({"type":"web_search","external_web_access":false}),
+            "restrictions",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({"model":"test-model", "input":"Look up the requested page",
+            "tools":[tool], "tool_choice":{"type":"web_search"}});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/p/{provider}/v1/responses"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (metrics, _, active, recent) = telemetry.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, (idx + 1) as u64);
+        assert!(active.is_empty());
+        let task = recent
+            .iter()
+            .find(|t| t.provider_id == provider)
+            .expect("rejection attributed to requested provider");
+        assert_eq!(task.requested_model, "test-model");
+        let bytes = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("error response");
+        assert!(String::from_utf8_lossy(&bytes).contains(reason));
+    }
+}
+
+#[tokio::test]
+async fn requests_that_fail_to_parse_or_normalize_keep_their_raw_body() {
+    let capture_dir =
+        std::env::temp_dir().join(format!("liftgate-unparsed-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let (router, telemetry) = build_test_router(
+        ProviderRuntimeRegistry::in_memory(ProviderRegistryConfig::default(), None),
+        Some(capture_dir.clone()),
+    );
+    // Truncated JSON and an `input` object fail to parse (before routing); an input made only of
+    // unknown items and an Anthropic turn without messages fail to normalize (after routing).
+    let malformed = r#"{"model": "gpt-5.4", "input": "#.to_owned();
+    let bad_shape = json!({"model": "gpt-5.5", "input": {"role": "user"}}).to_string();
+    let unknown_item = json!({"model": "gpt-5.5", "input": [{"type": "mystery_item"}]}).to_string();
+    let empty = json!({"model": "claude-opus-5-5", "max_tokens": 16, "messages": []}).to_string();
+    let cases = [
+        ("/v1/responses", &malformed),
+        ("/v1/responses", &bad_shape),
+        ("/v1/responses", &unknown_item),
+        ("/v1/messages", &empty),
+    ];
+    for (idx, (uri, body)) in cases.iter().enumerate() {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(*uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from((*body).clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+        // Captures are written in the background with bounded write slots; wait for this one
+        // so the next request never finds the slots busy.
+        for _ in 0..50 {
+            if telemetry.context_captures().records.len() > idx {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    let listed = telemetry.context_captures();
+    assert_eq!(listed.summary.skipped_records, 0);
+    let mut kept = Vec::new();
+    for record in &listed.records {
+        assert!(record.error.is_some(), "{record:?}");
+        let payload = telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        assert!(payload.request.messages.is_empty());
+        let raw = payload.raw_request.unwrap_or_default();
+        assert_eq!(record.raw_request_bytes, u64::try_from(raw.len()).ok());
+        kept.push((
+            record.provider_id.clone(),
+            record.resolved_model.clone(),
+            raw,
+        ));
+    }
+    kept.sort();
+    assert_eq!(
+        kept,
+        vec![
+            ("agy".to_owned(), "claude-opus-5-5".to_owned(), empty),
+            ("agy".to_owned(), "gpt-5.5".to_owned(), unknown_item),
+            ("unresolved".to_owned(), String::new(), malformed),
+            ("unresolved".to_owned(), "gpt-5.5".to_owned(), bad_shape),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&capture_dir);
+}
+
+#[tokio::test]
 async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_across_continuations()
  {
     // 1. Disabled provider must be rejected on both explicit `/p/<id>` and active-provider routes
@@ -1092,8 +1278,13 @@ async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_a
     disabled_cfg.upsert(disabled_oai);
     disabled_cfg.active_provider = ProviderId::openai();
 
-    let (disabled_router, _) =
-        build_test_router(ProviderRuntimeRegistry::in_memory(disabled_cfg, None), None);
+    let capture_dir =
+        std::env::temp_dir().join(format!("liftgate-disabled-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let (disabled_router, disabled_telemetry) = build_test_router(
+        ProviderRuntimeRegistry::in_memory(disabled_cfg, None),
+        Some(capture_dir.clone()),
+    );
 
     let explicit_resp = disabled_router
         .clone()
@@ -1138,6 +1329,33 @@ async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_a
         .await
         .unwrap();
     assert_eq!(active_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Both rejected turns keep their request for later inspection.
+    for _ in 0..20 {
+        if disabled_telemetry.context_captures().records.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let rejected = disabled_telemetry.context_captures().records;
+    assert_eq!(rejected.len(), 2);
+    for record in &rejected {
+        assert_eq!(record.provider_id, "openai");
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("disabled")),
+            "{record:?}"
+        );
+        let payload = disabled_telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        assert_eq!(payload.request.messages.len(), 1);
+    }
+    let _ = std::fs::remove_dir_all(&capture_dir);
 
     // 2. Gemini `thoughtSignature` must survive both 0-RTT local continuations AND client continuations
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1416,6 +1634,238 @@ async fn gemini_anthropic_ingress_preserves_thought_signature_across_toolu_id_re
     assert!(
         turn2_body.contains("\"thoughtSignature\":\"sig_gem3_numeric_id\""),
         "Turn 2 Gemini request must restore thoughtSignature after toolu_ rewrite: {turn2_body}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_hosted_fetch_preserves_policy_and_provider_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = "https://example.invalid/manual";
+    let policy = json!({
+        "type":"web_fetch_20260318", "name":"web_fetch", "allowed_domains":["example.invalid"],
+        "max_uses":1, "max_content_tokens":500, "citations":{"enabled":true}
+    });
+    let document = json!({"type":"web_fetch_result","url":url,"retrieved_at":"2026-01-01T00:00:00Z",
+        "content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Provider document"}}});
+    let failure = json!({"type":"web_fetch_tool_result_error","error_code":"max_uses_exceeded"});
+    let wire_policy = policy.clone();
+    let results = [document.clone(), failure.clone()];
+    let provider = tokio::spawn(async move {
+        for result in results {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_body(&mut peer).await;
+            let mut tools = req["tools"].as_array().unwrap().clone();
+            assert_eq!(tools.len(), 1);
+            tools[0].as_object_mut().unwrap().remove("cache_control");
+            assert_eq!(tools[0], wire_policy);
+            assert_eq!(
+                req["tool_choice"],
+                json!({"type":"tool","name":"web_fetch"})
+            );
+            let events = [
+                json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_test","name":"web_fetch","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json!({"url":url}).to_string()}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_test","content":result}}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"message_stop"}),
+            ];
+            peer.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for event in events {
+                peer.write_all(format!("data: {event}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let registry = ProviderRuntimeRegistry::in_memory(ProviderRegistryConfig::default(), None);
+    let mut profile = ProviderProfileConfig::builtin(
+        ProviderId::anthropic(),
+        ProviderDriverKind::AnthropicMessages,
+    );
+    profile.endpoint = Some(format!("http://{addr}/v1"));
+    registry
+        .upsert_provider(profile, Some("test-key".to_owned()))
+        .unwrap();
+    let (router, _) = build_test_router(registry, None);
+    for expected in [document, failure] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/p/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model":"claude-sonnet-4-6","max_tokens":256,"tools":[policy],
+                            "tool_choice":{"type":"tool","name":"web_fetch"},
+                            "messages":[{"role":"user","content":url}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        let blocks = body["content"].as_array().unwrap();
+        let call = blocks
+            .iter()
+            .find(|b| b["type"] == "server_tool_use")
+            .unwrap();
+        let result = blocks
+            .iter()
+            .find(|b| b["type"] == "web_fetch_tool_result")
+            .unwrap();
+        assert_eq!(call["input"]["url"], url);
+        assert_eq!(result["tool_use_id"], call["id"]);
+        assert_eq!(result["content"], expected);
+        assert_eq!(body["usage"]["server_tool_use"]["web_fetch_requests"], 1);
+    }
+    provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn gemini_web_search_with_function_tools_defaults_to_native_google_search() {
+    gemini_web_search_with_function_tools(false).await;
+}
+
+#[tokio::test]
+async fn legacy_gateway_search_opt_in_does_not_replace_provider_search() {
+    gemini_web_search_with_function_tools(true).await;
+}
+
+async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
+    let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let seen_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_reqs);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = gem_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let req_json = read_raw_http_body(&mut sock).await;
+                let has_functions = req_json["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.get("functionDeclarations").is_some())
+                });
+                seen.lock().unwrap().push(req_json);
+                let mut parts = Vec::new();
+                if has_functions {
+                    parts.push(json!({"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["latest release"]},"id":"s1"}}));
+                }
+                parts.push(json!({"text":"ok"}));
+                let frame = json!({"candidates":[{"content":{"role":"model","parts":parts},
+                    "groundingMetadata":{"webSearchQueries":["latest release"]},"finishReason":"STOP"}],
+                    "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}});
+                let sse = format!("data: {frame}\n\n");
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(sse.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = ProviderRegistryConfig::default();
+    let mut gem =
+        ProviderProfileConfig::builtin(ProviderId::gemini(), ProviderDriverKind::GoogleGemini);
+    gem.endpoint = Some(format!("http://{gem_addr}"));
+    gem.auth = ApiKeySource::None;
+    gem.force_direct_proxy = true;
+    if gateway_opt_in {
+        gem.extra
+            .insert("gateway_web_search".to_owned(), Value::Bool(true));
+    }
+    cfg.upsert(gem);
+    let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
+    let (router, _) = build_test_router(registry, None);
+
+    let send = |tools: Value| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/p/gemini/v1/responses")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "gemini-3-flash-preview",
+                                "stream": false,
+                                "input": "Search the web for the latest release",
+                                "tools": tools,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+
+    // Function tools + hosted web search.
+    let first = send(json!([
+        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        {"type": "web_search"}
+    ]))
+    .await;
+    // Hosted web search alone keeps Gemini's native `googleSearch`.
+    let metadata_only = send(json!([{"type": "web_search"}])).await;
+    for body in [&first, &metadata_only] {
+        assert_eq!(
+            body["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(
+                    |i| i["type"] == "web_search_call" && i["action"]["query"] == "latest release"
+                )
+                .count(),
+            1
+        );
+    }
+    // Gemini's server-side `toolCall` (GOOGLE_SEARCH_WEB) surfaces as a hosted search item.
+    let search = first["output"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["type"] == "web_search_call"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(search["action"]["query"], "latest release", "{first}");
+
+    let reqs = seen_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let with_fns = reqs[0]["tools"].to_string();
+    assert!(with_fns.contains("\"read_file\""), "{with_fns}");
+    assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+    assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
+    assert_eq!(
+        reqs[0]["toolConfig"],
+        json!({"includeServerSideToolInvocations": true})
+    );
+    assert_eq!(
+        reqs[1]["tools"],
+        json!([{"googleSearch": {}}, {"urlContext":{}}])
     );
 }
 
@@ -1721,7 +2171,7 @@ async fn streaming_http_provider_propagates_pre_sse_401_402_and_429_status_codes
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_app_server_handles_gateway_web_fetch_locally_and_forwards_images() {
+async fn codex_app_server_uses_hosted_web_and_forwards_images() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp_dir = std::env::temp_dir().join(format!("lg-codex-img-fetch-{}", uuid::Uuid::new_v4()));
@@ -1744,6 +2194,7 @@ for raw in it:
         dyn_tools = [t["name"] for t in (msg["params"].get("dynamicTools") or [])]
         with open(log_file, "a") as f:
             f.write("DYN:" + ",".join(dyn_tools) + "\n")
+            f.write(json.dumps(msg["params"].get("config")) + "\n")
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"thread":{{"id":"thr_img"}}}}}}) + "\n")
         sys.stdout.flush()
     elif method == "turn/start":
@@ -1752,13 +2203,7 @@ for raw in it:
             f.write("INPUT:" + json.dumps(inp) + "\n")
         sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"turn":{{"id":"t_img"}}}}}}) + "\n")
         sys.stdout.flush()
-        call = {{"jsonrpc":"2.0","id":88,"method":"item/tool/call","params":{{"callId":"call_wf_1","threadId":"thr_img","turnId":"t_img","tool":"gateway_web_fetch","arguments":{{"url":"http://127.0.0.1:9/ssrf-blocked"}}}}}}
-        sys.stdout.write(json.dumps(call) + "\n")
-        sys.stdout.flush()
-        reply = json.loads(next(it))
-        with open(log_file, "a") as f:
-            f.write("WF_REPLY:" + json.dumps(reply) + "\n")
-        delta = {{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Image inspected and web fetch handled locally."}}}}
+        delta = {{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"Image inspected."}}}}
         done = {{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}
         sys.stdout.write(json.dumps(delta) + "\n" + json.dumps(done) + "\n")
         sys.stdout.flush()
@@ -1812,26 +2257,13 @@ for raw in it:
     let body_json: Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(body_json["stop_reason"], "end_turn");
-    assert!(
-        body_json["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("handled locally"),
-        "unexpected response body: {body_json}"
-    );
 
     let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(
-        logged.contains("gateway_web_fetch"),
-        "expected gateway_web_fetch in dynamicTools: {logged}"
-    );
+    assert!(!logged.contains("gateway_web_fetch"));
+    assert!(logged.contains("\"web_search\": \"live\""), "{logged}");
     assert!(
         logged.contains("data:image/png;base64,iVBORw0KGgo="),
         "expected base64 data URI image in turn/start input: {logged}"
-    );
-    assert!(
-        logged.contains("WF_REPLY:") && logged.contains("\"id\": 88"),
-        "expected in-band local reply for gateway_web_fetch: {logged}"
     );
 }
 
@@ -2888,6 +3320,15 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     .unwrap();
     profile["endpoint"] = json!("https://llm.corp.example");
     profile["auth"] = json!({ "kind": "stored" });
+    // Override the default model's limits; the detail must still report the built-in default.
+    let default_model = profile["default_model"].as_str().unwrap().to_owned();
+    profile["custom_models"] = json!([{
+        "id": default_model,
+        "display_name": default_model,
+        "context_window_tokens": 123_000,
+        "auto_compact_token_limit": 100_000,
+        "harness_context_window_tokens": 120_000
+    }]);
     let upsert = json!({ "profile": profile, "api_key": "sk-secret-corp", "create": true });
 
     // Cross-site browser write is rejected before touching state.
@@ -2938,6 +3379,29 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["has_stored_key"], true);
     assert_eq!(detail["profile"]["endpoint"], "https://llm.corp.example");
+    let window_of = |list: &Value| {
+        list.as_array()
+            .and_then(|models| models.iter().find(|m| m["id"] == default_model.as_str()))
+            .map(|m| {
+                (
+                    m["context_window_tokens"].clone(),
+                    m["harness_context_window_tokens"].clone(),
+                )
+            })
+    };
+    assert_eq!(
+        window_of(&detail["catalog"]),
+        Some((json!(123_000), json!(120_000))),
+        "catalog serves the override: {detail}"
+    );
+    let (default_window, default_harness) =
+        window_of(&detail["default_catalog"]).expect("default catalog lists the default model");
+    assert_ne!(
+        default_window,
+        json!(123_000),
+        "default catalog ignores custom_models"
+    );
+    assert_eq!(default_harness, Value::Null);
     assert!(!detail.to_string().contains("sk-secret-corp"));
 
     // `create` refuses to overwrite; enable/disable and remove round-trip.
@@ -3030,4 +3494,78 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(templates["templates"].as_array().map(Vec::len), Some(6));
+}
+
+#[tokio::test]
+async fn model_listings_report_public_windows_and_500k_harness_windows_with_overrides() {
+    let get_json = |router: axum::Router, uri: &'static str| async move {
+        let resp = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+
+    let mut cfg = ProviderRegistryConfig::default();
+    let mut gem =
+        ProviderProfileConfig::builtin(ProviderId::gemini(), ProviderDriverKind::GoogleGemini);
+    gem.auth = ApiKeySource::None;
+    // User override from the dashboard: argon keeps its public window but uses a 700K harness window.
+    let mut argon = gem
+        .effective_models()
+        .into_iter()
+        .find(|m| m.id == "gemini-4-argon")
+        .expect("curated gemini-4-argon");
+    argon.harness_context_window_tokens = Some(700_000);
+    gem.custom_models.push(argon);
+    cfg.upsert(gem);
+    let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
+    let (router, _) = build_test_router(registry, None);
+
+    let models = get_json(router.clone(), "/p/gemini/v1/models").await;
+    let card = |id: &str| {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in /v1/models"))
+            .clone()
+    };
+    let carbon = card("gemini-4-carbon");
+    assert_eq!(carbon["context_window"], 1_048_576);
+    assert_eq!(carbon["max_input_tokens"], 1_048_576);
+    assert_eq!(carbon["auto_compact_token_limit"], 890_000);
+    assert_eq!(carbon["harness_context_window"], 500_000);
+    assert_eq!(carbon["harness_auto_compact_token_limit"], 425_000);
+    assert_eq!(carbon["owned_by"], "google_gemini");
+    assert!(
+        !carbon["description"]
+            .as_str()
+            .unwrap()
+            .contains("Antigravity"),
+        "{carbon}"
+    );
+    let argon = card("gemini-4-argon");
+    assert_eq!(argon["context_window"], 1_048_576);
+    assert_eq!(argon["harness_context_window"], 700_000);
+    assert_eq!(argon["harness_auto_compact_token_limit"], 595_000);
+
+    let codex = get_json(router, "/p/gemini/v1/codex-models").await;
+    let entry = |slug: &str| {
+        codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug} in /v1/codex-models"))
+            .clone()
+    };
+    let carbon = entry("gemini-4-carbon");
+    assert_eq!(carbon["context_window"], 500_000);
+    assert_eq!(carbon["max_context_window"], 1_048_576);
+    assert_eq!(carbon["auto_compact_token_limit"], 425_000);
+    assert_eq!(entry("gemini-4-argon")["context_window"], 700_000);
 }

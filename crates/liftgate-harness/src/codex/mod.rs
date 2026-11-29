@@ -62,7 +62,8 @@ pub fn build_offline_codex_catalog_bytes_with_mode(
         if let Some(model) = discovered.iter().find(|m| m.id == entry.slug) {
             let (window, compact) = model.context_limits();
             entry.context_window = i64::try_from(window).unwrap_or(i64::MAX);
-            entry.max_context_window = entry.context_window;
+            entry.max_context_window =
+                i64::try_from(model.context_window.max(window)).unwrap_or(i64::MAX);
             entry.auto_compact_token_limit = i64::try_from(compact).unwrap_or(i64::MAX);
             entry.truncation_policy.limit = codex_truncation_limit_bytes(window);
             entry.description =

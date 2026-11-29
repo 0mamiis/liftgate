@@ -6,7 +6,7 @@
 //! stored field is clipped to a per-field cap, and the whole buffer is bounded by record count
 //! and total bytes, evicting the oldest records first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use liftgate_tool_virtualizer::strip_call_prefix;
 use liftgate_types::{
@@ -520,12 +520,8 @@ pub struct ObservedToolResult<'a> {
 /// with the image blocks that follow each result attributed to it.
 #[must_use]
 pub fn trailing_tool_results(messages: &[CanonicalMessage]) -> Vec<ObservedToolResult<'_>> {
-    let start = messages
-        .iter()
-        .rposition(|m| m.role == CanonicalRole::Assistant)
-        .map_or(0, |idx| idx.saturating_add(1));
     let mut out: Vec<ObservedToolResult<'_>> = Vec::new();
-    for msg in messages.get(start..).unwrap_or(&[]) {
+    for msg in trailing_messages(messages) {
         let mut attach_to: Option<usize> = None;
         for part in &msg.parts {
             match part {
@@ -558,6 +554,42 @@ pub fn trailing_tool_results(messages: &[CanonicalMessage]) -> Vec<ObservedToolR
         }
     }
     out
+}
+
+fn trailing_messages(messages: &[CanonicalMessage]) -> &[CanonicalMessage] {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == CanonicalRole::Assistant)
+        .map_or(0, |idx| idx.saturating_add(1));
+    messages.get(start..).unwrap_or_default()
+}
+
+/// One selector shared by the count and detail passes. Matching only needs IDs, not
+/// result text or image dimensions.
+pub(crate) struct TurnCallSelection<'a> {
+    task_key: String,
+    result_keys: HashSet<&'a str>,
+}
+
+impl<'a> TurnCallSelection<'a> {
+    pub(crate) fn new(task_id: &str, messages: &'a [CanonicalMessage]) -> Self {
+        let result_keys = trailing_messages(messages)
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                CanonicalPart::ToolResult { call_id, .. } => Some(call_key(call_id)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            task_key: capped_label(task_id),
+            result_keys,
+        }
+    }
+
+    fn matches(&self, entry: &ToolCallEntry) -> bool {
+        entry.record.task_id == self.task_key || self.result_keys.contains(entry.key.as_str())
+    }
 }
 
 struct ToolCallEntry {
@@ -720,7 +752,51 @@ impl ToolCallStore {
     #[must_use]
     pub fn detail(&self, call_id: &str) -> Option<ToolCallDetail> {
         let entry = self.entry(call_key(call_id))?;
-        Some(ToolCallDetail {
+        Some(Self::entry_detail(entry))
+    }
+
+    /// Number of errored or preflight-rejected calls among those emitted by `task_id` plus the
+    /// calls answered by `result_call_ids` (no payload copies).
+    #[must_use]
+    pub(crate) fn error_count_for_task(&self, selection: &TurnCallSelection<'_>) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.record.status,
+                    ToolCallStatus::Error | ToolCallStatus::PreflightRejected
+                ) && selection.matches(e)
+            })
+            .count()
+    }
+
+    /// Calls emitted by `task_id` plus the calls answered by `result_call_ids`, oldest first,
+    /// bounded to `max_entries` and `byte_budget` retained bytes. The flag is `true` when calls
+    /// were left out to stay within the bounds.
+    #[must_use]
+    pub(crate) fn details_for_task(
+        &self,
+        selection: &TurnCallSelection<'_>,
+        max_entries: usize,
+        byte_budget: usize,
+    ) -> (Vec<ToolCallDetail>, bool) {
+        let mut out = Vec::new();
+        let mut used = 0_usize;
+        let mut truncated = false;
+        for entry in self.entries.iter().filter(|e| selection.matches(e)) {
+            let next = used.saturating_add(entry.retained_bytes);
+            if out.len() >= max_entries || next > byte_budget {
+                truncated = true;
+                continue;
+            }
+            used = next;
+            out.push(Self::entry_detail(entry));
+        }
+        (out, truncated)
+    }
+
+    fn entry_detail(entry: &ToolCallEntry) -> ToolCallDetail {
+        ToolCallDetail {
             record: entry.record.clone(),
             wire_arguments: entry.wire_arguments.clone(),
             client_arguments: entry.client_arguments.clone(),
@@ -730,7 +806,7 @@ impl ToolCallStore {
             input_truncated: entry.input_truncated,
             output_truncated: entry.output_truncated,
             forwarded_output_truncated: entry.forwarded_output_truncated,
-        })
+        }
     }
 
     fn position_of(&self, seq: u64) -> Option<usize> {

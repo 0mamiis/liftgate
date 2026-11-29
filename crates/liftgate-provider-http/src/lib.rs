@@ -80,10 +80,24 @@ mod tests {
             let raw_req = read_full_http_request(&mut sock).await;
             assert!(raw_req.starts_with("POST /v1/responses HTTP/1.1\r\n"));
             assert!(raw_req.contains("Authorization: Bearer sk-test-oai\r\n"));
+            let (_, body) = raw_req.split_once("\r\n\r\n").unwrap();
+            let request: Value = serde_json::from_str(body).unwrap();
+            let web = request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["type"] == "web_search")
+                .unwrap();
+            assert_eq!(web["external_web_access"], false);
+            assert_eq!(
+                web["filters"],
+                json!({"allowed_domains":["example.org"],"blocked_domains":["ads.example.org"]})
+            );
 
             let sse_body = concat!(
                 "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan\"}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Checking files.\"}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"find_in_page\",\"url\":\"https://example.org/docs\",\"pattern\":\"release\"}}}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_2\",\"name\":\"exec\",\"input\":\"text(42)\"}}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":20},\"input_tokens_details\":{\"cached_tokens\":768}}}}\n\n",
@@ -125,7 +139,18 @@ mod tests {
                     custom_format: None,
                 },
             ],
-            enable_native_web_search: false,
+            enable_native_web_search: true,
+            enable_native_web_fetch: false,
+            hosted_web_policy: liftgate_types::canonical::HostedWebPolicy {
+                offline_only: true,
+                search: liftgate_types::canonical::HostedWebLimits {
+                    allowed_domains: vec!["example.org".into()],
+                    blocked_domains: vec!["ads.example.org".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: Some("sess_abc".to_owned()),
             align_cache_breakpoints: true,
@@ -146,6 +171,13 @@ mod tests {
         }
         assert!(events.contains(&NativeStreamEvent::ReasoningDelta("Plan".to_owned())));
         assert!(events.contains(&NativeStreamEvent::TextDelta("Checking files.".to_owned())));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, NativeStreamEvent::HostedWeb(
+            liftgate_provider_stateful::adapters::HostedWebActivity::Fetch {url,pattern:Some(p),..}
+        ) if url == "https://example.org/docs" && p == "release"))
+        );
         assert!(events.iter().any(|e| matches!(e, NativeStreamEvent::ToolCall { name, is_custom: false, .. } if name == "read_file")));
         assert!(events.iter().any(|e| matches!(e, NativeStreamEvent::ToolCall { name, is_custom: true, .. } if name == "exec")));
         assert!(events.iter().any(|e| matches!(
@@ -198,6 +230,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -278,6 +313,9 @@ mod tests {
                 custom_format: None,
             }],
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -343,6 +381,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -437,6 +478,9 @@ mod tests {
                 },
             ],
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -495,6 +539,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -546,6 +593,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -637,6 +687,9 @@ mod tests {
             }],
             tools: Vec::new(),
             enable_native_web_search: true,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: true,
@@ -696,6 +749,9 @@ mod tests {
             ],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: sigs,
             prompt_cache_key: None,
             align_cache_breakpoints: false,
@@ -708,6 +764,63 @@ mod tests {
         let model_part = &gem_json["contents"][1]["parts"][0];
         assert_eq!(model_part["functionCall"]["name"], "read_file");
         assert_eq!(model_part["thoughtSignature"], "sig_gemini3_opaque_xyz");
+
+        // 4. Gemini rejects non-string `enum` members (`enum: [true]` from Codex tools): keep
+        // string enums, fold `const` / `null` members, and drop the rest.
+        let mut gem_tools_in = gem_in;
+        gem_tools_in.tools = vec![NativeWireTool {
+            name: "spawn_agent".to_owned(),
+            description: None,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "boolean", "enum": [true]},
+                    "level": {"type": "integer", "enum": [1, 2]},
+                    "mode": {"const": "fast"},
+                    "kind": {"type": ["string", "null"], "enum": ["a", "b", null]},
+                    "count": {"type": ["integer", "null"], "enum": ["1", "2"]},
+                    "untyped": {"enum": [true, "x"]}
+                }
+            }),
+            is_custom_freeform: false,
+            custom_format: None,
+        }];
+        let (gem_tools_spec, _) =
+            crate::build_driver_http_request(&gem_tools_in).expect("gemini tools build");
+        let gem_tools_json: Value =
+            serde_json::from_slice(gem_tools_spec.body.as_deref().expect("body")).expect("json");
+        let props =
+            &gem_tools_json["tools"][0]["functionDeclarations"][0]["parameters"]["properties"];
+        assert_eq!(props["flag"], json!({"type": "boolean"}));
+        assert_eq!(props["level"], json!({"type": "integer"}));
+        assert_eq!(props["mode"], json!({"type": "string", "enum": ["fast"]}));
+        assert_eq!(props["kind"]["enum"], json!(["a", "b"]));
+        assert_eq!(props["kind"]["type"], "string");
+        assert_eq!(props["kind"]["nullable"], true);
+        assert_eq!(props["count"], json!({"type": "integer", "nullable": true}));
+        assert!(props["untyped"].get("enum").is_none());
+
+        // 5. Native `googleSearch` combines with function declarations only on Gemini 3+;
+        // older models keep their function tools without the built-in search.
+        let mut combo_in = gem_tools_in.clone();
+        combo_in.enable_native_web_search = true;
+        let (combo_spec, _) =
+            crate::build_driver_http_request(&combo_in).expect("gemini combo build");
+        let combo_json: Value =
+            serde_json::from_slice(combo_spec.body.as_deref().expect("body")).expect("json");
+        assert_eq!(combo_json["tools"][0], json!({"googleSearch": {}}));
+        assert!(combo_json["tools"][1]["functionDeclarations"].is_array());
+        assert_eq!(
+            combo_json["toolConfig"],
+            json!({"includeServerSideToolInvocations": true})
+        );
+        combo_in.model = "gemini-2.5-flash".to_owned();
+        let (old_spec, _) = crate::build_driver_http_request(&combo_in).expect("gemini 2.5 build");
+        let old_json: Value =
+            serde_json::from_slice(old_spec.body.as_deref().expect("body")).expect("json");
+        assert_eq!(old_json["tools"].as_array().map(Vec::len), Some(1));
+        assert!(old_json["tools"][0]["functionDeclarations"].is_array());
+        assert!(old_json.get("toolConfig").is_none());
     }
 
     #[test]
@@ -778,6 +891,9 @@ mod tests {
             ],
             tools: Vec::new(),
             enable_native_web_search: false,
+            enable_native_web_fetch: false,
+            hosted_web_policy: Default::default(),
+            forced_web_tool: None,
             thought_signatures: std::collections::HashMap::new(),
             prompt_cache_key: None,
             align_cache_breakpoints: false,

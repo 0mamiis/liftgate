@@ -283,6 +283,26 @@ pub struct AnthropicToolSpec {
     pub allowed_callers: Vec<String>,
     #[serde(default)]
     pub defer_loading: Option<bool>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AnthropicToolSpec {
+    fn into_hosted_limits(self) -> crate::canonical::HostedWebLimits {
+        let mut options = self.extra;
+        if !self.allowed_callers.is_empty() {
+            options.insert(
+                "allowed_callers".to_owned(),
+                serde_json::json!(self.allowed_callers),
+            );
+        }
+        crate::canonical::HostedWebLimits {
+            max_uses: self.max_uses,
+            allowed_domains: self.allowed_domains,
+            blocked_domains: self.blocked_domains,
+            options,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -523,26 +543,23 @@ pub fn normalize_anthropic_request_with_options(
     let mut declared_tools = Vec::new();
     let mut enable_native_web_search = false;
     let mut enable_native_web_fetch = false;
-    let mut web_fetch_max_uses = None;
-    let mut web_fetch_allowed_domains = Vec::new();
-    let mut web_fetch_blocked_domains = Vec::new();
+    let mut hosted_web_policy = crate::canonical::HostedWebPolicy::default();
 
     for tool in req.tools {
         if let Some(tt) = &tool.tool_type {
             if tt.starts_with("web_search") {
                 if !tool_choice_is_none {
                     enable_native_web_search = true;
+                    hosted_web_policy.anthropic_search_version = Some(tt.clone());
+                    hosted_web_policy.search = tool.into_hosted_limits();
                 }
                 continue;
             }
             if tt.starts_with("web_fetch") {
                 if !tool_choice_is_none {
                     enable_native_web_fetch = true;
-                    if tool.max_uses.is_some() {
-                        web_fetch_max_uses = tool.max_uses;
-                    }
-                    web_fetch_allowed_domains.extend(tool.allowed_domains);
-                    web_fetch_blocked_domains.extend(tool.blocked_domains);
+                    hosted_web_policy.anthropic_fetch_version = Some(tt.clone());
+                    hosted_web_policy.fetch = tool.into_hosted_limits();
                 }
                 continue;
             }
@@ -587,6 +604,16 @@ pub fn normalize_anthropic_request_with_options(
         .as_deref()
         .is_some_and(crate::session_key::is_compaction_instructions_prompt);
     let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
+    let (gateway_web_search_injected, gateway_web_fetch_injected) =
+        crate::canonical::missing_hosted_web_tools(
+            detected_harness,
+            &client_tools,
+            !tool_choice_is_none && auxiliary_task.is_none() && !is_compaction,
+            enable_native_web_search,
+            enable_native_web_fetch || hosted_web_policy.offline_only,
+        );
+    enable_native_web_search |= gateway_web_search_injected;
+    enable_native_web_fetch |= gateway_web_fetch_injected;
     let allow_prompt_distillation = auxiliary_task.is_none() && !is_compaction;
 
     let mut messages = conv_messages;
@@ -619,11 +646,13 @@ pub fn normalize_anthropic_request_with_options(
     }
 
     let force_native_web_search = enable_native_web_search
+        && !gateway_web_search_injected
         && (choice_tool_name == Some("web_search")
             || auxiliary_task == Some(crate::canonical::AuxiliaryTaskKind::WebSearchSubrequest)
             || (choice_type == Some("any") && client_tools.is_empty() && !enable_native_web_fetch));
 
     let force_native_web_fetch = enable_native_web_fetch
+        && !gateway_web_fetch_injected
         && (choice_tool_name == Some("web_fetch")
             || (choice_type == Some("any")
                 && client_tools.is_empty()
@@ -659,10 +688,10 @@ pub fn normalize_anthropic_request_with_options(
         enable_native_web_search,
         force_native_web_search,
         enable_native_web_fetch,
+        gateway_web_search_injected,
+        gateway_web_fetch_injected,
         force_native_web_fetch,
-        web_fetch_max_uses,
-        web_fetch_allowed_domains,
-        web_fetch_blocked_domains,
+        hosted_web_policy,
         auxiliary_task,
         previous_response_id: None,
         retain_response_history: false,

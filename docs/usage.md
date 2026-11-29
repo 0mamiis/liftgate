@@ -454,11 +454,17 @@ local check; with `--api-key <key>`, set it to `<key>`.
 > **Note on Claude Code Mode (`REPL`)**: Liftgate's `/v1/messages` adapter
 > supports `REPL` sandbox schemas, `claude-fable-*` family resolution,
 > `container` / `allowed_callers` / `caller` fields, and Auto Mode code-review
-> classifiers. However, upstream Claude Code (`v2.1.323+`) currently disables
-> client-side Code Mode whenever `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`
-> is set ([official docs](https://code.claude.com/docs/en/code-mode)). Once
-> Anthropic lifts that client-side restriction for custom gateways, Code Mode
-> works over Liftgate automatically.
+> classifiers, and when a turn declares `REPL` its bridge rules make one `REPL`
+> script the default for multi-step workspace work (`claude_repl` in the
+> dashboard). Upstream Claude Code Mode is experimental and off by default
+> (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, `v2.1.323+`), runs only in an
+> interactive terminal `claude` session with Opus 5.5, Sonnet 5.5, Haiku 5.5 or
+> Fable 5.2, and "can't be used through a gateway": with `ANTHROPIC_BASE_URL`
+> set, Claude Code starts with "it isn't offered yet through a gateway or proxy"
+> ([official docs](https://code.claude.com/docs/en/code-mode)). `lg cc`
+> sessions therefore send `Bash`/`Read`/`Edit` and get the Bash-first contract
+> (`claude_bash_first`); the `REPL` contract applies once Claude Code offers
+> Code Mode through gateways.
 
 ## OpenCode
 
@@ -514,7 +520,10 @@ For manual setup, add the `agy` provider to `~/.config/opencode/opencode.json`
   pass `lg oc --mcp-code-mode` to keep built-in file/shell tools direct while
   retaining `execute` for MCP/namespace tools, or `lg oc --no-code-mode` to
   expose all tools directly (virtualized within `<= 24` Eager slots by
-  Liftgate's `OpenCodeToolProfile`).
+  Liftgate's `OpenCodeToolProfile`). OpenCode 1.x has no full Code Mode:
+  `OPENCODE_EXPERIMENTAL_CODE_MODE=true` only adds `execute` for MCP tools
+  (OpenCode drops it when no MCP server is configured), so built-in tools stay
+  direct calls there and `--full-code-mode` has no effect.
 - **Calibrated compaction & fast lanes**: `limit.context = 500000` aligns
   OpenCode's default `15%` buffer directly with `425,000` tokens (safely below
   `agy acp`'s `524,288` internal ceiling), while OpenCode's `patch`

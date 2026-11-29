@@ -400,7 +400,11 @@ async fn show_provider(
             .unwrap_or_default()
             .into_iter()
             .map(|m| {
-                let (ctx, compact) = context_limits_for_driver(&m.id, provider.driver);
+                let (ctx, compact) = if m.context_window > 0 {
+                    (m.context_window, m.auto_compact_token_limit)
+                } else {
+                    context_limits_for_driver(&m.id, provider.driver)
+                };
                 ProviderModelRow {
                     id: m.id,
                     display_name: m.display_name,
@@ -974,7 +978,11 @@ async fn list_models(
         rows = live
             .into_iter()
             .map(|m| {
-                let (ctx, compact) = context_limits_for_driver(&m.id, summary.driver);
+                let (ctx, compact) = if m.context_window > 0 {
+                    (m.context_window, m.auto_compact_token_limit)
+                } else {
+                    context_limits_for_driver(&m.id, summary.driver)
+                };
                 ProviderModelRow {
                     id: m.id,
                     display_name: m.display_name,

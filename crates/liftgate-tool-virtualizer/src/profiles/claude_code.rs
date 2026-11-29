@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use liftgate_types::{
     canonical::CanonicalToolSpec,
     session_key::{
-        McpOrchestratorContract, is_code_mode_custom_exec, is_code_mode_orchestrator_tool,
+        ClaudeFileTools, McpOrchestratorContract, is_code_mode_custom_exec,
+        is_code_mode_orchestrator_tool,
     },
 };
 
@@ -212,6 +213,9 @@ impl HarnessToolProfile for ClaudeCodeToolProfile {
         _has_folded_tools: bool,
         client_tools: &[CanonicalToolSpec],
     ) -> Option<McpOrchestratorContract<'a>> {
+        if spec.name == "REPL" {
+            return Some(McpOrchestratorContract::ClaudeCodeRepl { mcp_name });
+        }
         if !matches!(spec.name.as_str(), "Bash" | "PowerShell") {
             return None;
         }
@@ -220,6 +224,7 @@ impl HarnessToolProfile for ClaudeCodeToolProfile {
             .any(|t| t.name == "REPL" || is_code_mode_orchestrator_tool(t));
         (!has_code_mode_repl).then_some(McpOrchestratorContract::ClaudeBashFirst {
             bash_mcp_name: mcp_name,
+            file_tools: ClaudeFileTools::declared_in(client_tools),
         })
     }
 

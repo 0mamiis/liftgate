@@ -140,6 +140,9 @@ pub enum ProtocolError {
     )]
     PromptDirectivesTooLarge { bytes: usize },
 
+    #[error("the selected provider cannot honor the requested hosted web tool policy: {reason}")]
+    UnsupportedWebPolicy { reason: &'static str },
+
     #[error("request contains no prompt input messages")]
     EmptyInput,
 
@@ -168,6 +171,7 @@ impl ProtocolError {
                 Some(*bytes)
             }
             Self::EmptyInput
+            | Self::UnsupportedWebPolicy { .. }
             | Self::UnsupportedImageUrl
             | Self::Json { .. }
             | Self::Validation { .. } => None,

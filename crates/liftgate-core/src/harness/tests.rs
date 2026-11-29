@@ -486,3 +486,27 @@ fn merges_pi_config_files_preserving_existing_entries() {
         format!("first.yml{sep}second.yml{sep}omp-overlay-test.yml")
     );
 }
+
+#[test]
+fn stale_pwd_override_replaces_only_mismatched_pwd() -> Result<(), std::io::Error> {
+    let dir = std::env::temp_dir().join(format!("lg-pwd-{}", std::process::id()));
+    let nested = dir.join("project");
+    std::fs::create_dir_all(&nested)?;
+    // Matching PWD (also via a non-canonical spelling) is left untouched.
+    assert_eq!(stale_pwd_override(&nested, Some(nested.as_os_str())), None);
+    let dotted = nested.join(".");
+    assert_eq!(stale_pwd_override(&nested, Some(dotted.as_os_str())), None);
+    // A parent's stale PWD is corrected to the real working directory.
+    assert_eq!(
+        stale_pwd_override(&nested, Some(dir.as_os_str())),
+        Some(nested.clone())
+    );
+    // Unset PWD stays unset; a relative PWD is never trusted.
+    assert_eq!(stale_pwd_override(&nested, None), None);
+    assert_eq!(
+        stale_pwd_override(&nested, Some(std::ffi::OsStr::new("project"))),
+        Some(nested.clone())
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

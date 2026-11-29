@@ -111,6 +111,10 @@ export interface ProviderModelEntry {
   context_window_tokens: number;
   auto_compact_token_limit: number;
   max_output_tokens?: number;
+  harness_context_window_tokens?: number;
+  harness_auto_compact_token_limit?: number;
+  supports_reasoning?: boolean;
+  supports_vision?: boolean;
 }
 
 /** Editable provider profile, as persisted in `providers.json`. */
@@ -140,6 +144,8 @@ export interface ProviderDetail {
   has_stored_key: boolean;
   status: ProviderReadiness | null;
   catalog: ProviderModelEntry[];
+  /** `catalog` without `custom_models` overrides; absent on older gateways. */
+  default_catalog?: ProviderModelEntry[];
 }
 
 /** `GET /api/telemetry/provider-templates`. */
@@ -600,6 +606,8 @@ export type ToolCallRoute =
   | "zero_rtt_preflight"
   /** Gateway-hosted tool such as `mcp_lg_gateway_web_fetch`. */
   | "gateway_managed"
+  /** Built-in tool the upstream provider ran itself (Codex web search, Grok WebFetch). */
+  | "provider_hosted"
   | "unknown";
 
 export type ToolCallStatus =
@@ -792,6 +800,8 @@ export interface SessionToolCatalog {
 export interface ContextCaptureSummary {
   revision: number;
   enabled: boolean;
+  /** Failed turns are captured (request, error, tool calls) even while `enabled` is off. */
+  capture_failures?: boolean;
   max_records: number;
   max_total_bytes: number;
   stored_records: number;
@@ -819,6 +829,12 @@ export interface ContextCaptureRecord {
   prompt_preview: string;
   /** Places lg rewrote the harness context before forwarding; absent on older captures. */
   rewrite_count?: number;
+  /** Bounded error preview; present only when the turn failed. */
+  error?: string | null;
+  /** Errored or preflight-rejected tool calls a completed turn carried; absent when none. */
+  tool_error_count?: number | null;
+  /** Size of a request body lg could not parse or normalize; its payload keeps the body verbatim. */
+  raw_request_bytes?: number | null;
 }
 
 export type ContextRewriteKind =
@@ -882,6 +898,42 @@ export interface FullContextPayload extends LowCacheFullRequestPayload {
   assistant_output_truncated?: boolean;
   /** Every place lg changed the harness context before forwarding it, in message order. */
   rewrites?: ContextRewrite[];
+  /** Tool definitions exactly as lg sent them upstream. */
+  forwarded_tools?: CapturedForwardedTool[];
+  /** System blocks lg added on top of the harness prompt. */
+  injected_system?: CapturedInjectedBlock[];
+  /** Error that ended the turn; absent for completed turns. */
+  error?: string | null;
+  /** Tool calls of this turn plus those whose results arrived with its request (failed turns). */
+  tool_calls?: ToolCallDetail[];
+  /** Request body as received (bounded), kept only when lg could not parse or normalize it. */
+  raw_request?: string | null;
+}
+
+export type ForwardedToolRole =
+  | "orchestrator"
+  | "direct"
+  | "namespace_hub"
+  | "slack_backfill"
+  | "gateway"
+  | "unknown";
+
+export interface CapturedForwardedTool {
+  name: string;
+  role: ForwardedToolRole | (string & {});
+  /** `custom` when sent as a freeform tool; `input_schema` then holds its grammar. */
+  kind?: "function" | "custom" | "unknown" | (string & {});
+  description?: string | null;
+  input_schema: string;
+  bytes: number;
+  /** Client tools this definition serves. */
+  serves?: string[];
+}
+
+export interface CapturedInjectedBlock {
+  kind: "bridge_rules" | "web_tools" | "tool_aliases" | "unknown" | (string & {});
+  text: string;
+  bytes: number;
 }
 
 /** `GET /api/telemetry/context-captures/{task_id}`. */
@@ -893,6 +945,7 @@ export interface ContextCaptureDetailResponse {
 /** Body of `POST /api/telemetry/context-capture`. */
 export interface ContextCaptureConfigUpdate {
   enabled?: boolean;
+  capture_failures?: boolean;
   max_records?: number;
   /** Disk quota in MiB (16..=65536). */
   max_total_mib?: number;

@@ -22,19 +22,21 @@ use liftgate_types::{
         AnthropicWebSearchResultItem, estimate_anthropic_tokens,
         extract_anthropic_body_session_keys, normalize_anthropic_request_with_options,
     },
-    canonical::{extract_markdown_links, extract_search_query_hint},
+    canonical::{NormalizedTurnRequest, extract_markdown_links, extract_search_query_hint},
     config::{
         CacheHitThresholdBps, ContextCaptureDiskMib, ContextCaptureRecordLimit, LowCacheRecordLimit,
     },
+    error::ProtocolError,
     openai::{
-        CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata, ModelListResponse,
-        ModelModalities, OutputMessageContentPart, ReasoningSummaryPart, ResponseInlineError,
-        ResponseObject, ResponseOutputItem, ResponseTextFormatConfig, ResponsesUsage,
-        WebSearchAction, WebSearchSource, build_codex_model_catalog_with_tool_mode,
+        CodexCatalogLimits, CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata,
+        ModelListResponse, ModelModalities, OutputMessageContentPart, ReasoningSummaryPart,
+        ResponseInlineError, ResponseObject, ResponseOutputItem, ResponseTextFormatConfig,
+        ResponsesUsage, WebSearchAction, WebSearchSource, build_codex_model_catalog_with_limits,
         extract_openai_body_session_keys, normalize_responses_request_with_options,
         split_namespaced_tool_name,
     },
     pricing::{MAX_PRICING_KEY_BYTES, ModelPrice},
+    provider::{ModelContextLimits, ProviderDriverKind, ProviderModelEntry, ProviderProfileConfig},
     session_key::{INTERNAL_CODEX_LOCAL_SHELL_TOOL, INTERNAL_CODEX_TOOL_SEARCH_TOOL},
     telemetry::{GatewayTelemetrySnapshot, TaskProtocol},
 };
@@ -45,7 +47,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     acp_client::AcpBackend,
-    context_capture::ContextCaptureIoError,
+    context_capture::{ContextCaptureIoError, ContextCaptureUpdate},
     error::{AcpError, GatewayError, RequestBodyError},
     provider_runtime::{
         compute_conversation_anchor_key, execute_provider_aware_turn_with_affinity,
@@ -514,15 +516,18 @@ async fn handle_claude_desktop_models<B: AcpBackend>(
         }
     }
 
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
     let data: Vec<Value> = ordered
         .into_iter()
         .map(|(model_id, display_name)| {
             let route_id = liftgate_types::model::encode_claude_desktop_route_id(&model_id);
-            let (window, _) = liftgate_types::model::context_limits(&model_id);
+            // Claude Desktop is a harness: advertise the harness window (1M+ -> 500K).
+            let window = meta.limits(&model_id).harness_context_window;
             let supports_extended = window > liftgate_types::model::CLAUDE_DEFAULT_WINDOW;
             let raw_desc = format!(
-                "{}k ctx \u{00b7} Antigravity ACP ({model_id})",
-                window / 1_000
+                "{}k ctx \u{00b7} {} ({model_id})",
+                window / 1_000,
+                meta.label
             );
             let description: String = raw_desc.chars().take(MAX_DESCRIPTION_CHARS).collect();
             let mut item = json!({
@@ -560,11 +565,57 @@ async fn handle_claude_desktop_models<B: AcpBackend>(
     .into_response()
 }
 
-fn build_model_card(id: String, display_name: String, created: u64) -> ModelCard {
-    let (context_window, auto_compact_token_limit) = liftgate_types::model::context_limits(&id);
+/// Per-provider model metadata source for `/v1/models`-style listings: the provider's merged
+/// catalog (curated + discovered + user overrides) with a curated per-driver fallback.
+struct ProviderModelMeta {
+    driver: ProviderDriverKind,
+    catalog: Vec<ProviderModelEntry>,
+    label: String,
+}
+
+impl ProviderModelMeta {
+    fn new<B: AcpBackend>(state: &AppState<B>, profile: &ProviderProfileConfig) -> Self {
+        let catalog = state
+            .telemetry
+            .provider_registry()
+            .catalog_for(&profile.id)
+            .unwrap_or_default();
+        let label = match profile.driver {
+            // Managed Claude settings detect Liftgate options by this marker.
+            ProviderDriverKind::AgyAcp => "Antigravity ACP".to_owned(),
+            driver if profile.display_name.trim().is_empty() => driver.display_name().to_owned(),
+            _ => profile.display_name.trim().to_owned(),
+        };
+        Self {
+            driver: profile.driver,
+            catalog,
+            label,
+        }
+    }
+
+    fn limits(&self, model_id: &str) -> ModelContextLimits {
+        ModelContextLimits::for_model(model_id, self.driver, &self.catalog)
+    }
+
+    const fn owned_by(&self) -> &'static str {
+        match self.driver {
+            ProviderDriverKind::AgyAcp => "antigravity",
+            driver => driver.as_str(),
+        }
+    }
+}
+
+fn build_model_card(
+    id: String,
+    display_name: String,
+    created: u64,
+    meta: &ProviderModelMeta,
+) -> ModelCard {
+    let limits = meta.limits(&id);
     let description = format!(
-        "{}k ctx \u{00b7} Antigravity ACP ({id})",
-        context_window / 1_000
+        "{}k ctx \u{00b7} {} ({id})",
+        limits.context_window / 1_000,
+        meta.label
     );
     ModelCard {
         id,
@@ -574,11 +625,13 @@ fn build_model_card(id: String, display_name: String, created: u64) -> ModelCard
         description,
         created,
         created_at: "2026-01-01T00:00:00Z",
-        owned_by: "antigravity",
-        context_window,
-        auto_compact_token_limit,
-        max_input_tokens: context_window,
-        max_output_tokens: 65_536,
+        owned_by: meta.owned_by(),
+        context_window: limits.context_window,
+        auto_compact_token_limit: limits.auto_compact_token_limit,
+        max_input_tokens: limits.context_window,
+        max_output_tokens: limits.max_output_tokens,
+        harness_context_window: limits.harness_context_window,
+        harness_auto_compact_token_limit: limits.harness_auto_compact_token_limit,
         chat: ModelChatMetadata {
             modalities: ModelModalities {
                 input: vec!["text", "image"],
@@ -618,6 +671,7 @@ async fn handle_list_models<B: AcpBackend>(
         &agy_models,
         &state.config.default_model,
     );
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
     let mut data: Vec<ModelCard> = models
         .into_iter()
         .map(|m| {
@@ -626,13 +680,18 @@ async fn handle_list_models<B: AcpBackend>(
             } else {
                 m.name
             };
-            build_model_card(m.model_id, display, now)
+            build_model_card(m.model_id, display, now, &meta)
         })
         .collect();
 
     if data.is_empty() {
         let fallback_id = default_model_id.as_str().to_owned();
-        data.push(build_model_card(fallback_id.clone(), fallback_id, now));
+        data.push(build_model_card(
+            fallback_id.clone(),
+            fallback_id,
+            now,
+            &meta,
+        ));
     }
 
     let first_id = data.first().map(|m| m.id.clone());
@@ -688,8 +747,21 @@ async fn handle_codex_model_catalog<B: AcpBackend>(
     let preferred_default =
         query_param(&uri, "default_model").unwrap_or_else(|| prov_default.as_str());
     let tool_mode = query_param(&uri, "tool_mode");
-    let catalog =
-        build_codex_model_catalog_with_tool_mode(&available, preferred_default, tool_mode);
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+    let catalog = build_codex_model_catalog_with_limits(
+        &available,
+        preferred_default,
+        tool_mode,
+        &meta.label,
+        |id| {
+            let limits = meta.limits(id);
+            CodexCatalogLimits {
+                context_window: limits.harness_context_window,
+                max_context_window: limits.context_window,
+                auto_compact_token_limit: limits.harness_auto_compact_token_limit,
+            }
+        },
+    );
     Json(catalog).into_response()
 }
 
@@ -751,7 +823,14 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         } else {
             exact.name.clone()
         };
-        return Json(build_model_card(exact.model_id.clone(), display, now)).into_response();
+        let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+        return Json(build_model_card(
+            exact.model_id.clone(),
+            display,
+            now,
+            &meta,
+        ))
+        .into_response();
     }
 
     let resolved =
@@ -762,7 +841,8 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         .filter(|m| !m.name.is_empty())
         .map_or_else(|| resolved.as_str().to_owned(), |m| m.name.clone());
 
-    let mut card = build_model_card(resolved.as_str().to_owned(), display, now);
+    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+    let mut card = build_model_card(resolved.as_str().to_owned(), display, now, &meta);
     card.id = model_id;
     Json(card).into_response()
 }
@@ -803,11 +883,93 @@ async fn handle_get_response<B: AcpBackend>(
 )]
 struct OpenAiRenderOptions {
     emit_web_search_items: bool,
-    force_web_search: bool,
     emit_web_fetch_items: bool,
     emit_tool_search_items: bool,
     include_encrypted_reasoning: bool,
     query_hint: Option<String>,
+}
+
+/// Id of a turn rejected before it got a response id of its own.
+fn rejected_task_id(protocol: TaskProtocol) -> String {
+    let prefix = match protocol {
+        TaskProtocol::OpenaiResponses => "resp",
+        TaskProtocol::AnthropicMessages => "msg",
+    };
+    format!("{prefix}_{}", generate_short_nonce())
+}
+
+/// `model` of a body that does not parse as a full request but is still a JSON object; other
+/// fields are skipped without being materialized.
+fn sniff_requested_model(raw_body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ModelOnly {
+        #[serde(default)]
+        model: Option<String>,
+    }
+    serde_json::from_slice::<ModelOnly>(raw_body)
+        .ok()?
+        .model
+        .filter(|m| !m.trim().is_empty())
+}
+
+/// Keeps an authenticated turn whose body could not be parsed or normalized for failure
+/// capture, with the body as received.
+fn record_unparsed_turn(
+    telemetry: &Arc<TelemetryHub>,
+    protocol: TaskProtocol,
+    requested_model: Option<String>,
+    provider_id: Option<&str>,
+    raw_body: &[u8],
+    err: &GatewayError,
+) {
+    telemetry.record_unparsed_turn(
+        rejected_task_id(protocol),
+        protocol,
+        requested_model,
+        provider_id,
+        raw_body,
+        liftgate_types::error::format_error_chain(err),
+    );
+}
+
+/// Keeps a turn whose provider could not be resolved (unknown or disabled provider, invalid
+/// route, unreadable provider state) for failure capture. `normalized` uses the default
+/// billing-noise policy because no provider policy applies; when normalization fails too, the
+/// raw body is kept instead.
+fn record_unroutable_turn(
+    telemetry: &Arc<TelemetryHub>,
+    protocol: TaskProtocol,
+    requested_model: Option<String>,
+    normalized: Result<NormalizedTurnRequest, ProtocolError>,
+    raw_body: &[u8],
+    err: &GatewayError,
+) {
+    let provider_id = match err {
+        GatewayError::ProviderDisabled { provider_id } => provider_id.as_str(),
+        GatewayError::NotFound { resource } => {
+            resource.strip_prefix("provider:").unwrap_or(resource)
+        }
+        _ => "unresolved",
+    };
+    let Ok(req) = normalized else {
+        record_unparsed_turn(
+            telemetry,
+            protocol,
+            requested_model,
+            Some(provider_id),
+            raw_body,
+            err,
+        );
+        return;
+    };
+    telemetry.record_rejected_turn(
+        rejected_task_id(protocol),
+        protocol,
+        Some(provider_id),
+        None,
+        &req,
+        liftgate_types::error::format_error_chain(err),
+    );
 }
 
 async fn handle_create_response<B: AcpBackend>(
@@ -816,9 +978,24 @@ async fn handle_create_response<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let req: CreateResponseRequest = match read_authenticated_json_body(&state, http_req).await {
-        Ok(parsed) => parsed,
+    let raw_body = match read_authenticated_body(&state, http_req).await {
+        Ok(body) => body,
         Err(err) => return err.into_openai_response(),
+    };
+    let req: CreateResponseRequest = match serde_json::from_slice(&raw_body) {
+        Ok(parsed) => parsed,
+        Err(source) => {
+            let err = GatewayError::from(RequestBodyError::from(source));
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                sniff_requested_model(&raw_body),
+                None,
+                &raw_body,
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
     let body_session_keys = extract_openai_body_session_keys(&req);
     let (mut resolved_provider, mut is_explicit_override) = match state
@@ -832,7 +1009,17 @@ async fn handle_create_response<B: AcpBackend>(
             None,
         ) {
         Ok(r) => r,
-        Err(err) => return err.into_openai_response(),
+        Err(err) => {
+            record_unroutable_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                req.model.clone(),
+                normalize_responses_request_with_options(&req, true),
+                &raw_body,
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
 
     let mut normalized = match normalize_responses_request_with_options(
@@ -840,8 +1027,21 @@ async fn handle_create_response<B: AcpBackend>(
         resolved_provider.optimization.strip_billing_noise,
     ) {
         Ok(n) => n,
-        Err(err) => return GatewayError::from(err).into_openai_response(),
+        Err(err) => {
+            let err = GatewayError::from(err);
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                req.model.clone(),
+                Some(resolved_provider.profile.id.as_str()),
+                &raw_body,
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
+    // Kept only to save requests that fail before normalization; free it before the turn runs.
+    drop(raw_body);
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
     if !is_explicit_override
@@ -893,10 +1093,17 @@ async fn handle_create_response<B: AcpBackend>(
     drop((model, input, reasoning, include));
 
     let is_stream = normalized.stream;
+    if matches!(
+        resolved_provider.optimization.mode(),
+        liftgate_types::provider::OptimizationMode::Passthrough
+    ) {
+        normalized.clear_injected_web_tools();
+    }
     let render_opts = OpenAiRenderOptions {
-        emit_web_search_items: normalized.enable_native_web_search,
-        force_web_search: normalized.force_native_web_search,
-        emit_web_fetch_items: normalized.enable_native_web_fetch,
+        emit_web_search_items: normalized.enable_native_web_search
+            && !normalized.gateway_web_search_injected,
+        emit_web_fetch_items: normalized.enable_native_web_fetch
+            && !normalized.gateway_web_fetch_injected,
         emit_tool_search_items: tools.iter().any(|t| t.tool_type == "tool_search"),
         include_encrypted_reasoning: normalized.include_encrypted_reasoning,
         query_hint: extract_search_query_hint(&normalized.messages),
@@ -1040,10 +1247,14 @@ async fn collect_openai_response(
                 outcome,
             } => {
                 if opts.emit_web_fetch_items || opts.emit_web_search_items {
-                    let (url, item_status) = match outcome {
-                        WebFetchOutcome::Success { url, .. } => (url, "completed"),
-                        WebFetchOutcome::Error { url, .. } => (url, "failed"),
-                    };
+                    let (url, item_status) = (
+                        outcome.url().to_owned(),
+                        if outcome.is_success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    );
                     if !call_id.is_empty()
                         && let Some(&idx) = fetch_index_by_id.get(&call_id)
                     {
@@ -1093,10 +1304,6 @@ async fn collect_openai_response(
                 return GatewayError::SharedAcp { source: err }.into_openai_response();
             }
         }
-    }
-
-    if opts.emit_web_search_items && opts.force_web_search && search_items.is_empty() {
-        search_items.push((generate_short_nonce(), opts.query_hint.clone(), "completed"));
     }
 
     if !thought_text.trim().is_empty() {
@@ -1246,7 +1453,6 @@ fn stream_openai_responses(
         let mut open_client_tools: HashMap<String, OpenStreamingToolItem> = HashMap::new();
         let mut emitted_client_tool_item = false;
         let mut used_web_grounding = false;
-        let mut emitted_search_count: usize = 0;
         let mut leading_ws_buf = String::new();
         let mut finalized_items: Vec<ResponseOutputItem> = Vec::new();
         let mut final_usage = AcpUsage::default();
@@ -1496,7 +1702,6 @@ fn stream_openai_responses(
                                 .await;
                                 (idx, ws_id, init_q)
                             };
-                        emitted_search_count = emitted_search_count.saturating_add(1);
                         let done_status = if status == "failed" {
                             "failed"
                         } else {
@@ -1636,10 +1841,14 @@ fn stream_openai_responses(
                         continue;
                     }
                     used_web_grounding = true;
-                    let (outcome_url, done_status) = match outcome {
-                        WebFetchOutcome::Success { url, .. } => (url, "completed"),
-                        WebFetchOutcome::Error { url, .. } => (url, "failed"),
-                    };
+                    let (outcome_url, done_status) = (
+                        outcome.url().to_owned(),
+                        if outcome.is_success() {
+                            "completed"
+                        } else {
+                            "failed"
+                        },
+                    );
                     let (idx, ws_id, url, resolved_pat) =
                         if let Some((idx, ws_id, prev_url, prev_pat)) =
                             open_fetches.remove(&call_id)
@@ -1737,62 +1946,6 @@ fn stream_openai_responses(
                         &mut finalized_items,
                     )
                     .await;
-                    if opts.emit_web_search_items
-                        && opts.force_web_search
-                        && emitted_search_count == 0
-                        && open_searches.is_empty()
-                    {
-                        used_web_grounding = true;
-                        emitted_search_count = 1;
-                        let ws_idx = output_index;
-                        output_index += 1;
-                        let ws_id = format!("ws_{}", generate_short_nonce());
-                        let synth_item = ResponseOutputItem::WebSearchCall {
-                            id: ws_id.clone(),
-                            status: "completed".to_owned(),
-                            action: Some(WebSearchAction {
-                                action_type: "search".to_owned(),
-                                query: opts.query_hint.clone(),
-                                url: None,
-                                pattern: None,
-                                sources: None,
-                            }),
-                        };
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.output_item.added",
-                            &json!({
-                                "type": "response.output_item.added",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item": &synth_item,
-                            }),
-                        )
-                        .await;
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.web_search_call.completed",
-                            &json!({
-                                "type": "response.web_search_call.completed",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item_id": ws_id,
-                            }),
-                        )
-                        .await;
-                        let _ = send_sse_frame(
-                            &sse_tx,
-                            "response.output_item.done",
-                            &json!({
-                                "type": "response.output_item.done",
-                                "sequence_number": next_seq(&mut seq),
-                                "output_index": ws_idx,
-                                "item": &synth_item,
-                            }),
-                        )
-                        .await;
-                        finalized_items.push(synth_item);
-                    }
 
                     if active_message.is_none() && delta.trim().is_empty() {
                         leading_ws_buf.push_str(&delta);
@@ -2822,7 +2975,6 @@ async fn close_active_message(
 #[derive(Clone, Debug)]
 struct AnthropicRenderOptions {
     emit_web_search: bool,
-    force_web_search: bool,
     emit_web_fetch: bool,
     query_hint: Option<String>,
 }
@@ -2845,9 +2997,24 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let req: AnthropicMessagesRequest = match read_authenticated_json_body(&state, http_req).await {
-        Ok(parsed) => parsed,
+    let raw_body = match read_authenticated_body(&state, http_req).await {
+        Ok(body) => body,
         Err(err) => return err.into_anthropic_response(),
+    };
+    let req: AnthropicMessagesRequest = match serde_json::from_slice(&raw_body) {
+        Ok(parsed) => parsed,
+        Err(source) => {
+            let err = GatewayError::from(RequestBodyError::from(source));
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                sniff_requested_model(&raw_body),
+                None,
+                &raw_body,
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
     let body_session_keys = extract_anthropic_body_session_keys(&req);
     let (mut resolved_provider, mut is_explicit_override) = match state
@@ -2856,18 +3023,41 @@ async fn handle_anthropic_messages<B: AcpBackend>(
         .resolve_for_turn_request(&req_uri_path, &req_headers, &body_session_keys, None, None)
     {
         Ok(r) => r,
-        Err(err) => return err.into_anthropic_response(),
+        Err(err) => {
+            record_unroutable_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                Some(req.model.clone()),
+                normalize_anthropic_request_with_options(req, true),
+                &raw_body,
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
 
     let requested_model_echo = req.model.clone();
 
-    let normalized = match normalize_anthropic_request_with_options(
+    let mut normalized = match normalize_anthropic_request_with_options(
         req,
         resolved_provider.optimization.strip_billing_noise,
     ) {
         Ok(n) => n,
-        Err(err) => return GatewayError::from(err).into_anthropic_response(),
+        Err(err) => {
+            let err = GatewayError::from(err);
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                Some(requested_model_echo.clone()),
+                Some(resolved_provider.profile.id.as_str()),
+                &raw_body,
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
+    // Kept only to save requests that fail before normalization; free it before the turn runs.
+    drop(raw_body);
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
     if !is_explicit_override
@@ -2889,10 +3079,17 @@ async fn handle_anthropic_messages<B: AcpBackend>(
     }
 
     let is_stream = normalized.stream;
+    if matches!(
+        resolved_provider.optimization.mode(),
+        liftgate_types::provider::OptimizationMode::Passthrough
+    ) {
+        normalized.clear_injected_web_tools();
+    }
     let render_opts = AnthropicRenderOptions {
-        emit_web_search: normalized.enable_native_web_search,
-        force_web_search: normalized.force_native_web_search,
-        emit_web_fetch: normalized.enable_native_web_fetch,
+        emit_web_search: normalized.enable_native_web_search
+            && !normalized.gateway_web_search_injected,
+        emit_web_fetch: normalized.enable_native_web_fetch
+            && !normalized.gateway_web_fetch_injected,
         query_hint: extract_search_query_hint(&normalized.messages),
     };
     let msg_id = format!("msg_{}", generate_short_nonce());
@@ -3039,10 +3236,7 @@ async fn collect_anthropic_messages(
                             });
                             current_text.clear();
                         }
-                        let outcome_url = match &outcome {
-                            WebFetchOutcome::Success { url, .. }
-                            | WebFetchOutcome::Error { url, .. } => url.clone(),
-                        };
+                        let outcome_url = outcome.url().to_owned();
                         web_fetch_requests = web_fetch_requests.saturating_add(1);
                         content.push(AnthropicOutputBlock::ServerToolUse {
                             id: srv_id.clone(),
@@ -3096,13 +3290,6 @@ async fn collect_anthropic_messages(
             tool_use_id: srv_id,
             content: build_anthropic_web_fetch_result_content(&synth_outcome),
         });
-    }
-
-    if opts.emit_web_search && opts.force_web_search && search_order.is_empty() {
-        let synth_id = generate_short_nonce();
-        search_order.push(synth_id.clone());
-        seen_searches.insert(synth_id, opts.query_hint.clone());
-        web_search_requests = 1;
     }
 
     let mut ordered_blocks = Vec::new();
@@ -3501,10 +3688,7 @@ fn stream_anthropic_messages(
                         )
                         .await;
                         close_anthropic_text(&sse_tx, &mut active_text_idx).await;
-                        let outcome_url = match &outcome {
-                            WebFetchOutcome::Success { url, .. }
-                            | WebFetchOutcome::Error { url, .. } => url.clone(),
-                        };
+                        let outcome_url = outcome.url().to_owned();
                         emit_anthropic_server_tool_use(
                             &sse_tx,
                             &mut next_block_idx,
@@ -3547,40 +3731,6 @@ fn stream_anthropic_messages(
                         &mut active_thinking_has_sig,
                     )
                     .await;
-
-                    // If a forced web search turn produced grounded prose directly without a
-                    // separate ACP `ToolCall` notification, synthesize the `server_tool_use`
-                    // block so Claude Code always records `Did 1 search` + extracted sources.
-                    if opts.emit_web_search
-                        && opts.force_web_search
-                        && web_search_requests == 0
-                        && pending_search_result_srv_ids.is_empty()
-                    {
-                        if !ensure_anthropic_message_started(
-                            &sse_tx,
-                            &mut message_started,
-                            &msg_id,
-                            &model_name,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                        close_anthropic_text(&sse_tx, &mut active_text_idx).await;
-                        let srv_id = format!("srvtoolu_{}", generate_short_nonce());
-                        let q = opts.query_hint.clone().unwrap_or_default();
-                        emit_anthropic_server_tool_use(
-                            &sse_tx,
-                            &mut next_block_idx,
-                            &srv_id,
-                            "web_search",
-                            &json!({ "query": q }),
-                        )
-                        .await;
-                        emitted_any_block = true;
-                        web_search_requests = 1;
-                        pending_search_result_srv_ids.push(srv_id);
-                    }
 
                     // Buffer post-search prose until completion so we can populate
                     // `web_search_tool_result.content` with actual `[Title](https://...)` hits
@@ -4137,6 +4287,7 @@ fn build_anthropic_web_search_results(text: &str) -> Vec<AnthropicWebSearchResul
 
 fn build_anthropic_web_fetch_result_content(outcome: &WebFetchOutcome) -> Value {
     match outcome {
+        WebFetchOutcome::Provider { content, .. } => content.clone(),
         WebFetchOutcome::Success {
             url,
             title,
@@ -4157,7 +4308,7 @@ fn build_anthropic_web_fetch_result_content(outcome: &WebFetchOutcome) -> Value 
             }
         }),
         WebFetchOutcome::Error { error_code, .. } => json!({
-            "type": "web_fetch_tool_error",
+            "type": "web_fetch_tool_result_error",
             "error_code": error_code
         }),
     }
@@ -4301,6 +4452,15 @@ async fn read_authenticated_json_body<T: serde::de::DeserializeOwned, B: AcpBack
     state: &AppState<B>,
     req: Request,
 ) -> Result<T, GatewayError> {
+    let buf = read_authenticated_body(state, req).await?;
+    Ok(serde_json::from_slice(&buf).map_err(RequestBodyError::from)?)
+}
+
+/// Authenticates `req` and reads its body within the configured size and time limits.
+async fn read_authenticated_body<B: AcpBackend>(
+    state: &AppState<B>,
+    req: Request,
+) -> Result<Vec<u8>, GatewayError> {
     check_auth(req.headers(), state.config.api_key.as_deref())?;
 
     let max_body = state.config.limits.max_body_bytes().get();
@@ -4368,7 +4528,7 @@ async fn read_authenticated_json_body<T: serde::de::DeserializeOwned, B: AcpBack
         return Err(RequestBodyError::ContentLengthMismatch.into());
     }
 
-    Ok(serde_json::from_slice(&buf).map_err(RequestBodyError::from)?)
+    Ok(buf)
 }
 
 const fn next_seq(seq: &mut u64) -> u64 {
@@ -5257,6 +5417,8 @@ struct ContextCaptureUpdatePayload {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    capture_failures: Option<bool>,
+    #[serde(default)]
     max_records: Option<usize>,
     #[serde(default)]
     max_total_mib: Option<usize>,
@@ -5301,7 +5463,12 @@ async fn handle_set_context_capture<B: AcpBackend>(
     };
     let telemetry = Arc::clone(&state.telemetry);
     let updated = tokio::task::spawn_blocking(move || {
-        telemetry.update_context_capture(parsed.enabled, max_records, max_disk)
+        telemetry.update_context_capture(ContextCaptureUpdate {
+            enabled: parsed.enabled,
+            capture_failures: parsed.capture_failures,
+            max_records,
+            max_disk,
+        })
     })
     .await;
     match updated {
@@ -5766,6 +5933,7 @@ async fn handle_get_provider_detail<B: AcpBackend>(
         "has_stored_key": registry.has_stored_key(&id),
         "status": registry.readiness(&id),
         "catalog": registry.catalog_for(&id).unwrap_or_default(),
+        "default_catalog": registry.default_catalog_for(&id).unwrap_or_default(),
     }))
     .into_response()
 }

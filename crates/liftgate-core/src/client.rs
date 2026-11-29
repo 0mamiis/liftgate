@@ -803,6 +803,7 @@ mod tests {
             display_name: String::new(),
             context_window: 500_000,
             auto_compact_token_limit: 425_000,
+            ..Default::default()
         };
         assert_eq!(default_500k.context_limits(), (500_000, 425_000));
 
@@ -811,6 +812,7 @@ mod tests {
             display_name: String::new(),
             context_window: 1_000_000,
             auto_compact_token_limit: 850_000,
+            ..Default::default()
         };
         assert_eq!(legacy_1m.context_limits(), (500_000, 425_000));
 
@@ -819,6 +821,7 @@ mod tests {
             display_name: String::new(),
             context_window: 1_000_000,
             auto_compact_token_limit: 0,
+            ..Default::default()
         };
         assert_eq!(legacy_zero_compact.context_limits(), (500_000, 425_000));
 
@@ -827,7 +830,35 @@ mod tests {
             display_name: String::new(),
             context_window: 200_000,
             auto_compact_token_limit: 170_000,
+            ..Default::default()
         };
         assert_eq!(claude.context_limits(), (200_000, 170_000));
+
+        // Gateway-advertised harness limits win (e.g. a dashboard override).
+        let overridden = DiscoveredModel {
+            id: "gemini-4-carbon".to_owned(),
+            context_window: 1_048_576,
+            auto_compact_token_limit: 890_000,
+            harness_context_window: 700_000,
+            harness_auto_compact_token_limit: 595_000,
+            ..Default::default()
+        };
+        assert_eq!(overridden.context_limits(), (700_000, 595_000));
+
+        // Non-agy 1M providers get the 500K harness default instead of agy fallbacks.
+        let anthropic_1m = DiscoveredModel {
+            id: "claude-opus-5-5".to_owned(),
+            context_window: 1_000_000,
+            auto_compact_token_limit: 850_000,
+            ..Default::default()
+        };
+        assert_eq!(anthropic_1m.context_limits(), (500_000, 425_000));
+        let gpt_400k = DiscoveredModel {
+            id: "gpt-6-luna".to_owned(),
+            context_window: 400_000,
+            auto_compact_token_limit: 272_000,
+            ..Default::default()
+        };
+        assert_eq!(gpt_400k.context_limits(), (400_000, 272_000));
     }
 }

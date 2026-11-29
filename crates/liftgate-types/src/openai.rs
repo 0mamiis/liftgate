@@ -287,6 +287,8 @@ pub struct ResponseToolSpec {
 pub struct WebSearchToolFilters {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_domains: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -588,9 +590,7 @@ pub fn normalize_responses_request_with_options(
     let mut declared_tools = Vec::new();
     let mut enable_native_web_search = false;
     let mut enable_native_web_fetch = false;
-    let mut web_fetch_max_uses = None;
-    let mut web_fetch_allowed_domains = Vec::new();
-    let mut web_fetch_blocked_domains = Vec::new();
+    let mut hosted_web_policy = crate::canonical::HostedWebPolicy::default();
     let tool_choice_is_none = req.tool_choice.as_ref().is_some_and(|choice| {
         choice.as_str() == Some("none")
             || choice.get("type").and_then(Value::as_str) == Some("none")
@@ -674,22 +674,29 @@ pub fn normalize_responses_request_with_options(
                 if tool.external_web_access != Some(false) {
                     enable_native_web_fetch = true;
                 }
-                if tool.max_uses.is_some() {
-                    web_fetch_max_uses = tool.max_uses;
-                }
-                web_fetch_allowed_domains.extend(tool.allowed_domains.iter().cloned());
+                hosted_web_policy.offline_only = tool.external_web_access == Some(false);
+                let mut allowed_domains = tool.allowed_domains.clone();
+                let mut blocked_domains = tool.blocked_domains.clone();
                 if let Some(filters) = &tool.filters {
-                    web_fetch_allowed_domains.extend(filters.allowed_domains.iter().cloned());
+                    allowed_domains.extend_from_slice(&filters.allowed_domains);
+                    blocked_domains.extend_from_slice(&filters.blocked_domains);
                 }
-                web_fetch_blocked_domains.extend(tool.blocked_domains.iter().cloned());
+                hosted_web_policy.search = crate::canonical::HostedWebLimits {
+                    max_uses: tool.max_uses,
+                    allowed_domains,
+                    blocked_domains,
+                    ..Default::default()
+                };
+                hosted_web_policy.fetch = hosted_web_policy.search.clone();
             }
             t if !tool_choice_is_none && t.starts_with("web_fetch") => {
                 enable_native_web_fetch = true;
-                if tool.max_uses.is_some() {
-                    web_fetch_max_uses = tool.max_uses;
-                }
-                web_fetch_allowed_domains.extend(tool.allowed_domains.iter().cloned());
-                web_fetch_blocked_domains.extend(tool.blocked_domains.iter().cloned());
+                hosted_web_policy.fetch = crate::canonical::HostedWebLimits {
+                    max_uses: tool.max_uses,
+                    allowed_domains: tool.allowed_domains.clone(),
+                    blocked_domains: tool.blocked_domains.clone(),
+                    ..Default::default()
+                };
             }
             _ => {}
         }
@@ -747,12 +754,30 @@ pub fn normalize_responses_request_with_options(
         .as_deref()
         .is_some_and(is_compaction_instructions_prompt);
     let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
+    let (gateway_web_search_injected, gateway_web_fetch_injected) =
+        crate::canonical::missing_hosted_web_tools(
+            detected_harness,
+            &client_tools,
+            !tool_choice_is_none && auxiliary_task.is_none() && !is_compaction,
+            enable_native_web_search,
+            enable_native_web_fetch || hosted_web_policy.offline_only,
+        );
+    enable_native_web_search |= gateway_web_search_injected;
+    enable_native_web_fetch |= gateway_web_fetch_injected;
     let allow_prompt_distillation = auxiliary_task.is_none() && !is_compaction;
 
     let force_native_web_search = enable_native_web_search
+        && !gateway_web_search_injected
         && req.tool_choice.as_ref().is_some_and(|choice| {
             choice.as_str().is_some_and(|s| {
-                s == "required" && client_tools.is_empty() && !enable_native_web_fetch
+                // The Responses web_search tool also opens pages; enabling that action
+                // does not turn one required declaration into two optional tools.
+                s == "required"
+                    && client_tools.is_empty()
+                    && !req
+                        .tools
+                        .iter()
+                        .any(|t| t.tool_type.starts_with("web_fetch"))
             }) || choice
                 .get("type")
                 .and_then(Value::as_str)
@@ -760,6 +785,7 @@ pub fn normalize_responses_request_with_options(
         });
 
     let force_native_web_fetch = enable_native_web_fetch
+        && !gateway_web_fetch_injected
         && req.tool_choice.as_ref().is_some_and(|choice| {
             choice.as_str().is_some_and(|s| {
                 s == "required" && client_tools.is_empty() && !enable_native_web_search
@@ -799,10 +825,10 @@ pub fn normalize_responses_request_with_options(
         enable_native_web_search,
         force_native_web_search,
         enable_native_web_fetch,
+        gateway_web_search_injected,
+        gateway_web_fetch_injected,
         force_native_web_fetch,
-        web_fetch_max_uses,
-        web_fetch_allowed_domains,
-        web_fetch_blocked_domains,
+        hosted_web_policy,
         auxiliary_task,
         previous_response_id: req.previous_response_id.clone(),
         retain_response_history: req.store.unwrap_or(true),
@@ -1457,6 +1483,11 @@ pub struct ModelCard {
     pub auto_compact_token_limit: u64,
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
+    /// Window launched harnesses (`lg cx` / `cc` / `oc` / `omp` / `cd`) should declare; 1M+
+    /// models default to 500K so harness auto-compact fires well before the provider limit.
+    pub harness_context_window: u64,
+    /// Auto-compact threshold paired with [`Self::harness_context_window`].
+    pub harness_auto_compact_token_limit: u64,
     /// Every Antigravity ACP model accepts text and image input and emits
     /// text; the Codex picker catalog below makes the same claim through
     /// `input_modalities`.
@@ -1549,6 +1580,42 @@ pub fn build_codex_model_catalog_with_tool_mode(
     default_model: &str,
     tool_mode: Option<&str>,
 ) -> CodexModelCatalogResponse {
+    build_codex_model_catalog_with_limits(
+        available,
+        default_model,
+        tool_mode,
+        "Antigravity ACP",
+        |slug| {
+            let (window, compact) = crate::model::context_limits(slug);
+            CodexCatalogLimits {
+                context_window: window,
+                max_context_window: window,
+                auto_compact_token_limit: compact,
+            }
+        },
+    )
+}
+
+/// Context limits written into one Codex catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexCatalogLimits {
+    /// Window Codex plans against (the harness window, e.g. 500K for 1M models).
+    pub context_window: u64,
+    /// Provider's public window.
+    pub max_context_window: u64,
+    pub auto_compact_token_limit: u64,
+}
+
+/// Builds a Codex `model_catalog_json` document whose per-model limits come from `limits_for`
+/// and whose descriptions name `provider_label`.
+#[must_use]
+pub fn build_codex_model_catalog_with_limits(
+    available: &[AvailableModel],
+    default_model: &str,
+    tool_mode: Option<&str>,
+    provider_label: &str,
+    limits_for: impl Fn(&str) -> CodexCatalogLimits,
+) -> CodexModelCatalogResponse {
     let resolved_tool_mode = match tool_mode.map(str::trim) {
         None | Some("") => Some("code_mode"),
         Some(m) if m.eq_ignore_ascii_case("code_mode") => Some("code_mode"),
@@ -1589,9 +1656,13 @@ pub fn build_codex_model_catalog_with_tool_mode(
         .enumerate()
         .map(|(rank, (_, _, slug, display_name))| {
             let lower = slug.to_ascii_lowercase();
-            let (window, compact) = crate::model::context_limits(slug);
+            let limits = limits_for(slug);
+            let window = limits.context_window;
             let context_window = i64::try_from(window).unwrap_or(i64::MAX);
-            let auto_compact = i64::try_from(compact).unwrap_or(i64::MAX);
+            let max_context_window =
+                i64::try_from(limits.max_context_window.max(window)).unwrap_or(i64::MAX);
+            let auto_compact =
+                i64::try_from(limits.auto_compact_token_limit.min(window)).unwrap_or(i64::MAX);
             let default_effort = if lower.ends_with("-xhigh") {
                 "xhigh"
             } else if lower.ends_with("-medium") {
@@ -1604,7 +1675,7 @@ pub fn build_codex_model_catalog_with_tool_mode(
             let supported_reasoning_levels =
                 supported_reasoning_levels_for_model(slug, default_effort, available);
             let ctx_k = context_window / 1_000;
-            let description = format!("{ctx_k}k ctx · Antigravity ACP ({slug})");
+            let description = format!("{ctx_k}k ctx · {provider_label} ({slug})");
             let priority = i32::try_from(rank).unwrap_or(i32::MAX);
 
             CodexModelCatalogEntry {
@@ -1627,7 +1698,7 @@ pub fn build_codex_model_catalog_with_tool_mode(
                 },
                 supports_parallel_tool_calls: true,
                 context_window,
-                max_context_window: context_window,
+                max_context_window,
                 auto_compact_token_limit: auto_compact,
                 effective_context_window_percent: 95,
                 experimental_supported_tools: vec![

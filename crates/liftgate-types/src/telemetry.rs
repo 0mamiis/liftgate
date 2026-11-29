@@ -121,7 +121,8 @@ pub struct SessionMcpSummary {
     /// Detected harness tool profile (`"codex"`, `"claude-code"`, `"opencode"`, `"omp"`, `"generic"`).
     #[serde(default)]
     pub harness_profile: String,
-    /// Active orchestration mode (`"codex_exec"`, `"claude_bash_first"`, `"opencode_execute_full"`, `"omp_eval"`, `"direct"`).
+    /// Active orchestration mode (`"codex_exec"`, `"claude_repl"`, `"claude_bash_first"`,
+    /// `"opencode_execute_full"`, `"opencode_execute"`, `"omp_eval"`, `"direct"`).
     #[serde(default)]
     pub orchestrator_mode: String,
     /// `true` when all eligible caller tools fit in 1:1 Direct Eager passthrough (`0` namespace hubs).
@@ -996,8 +997,10 @@ pub enum ToolCallRoute {
     ZeroRttSpillRead,
     /// Gateway-local preflight rejection (missing fields, V4A syntax, unknown or disabled tool).
     ZeroRttPreflight,
-    /// Gateway-hosted tool such as `mcp_lg_gateway_web_fetch`.
+    /// Legacy gateway-managed tool (retained for persisted telemetry).
     GatewayManaged,
+    /// Built-in tool the upstream provider ran itself (Codex `web_search`, Grok `WebFetch`).
+    ProviderHosted,
     #[serde(other)]
     Unknown,
 }
@@ -1224,7 +1227,7 @@ pub enum CatalogWireRole {
     Direct,
     NamespaceHub,
     SlackBackfill,
-    /// Gateway-provided tool (`search_client_tools`, `call_client_tool`, `gateway_web_fetch`, `read_context_spill`).
+    /// Gateway-provided tool (`search_client_tools`, `call_client_tool`, `read_context_spill`).
     Gateway,
     #[serde(other)]
     Unknown,
@@ -1340,6 +1343,9 @@ pub struct ContextCaptureSummary {
     pub revision: u64,
     #[serde(default)]
     pub enabled: bool,
+    /// Failed turns are captured with their request and tool calls even when `enabled` is off.
+    #[serde(default)]
+    pub capture_failures: bool,
     #[serde(default)]
     pub max_records: usize,
     #[serde(default)]
@@ -1391,6 +1397,17 @@ pub struct ContextCaptureRecord {
     /// ([`FullContextPayload::rewrites`]); `None` on captures written before rewrite tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_count: Option<usize>,
+    /// Bounded error preview; present only when the turn failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Errored or preflight-rejected tool calls kept with a turn that otherwise completed;
+    /// such turns are saved like failures while full capture is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error_count: Option<usize>,
+    /// Size of a request body the gateway could not parse or normalize; its payload keeps the
+    /// body verbatim ([`FullContextPayload::raw_request`]) instead of messages and tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_request_bytes: Option<u64>,
 }
 
 /// Why the gateway changed a piece of harness context before forwarding it upstream.
@@ -1494,6 +1511,79 @@ pub struct FullContextPayload {
     /// Every place the gateway changed the harness context before forwarding it, in message order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewrites: Vec<ContextRewrite>,
+    /// Tool definitions exactly as the gateway sent them upstream (`[]` on older captures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_tools: Vec<CapturedForwardedTool>,
+    /// System / developer blocks the gateway added on top of the harness prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected_system: Vec<CapturedInjectedBlock>,
+    /// Error that ended the turn (bounded); `None` for completed turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Tool calls emitted in this turn plus those whose results arrived with its request
+    /// (kept on failed turns so the exchange that broke can be replayed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallDetail>,
+    /// Request body exactly as received (bounded; `payload_truncated` marks a cut), kept only
+    /// when the gateway could not parse or normalize it, so `messages` and the tool lists are
+    /// empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_request: Option<String>,
+}
+
+/// One tool definition the gateway forwarded upstream for a captured turn.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CapturedForwardedTool {
+    /// Name the model sees on the upstream wire.
+    pub name: String,
+    pub role: CatalogWireRole,
+    #[serde(default)]
+    pub kind: ForwardedToolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Serialized JSON Schema sent upstream, or the custom grammar for a freeform tool.
+    pub input_schema: String,
+    /// Name + description + schema bytes before capture bounding.
+    pub bytes: usize,
+    /// Client tools this definition serves (empty for gateway-only tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serves: Vec<String>,
+}
+
+/// Wire shape of a forwarded tool definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedToolKind {
+    /// JSON Schema function tool.
+    #[default]
+    Function,
+    /// Freeform custom tool (OpenAI Responses `custom`), described by its grammar.
+    Custom,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Origin of a system block the gateway injected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectedBlockKind {
+    /// `<api_gateway_bridge_rules>` or the MCP bridge contract.
+    BridgeRules,
+    /// `<web_tools>` guidance.
+    WebTools,
+    /// Reversible `lg_*` alias note for reserved Codex tool names.
+    ToolAliases,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One system block the gateway added before forwarding the turn.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CapturedInjectedBlock {
+    pub kind: InjectedBlockKind,
+    pub text: String,
+    /// Byte length before capture bounding.
+    pub bytes: usize,
 }
 
 /// Response served by `GET /api/telemetry/context-captures/{task_id}`.
