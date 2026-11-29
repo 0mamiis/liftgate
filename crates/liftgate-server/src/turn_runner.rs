@@ -1146,6 +1146,9 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
         session_reused,
         active_model.as_str(),
     );
+    if let Some(handle) = lease.mcp_handle() {
+        record_mcp_forwarded_tools(&task_guard, handle);
+    }
     let (harness_profile, orchestrator_mode) =
         tool_attribution(lease.mcp_handle(), protocol, &req.client_tools);
     task_guard.set_tool_context(
@@ -4457,6 +4460,17 @@ fn sync_and_build_warm_tools_delta<S: liftgate_types::session_key::TruncationSpi
     }
 }
 
+/// Captures the `lg` wire tools of an MCP session; the bridge contract is already captured as
+/// `acp_system_append`, so no injected blocks are recorded here.
+fn record_mcp_forwarded_tools(task_guard: &ActiveTaskGuard, handle: &McpSessionHandle) {
+    if task_guard.captures_context() {
+        task_guard.record_forwarded_context(
+            crate::telemetry::forwarded_tools_from_description(&handle.describe_catalog()),
+            &[],
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper wires promoted MCP continuation step without extra heap indirection"
@@ -4508,6 +4522,7 @@ fn spawn_resumed_mcp_continuation<B: AcpBackend>(
         resolved_model.as_str(),
     );
     if let Some(handle) = step_lease.mcp_handle() {
+        record_mcp_forwarded_tools(&task_guard, handle);
         let catalog = handle.catalog();
         task_guard.set_tool_context(
             catalog.profile_id,

@@ -1496,6 +1496,67 @@ pub struct FullContextPayload {
     /// Every place the gateway changed the harness context before forwarding it, in message order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewrites: Vec<ContextRewrite>,
+    /// Tool definitions exactly as the gateway sent them upstream (`[]` on older captures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded_tools: Vec<CapturedForwardedTool>,
+    /// System / developer blocks the gateway added on top of the harness prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected_system: Vec<CapturedInjectedBlock>,
+}
+
+/// One tool definition the gateway forwarded upstream for a captured turn.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CapturedForwardedTool {
+    /// Name the model sees on the upstream wire.
+    pub name: String,
+    pub role: CatalogWireRole,
+    #[serde(default)]
+    pub kind: ForwardedToolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Serialized JSON Schema sent upstream, or the custom grammar for a freeform tool.
+    pub input_schema: String,
+    /// Name + description + schema bytes before capture bounding.
+    pub bytes: usize,
+    /// Client tools this definition serves (empty for gateway-only tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serves: Vec<String>,
+}
+
+/// Wire shape of a forwarded tool definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedToolKind {
+    /// JSON Schema function tool.
+    #[default]
+    Function,
+    /// Freeform custom tool (OpenAI Responses `custom`), described by its grammar.
+    Custom,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Origin of a system block the gateway injected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectedBlockKind {
+    /// `<api_gateway_bridge_rules>` or the MCP bridge contract.
+    BridgeRules,
+    /// `<web_tools>` guidance.
+    WebTools,
+    /// Reversible `lg_*` alias note for reserved Codex tool names.
+    ToolAliases,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One system block the gateway added before forwarding the turn.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CapturedInjectedBlock {
+    pub kind: InjectedBlockKind,
+    pub text: String,
+    /// Byte length before capture bounding.
+    pub bytes: usize,
 }
 
 /// Response served by `GET /api/telemetry/context-captures/{task_id}`.

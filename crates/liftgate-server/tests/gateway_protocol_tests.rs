@@ -11752,6 +11752,22 @@ async fn tool_call_io_catalog_and_full_context_capture_follow_an_mcp_cascade() {
         detail["payload"]["assistant_output"],
         "Only src/lib.rs changed."
     );
+    let forwarded = detail["payload"]["forwarded_tools"]
+        .as_array()
+        .expect("lg wire tools captured for the turn");
+    assert!(
+        forwarded
+            .iter()
+            .any(|t| t["name"] == "search_client_tools" && t["role"] == "gateway"),
+        "gateway search tool missing: {forwarded:?}"
+    );
+    assert!(
+        forwarded
+            .iter()
+            .filter(|t| t["role"] != "gateway")
+            .all(|t| t["serves"].as_array().is_some_and(|s| !s.is_empty())),
+        "every non-gateway wire tool names the client tools it serves: {forwarded:?}"
+    );
     assert!(
         detail["payload"]["assistant_reasoning"]
             .as_str()

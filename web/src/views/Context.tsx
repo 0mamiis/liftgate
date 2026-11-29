@@ -5,7 +5,8 @@ import { ProseBlock } from "@/components/CodeBlock";
 import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
 import { MessageTimeline } from "@/components/MessageTimeline";
-import { AcpRequestView, ClientToolsView } from "@/components/PayloadViews";
+import { AcpRequestView } from "@/components/PayloadViews";
+import { RequestStructureView } from "@/components/RequestStructure";
 import { Sheet } from "@/components/ui/dialog";
 import {
   Button,
@@ -45,7 +46,7 @@ interface Banner {
   text: string;
 }
 
-type TabId = "timeline" | "rewrites" | "request" | "output" | "tools";
+type TabId = "timeline" | "structure" | "rewrites" | "request" | "output";
 
 interface CaptureFilter {
   /** Harness profile id, {@link UNKNOWN_HARNESS}, or `"all"`. */
@@ -137,6 +138,9 @@ function ContextSheet({
   const payload = detail.data?.payload ?? null;
   const rewrites = payload?.rewrites ?? [];
   const tracksRewrites = payload?.rewrites !== undefined || record?.rewrite_count !== undefined;
+  // Only agy turns hand `session/prompt` blocks to ACP; other drivers have nothing more to show.
+  const hasAcpRequest =
+    (payload?.outbound_acp_prompt_blocks.length ?? 0) > 0 || Boolean(payload?.tools_delta_xml);
 
   return (
     <Sheet
@@ -206,6 +210,7 @@ function ContextSheet({
                 }}
                 tabs={[
                   { value: "timeline", label: t.tabTimeline, count: payload?.messages.length ?? record.message_count },
+                  { value: "structure", label: t.tabStructure },
                   ...(tracksRewrites
                     ? [
                         {
@@ -215,9 +220,8 @@ function ContextSheet({
                         },
                       ]
                     : []),
-                  { value: "request", label: t.tabRequest },
+                  ...(hasAcpRequest ? [{ value: "request" as const, label: t.tabRequest }] : []),
                   { value: "output", label: t.tabOutput },
-                  { value: "tools", label: t.tabTools, count: payload?.client_tools.length },
                 ]}
               />
             </div>
@@ -243,6 +247,9 @@ function ContextSheet({
                 setTab("rewrites");
               }}
             />
+          )}
+          {payload && tab === "structure" && (
+            <RequestStructureView key={record.task_id} payload={payload} onOpenTimeline={() => setTab("timeline")} />
           )}
           {payload && tab === "rewrites" && (
             <ContextRewritesView
@@ -283,7 +290,6 @@ function ContextSheet({
               />
             </div>
           )}
-          {payload && tab === "tools" && <ClientToolsView tools={payload.client_tools} />}
           {payload?.payload_truncated && <p className="lg-hint m-0">{t.truncated}</p>}
         </>
       )}

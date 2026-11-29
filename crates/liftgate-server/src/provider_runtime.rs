@@ -55,8 +55,9 @@ use liftgate_types::{
         is_code_mode_orchestrator_tool, scrub_terminal_control_noise, strip_billing_noise,
     },
     telemetry::{
-        LowCacheRoutingStrategy, ProviderReadiness, TaskProtocol, ToolCallErrorKind, ToolCallRoute,
-        ToolCallStatus, UpstreamWireSummary,
+        CapturedForwardedTool, CatalogWireRole, ForwardedToolKind, LowCacheRoutingStrategy,
+        ProviderReadiness, TaskProtocol, ToolCallErrorKind, ToolCallRoute, ToolCallStatus,
+        UpstreamWireSummary,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,10 @@ use crate::{
     error::{AcpError, GatewayError},
     mcp_bridge::{McpContentItem, McpSessionHandle, McpToolCallReply, ResolvedMcpIncoming},
     session_pool::SessionPool,
-    telemetry::{TelemetryHub, TurnCompletionDiagnostics, unix_timestamp_ms},
+    telemetry::{
+        TelemetryHub, TurnCompletionDiagnostics, forwarded_tools_from_description,
+        unix_timestamp_ms,
+    },
     tool_calls::{ToolCallOutcome, ToolCallStart},
     turn_runner::{
         ActiveTurnStream, GatewayRuntimeConfig, TurnEvent, execute_normalized_turn_with_provider,
@@ -363,6 +367,55 @@ impl ProviderRuntimeRegistry {
             if let Err(err) = self.probe_provider(&id, &no_agy).await {
                 tracing::debug!(provider = %id, error = ?err, "model catalog refresh failed");
             }
+        }
+    }
+}
+
+/// Upstream definition text of one HTTP wire tool: its grammar when sent as a freeform custom tool.
+fn native_wire_definition(tool: &NativeWireTool) -> (ForwardedToolKind, String) {
+    if tool.is_custom_freeform {
+        let grammar = tool
+            .custom_format
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or_default();
+        (ForwardedToolKind::Custom, grammar)
+    } else {
+        (ForwardedToolKind::Function, tool.input_schema.to_string())
+    }
+}
+
+/// Mirrors upstream tool definitions 1:1 for full-context capture when no `lg` catalog was planned.
+fn plain_forwarded_tools(wire_tools: &[NativeWireTool]) -> Vec<CapturedForwardedTool> {
+    wire_tools
+        .iter()
+        .map(|t| {
+            let (kind, input_schema) = native_wire_definition(t);
+            CapturedForwardedTool {
+                bytes: t
+                    .name
+                    .len()
+                    .saturating_add(t.description.as_deref().map_or(0, str::len))
+                    .saturating_add(input_schema.len()),
+                name: t.name.clone(),
+                role: CatalogWireRole::Direct,
+                kind,
+                description: t.description.clone(),
+                input_schema,
+                serves: vec![t.name.clone()],
+            }
+        })
+        .collect()
+}
+
+/// Rewrites captured catalog definitions that the HTTP codec sends as freeform custom tools.
+fn apply_native_wire_kinds(tools: &mut [CapturedForwardedTool], wire_tools: &[NativeWireTool]) {
+    for tool in tools {
+        if let Some(wire) = wire_tools
+            .iter()
+            .find(|w| w.is_custom_freeform && w.name == tool.name)
+        {
+            (tool.kind, tool.input_schema) = native_wire_definition(wire);
         }
     }
 }
@@ -1355,6 +1408,7 @@ async fn execute_stateless_http_turn(
         &rendered_cow,
         resolved.optimization.strip_billing_noise,
     );
+    let harness_sys_block_count = sys_blocks.len();
 
     let bridge_rules = if resolved.optimization.code_mode_enhancements
         || native_catalog
@@ -1394,6 +1448,32 @@ async fn execute_stateless_http_turn(
         )
     {
         sys_blocks.push(note);
+    }
+    if task_guard.captures_context() {
+        let forwarded = native_catalog.as_ref().map_or_else(
+            || plain_forwarded_tools(&wire_tools),
+            |cat| {
+                let mut tools = forwarded_tools_from_description(&cat.routing_table.describe(cat));
+                apply_native_wire_kinds(&mut tools, &wire_tools);
+                tools.extend(
+                    plain_forwarded_tools(&wire_tools)
+                        .into_iter()
+                        .filter(|t| t.name == GATEWAY_WEB_SEARCH_TOOL)
+                        .map(|mut t| {
+                            t.role = CatalogWireRole::Gateway;
+                            t.serves.clear();
+                            t
+                        }),
+                );
+                tools
+            },
+        );
+        task_guard.record_forwarded_context(
+            forwarded,
+            sys_blocks
+                .get(harness_sys_block_count..)
+                .unwrap_or_default(),
+        );
     }
 
     let cap = cfg.limits.channel_capacity().get();
@@ -2262,6 +2342,7 @@ fn execute_stateful_dialect_turn(
         &rendered,
         resolved.optimization.strip_billing_noise,
     );
+    let harness_sys_block_count = sys_blocks.len();
 
     let (full_prompt_text, full_turn_images) = format_stateful_prompt_slice(&conv_msgs);
 
@@ -2510,6 +2591,45 @@ fn execute_stateful_dialect_turn(
                 .as_ref()
                 .and_then(|c| c.orchestrator_contract().map(|o| o.mode_id()))
         });
+
+    if task_guard.captures_context() {
+        let catalog = fresh_mcp_catalog.as_ref().or(dynamic_catalog.as_ref());
+        let mut forwarded = catalog.map_or_else(Vec::new, |cat| {
+            forwarded_tools_from_description(&cat.routing_table.describe(cat))
+        });
+        if fresh_mcp_catalog.is_none() {
+            // `dynamic_tools` carries the final (possibly `lg_*`-aliased) names sent upstream.
+            forwarded = dynamic_tools
+                .iter()
+                .map(|t| {
+                    let original = alias_to_client
+                        .get(&t.name)
+                        .map_or(t.name.as_str(), String::as_str);
+                    let described = forwarded.iter().find(|f| f.name == original);
+                    CapturedForwardedTool {
+                        name: t.name.clone(),
+                        role: described.map_or(CatalogWireRole::Direct, |f| f.role),
+                        kind: ForwardedToolKind::Function,
+                        description: (!t.description.is_empty()).then(|| t.description.clone()),
+                        input_schema: t.input_schema.to_string(),
+                        bytes: t
+                            .name
+                            .len()
+                            .saturating_add(t.description.len())
+                            .saturating_add(t.input_schema.to_string().len()),
+                        serves: described
+                            .map_or_else(|| vec![original.to_owned()], |f| f.serves.clone()),
+                    }
+                })
+                .collect();
+        }
+        task_guard.record_forwarded_context(
+            forwarded,
+            sys_blocks
+                .get(harness_sys_block_count..)
+                .unwrap_or_default(),
+        );
+    }
 
     let joined_system_instructions = (!sys_blocks.is_empty()).then(|| sys_blocks.join("\n\n"));
     let system_fp = hash_system_instructions(joined_system_instructions.as_deref());

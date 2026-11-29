@@ -144,6 +144,8 @@ export interface ProviderDetail {
   has_stored_key: boolean;
   status: ProviderReadiness | null;
   catalog: ProviderModelEntry[];
+  /** `catalog` without `custom_models` overrides; absent on older gateways. */
+  default_catalog?: ProviderModelEntry[];
 }
 
 /** `GET /api/telemetry/provider-templates`. */
@@ -888,6 +890,36 @@ export interface FullContextPayload extends LowCacheFullRequestPayload {
   assistant_output_truncated?: boolean;
   /** Every place lg changed the harness context before forwarding it, in message order. */
   rewrites?: ContextRewrite[];
+  /** Tool definitions exactly as lg sent them upstream. */
+  forwarded_tools?: CapturedForwardedTool[];
+  /** System blocks lg added on top of the harness prompt. */
+  injected_system?: CapturedInjectedBlock[];
+}
+
+export type ForwardedToolRole =
+  | "orchestrator"
+  | "direct"
+  | "namespace_hub"
+  | "slack_backfill"
+  | "gateway"
+  | "unknown";
+
+export interface CapturedForwardedTool {
+  name: string;
+  role: ForwardedToolRole | (string & {});
+  /** `custom` when sent as a freeform tool; `input_schema` then holds its grammar. */
+  kind?: "function" | "custom" | "unknown" | (string & {});
+  description?: string | null;
+  input_schema: string;
+  bytes: number;
+  /** Client tools this definition serves. */
+  serves?: string[];
+}
+
+export interface CapturedInjectedBlock {
+  kind: "bridge_rules" | "web_tools" | "tool_aliases" | "unknown" | (string & {});
+  text: string;
+  bytes: number;
 }
 
 /** `GET /api/telemetry/context-captures/{task_id}`. */

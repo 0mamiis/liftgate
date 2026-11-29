@@ -1,13 +1,14 @@
 import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, CircleCheck, Play, Save } from "lucide-react";
+import { CircleAlert, CircleCheck, Play, RotateCcw, Save, Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/dialog";
-import { Button, Field, Note, Segmented, Select, SwitchRow } from "@/components/ui";
+import { Button, ConfirmButton, Field, Note, Segmented, Select, SwitchRow, Tabs } from "@/components/ui";
 import {
   ModelLimitsEditor,
   applyLimitDrafts,
   invalidLimitModel,
   limitDraftsFrom,
+  type LimitDefaults,
   type LimitDrafts,
 } from "@/components/ProviderModelLimits";
 import { useGateway } from "@/hooks/gateway";
@@ -25,9 +26,16 @@ import type {
 
 export type EditorTarget = { kind: "new" } | { kind: "edit"; id: string };
 
+/** Delete (custom provider) or reset (built-in) offered in the editor footer. */
+export interface RemovalAction {
+  kind: "remove" | "reset";
+  onConfirm: () => void;
+}
+
 type AuthKind = "none" | "env" | "stored";
 type ProxyMode = "inherit" | "direct" | "custom";
 type OptChoice = "inherit" | "optimized" | "passthrough";
+type EditorTab = "connection" | "models" | "advanced";
 
 interface Draft {
   id: string;
@@ -76,6 +84,11 @@ const PASSTHROUGH: OptimizationPolicy = {
   strip_billing_noise: false,
   spill_truncation: false,
 };
+
+/** Built-in model limits keyed by lower-cased id (empty on gateways without `default_catalog`). */
+function defaultsOf(list: ProviderModelEntry[] | undefined): LimitDefaults {
+  return new Map((list ?? []).map((entry) => [entry.id.toLowerCase(), entry]));
+}
 
 function optChoice(policy: OptimizationPolicy | null | undefined): OptChoice {
   if (!policy) return "inherit";
@@ -141,10 +154,13 @@ function fromDraft(base: ProviderProfile, d: Draft): ProviderProfile {
 
 export function ProviderEditor({
   target,
+  removal,
   onClose,
   onSaved,
 }: {
   target: EditorTarget | null;
+  /** `null` when the provider cannot be removed (the active default). */
+  removal?: RemovalAction | null;
   onClose: () => void;
   onSaved: (id: string) => void;
 }): React.JSX.Element {
@@ -157,9 +173,11 @@ export function ProviderEditor({
   const [hasStoredKey, setHasStoredKey] = useState(false);
   const [catalog, setCatalog] = useState<ProviderModelEntry[]>([]);
   const [limitDrafts, setLimitDrafts] = useState<LimitDrafts>({});
+  const [limitDefaults, setLimitDefaults] = useState<LimitDefaults>(new Map());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<ProviderProbeReport | ProviderProbeFailure | null>(null);
+  const [tab, setTab] = useState<EditorTab>("connection");
   const isNew = target?.kind === "new";
 
   useEffect(() => {
@@ -168,6 +186,7 @@ export function ProviderEditor({
     setError(null);
     setProbe(null);
     setDraft(null);
+    setTab("connection");
     const load = async (): Promise<void> => {
       try {
         if (target.kind === "edit") {
@@ -176,8 +195,10 @@ export function ProviderEditor({
           setBase(detail.profile);
           setDraft(toDraft(detail.profile, false));
           setHasStoredKey(detail.has_stored_key);
+          const defaults = defaultsOf(detail.default_catalog);
           setCatalog(detail.catalog);
-          setLimitDrafts(limitDraftsFrom(detail.catalog));
+          setLimitDefaults(defaults);
+          setLimitDrafts(limitDraftsFrom(detail.catalog, defaults));
         } else {
           const { templates: list } = await client.providerTemplates();
           if (cancelled) return;
@@ -189,6 +210,7 @@ export function ProviderEditor({
           }
           setHasStoredKey(false);
           setCatalog([]);
+          setLimitDefaults(new Map());
           setLimitDrafts({});
         }
       } catch (err) {
@@ -215,15 +237,16 @@ export function ProviderEditor({
     });
   };
 
-  const validation = useMemo((): string | null => {
+  const issue = useMemo((): { tab: EditorTab; text: string } | null => {
     if (!draft) return null;
-    if (!ID_PATTERN.test(draft.id.trim())) return t.invalidId;
-    if (HTTP_DRIVERS.has(draft.driver) && !draft.endpoint.trim()) return t.needEndpoint;
-    if (!draft.defaultModel.trim()) return t.needModel;
-    const badLimit = invalidLimitModel(catalog, limitDrafts);
-    if (badLimit) return t.limitsInvalid(badLimit);
+    if (!ID_PATTERN.test(draft.id.trim())) return { tab: "connection", text: t.invalidId };
+    if (HTTP_DRIVERS.has(draft.driver) && !draft.endpoint.trim()) return { tab: "connection", text: t.needEndpoint };
+    if (!draft.defaultModel.trim()) return { tab: "models", text: t.needModel };
+    const badLimit = invalidLimitModel(catalog, limitDefaults, limitDrafts);
+    if (badLimit) return { tab: "models", text: t.limitsInvalid(badLimit) };
     return null;
-  }, [draft, t, catalog, limitDrafts]);
+  }, [draft, t, catalog, limitDefaults, limitDrafts]);
+  const validation = issue?.text ?? null;
 
   const save = async (andTest: boolean): Promise<void> => {
     if (!draft || !base || validation) return;
@@ -232,7 +255,7 @@ export function ProviderEditor({
     setProbe(null);
     try {
       const profile = fromDraft(base, draft);
-      if (catalog.length > 0) profile.custom_models = applyLimitDrafts(base, catalog, limitDrafts);
+      if (catalog.length > 0) profile.custom_models = applyLimitDrafts(base, catalog, limitDefaults, limitDrafts);
       const key =
         draft.authKind === "stored" && draft.apiKey.trim()
           ? draft.apiKey.trim()
@@ -247,8 +270,10 @@ export function ProviderEditor({
         setProbe(await client.testProvider(profile.id));
         const detail = await client.providerDetail(profile.id).catch(() => null);
         if (detail) {
+          const defaults = defaultsOf(detail.default_catalog);
           setCatalog(detail.catalog);
-          setLimitDrafts(limitDraftsFrom(detail.catalog));
+          setLimitDefaults(defaults);
+          setLimitDrafts(limitDraftsFrom(detail.catalog, defaults));
           setHasStoredKey(detail.has_stored_key);
         }
       } else {
@@ -270,7 +295,7 @@ export function ProviderEditor({
       onOpenChange={(open) => !open && onClose()}
       title={isNew ? t.titleNew : t.titleEdit(target?.kind === "edit" ? target.id : "")}
       description={t.description}
-      className="max-w-[640px]"
+      className="max-w-[760px]"
     >
       {!draft ? (
         error ? (
@@ -282,12 +307,24 @@ export function ProviderEditor({
         )
       ) : (
         <form
-          className="mt-4 flex max-h-[70vh] flex-col gap-4 overflow-y-auto pr-1"
+          className="mt-3 flex max-h-[72vh] flex-col gap-4 overflow-y-auto pr-1"
           onSubmit={(ev) => {
             ev.preventDefault();
             void save(false);
           }}
         >
+          <Tabs<EditorTab>
+            ariaLabel={t.tabsLabel}
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { value: "connection", label: t.tabConnection },
+              { value: "models", label: t.tabModels, count: catalog.length > 0 ? catalog.length : undefined },
+              { value: "advanced", label: t.tabAdvanced },
+            ]}
+          />
+          {tab === "connection" && (
+          <>
           {isNew && (
             <Field label={t.kind} htmlFor="pe-kind">
               <Select
@@ -396,8 +433,13 @@ export function ProviderEditor({
             )}
           </div>
 
+          <SwitchRow title={t.enabled} checked={draft.enabled} onChange={(enabled) => patch({ enabled })} />
+          </>
+          )}
+
+          {tab === "models" && (
+          <>
           <div className="flex flex-col gap-2">
-            <span className="lg-label">{t.models}</span>
             <datalist id={modelListId}>
               {catalog.map((model) => (
                 <option key={model.id} value={model.id}>
@@ -426,8 +468,12 @@ export function ProviderEditor({
               ))}
             </div>
             <p className="lg-hint m-0">{t.modelsHint(catalog.length)}</p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <span className="lg-label">{t.limitsTitle}</span>
             <ModelLimitsEditor
               catalog={catalog}
+              defaults={limitDefaults}
               drafts={limitDrafts}
               onChange={(id, p) =>
                 setLimitDrafts((prev) => {
@@ -438,7 +484,11 @@ export function ProviderEditor({
               t={t}
             />
           </div>
+          </>
+          )}
 
+          {tab === "advanced" && (
+          <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-2">
               <span className="lg-label">{t.proxy}</span>
@@ -482,11 +532,13 @@ export function ProviderEditor({
               <span className="lg-label">{t.capabilities}</span>
               <SwitchRow
                 title={t.nativeSearch}
+                hint={t.nativeSearchHint}
                 checked={draft.nativeSearch ?? false}
                 onChange={(nativeSearch) => patch({ nativeSearch })}
               />
               <SwitchRow
                 title={t.gatewaySearch}
+                hint={t.gatewaySearchHint}
                 checked={draft.gatewaySearch}
                 onChange={(gatewaySearch) => patch({ gatewaySearch })}
               />
@@ -500,11 +552,20 @@ export function ProviderEditor({
             </div>
           )}
 
-          <SwitchRow title={t.enabled} checked={draft.enabled} onChange={(enabled) => patch({ enabled })} />
+          {!isHttp && <p className="lg-hint m-0">{t.capabilitiesCli}</p>}
+          </>
+          )}
 
-          {(validation || error) && (
+          {(issue || error) && (
             <Note tone="err" icon={<CircleAlert />}>
-              {error ?? validation}
+              <span className="inline-flex flex-wrap items-center gap-2">
+                {error ?? issue?.text}
+                {!error && issue && issue.tab !== tab && (
+                  <Button size="sm" variant="ghost" onClick={() => setTab(issue.tab)}>
+                    {t.goFix}
+                  </Button>
+                )}
+              </span>
             </Note>
           )}
           {probe && (
@@ -516,6 +577,17 @@ export function ProviderEditor({
           )}
 
           <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-surface pt-2">
+            {!isNew && removal && (
+              <span className="mr-auto">
+                <ConfirmButton
+                  label={removal.kind === "reset" ? m.providers.resetBuiltin : m.providers.remove}
+                  confirmLabel={removal.kind === "reset" ? m.providers.confirmReset : m.providers.confirmRemove}
+                  icon={removal.kind === "reset" ? <RotateCcw /> : <Trash2 />}
+                  disabled={busy}
+                  onConfirm={removal.onConfirm}
+                />
+              </span>
+            )}
             <Button type="button" variant="ghost" onClick={onClose}>
               {t.cancel}
             </Button>

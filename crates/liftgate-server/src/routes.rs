@@ -5861,6 +5861,7 @@ async fn handle_get_provider_detail<B: AcpBackend>(
         "has_stored_key": registry.has_stored_key(&id),
         "status": registry.readiness(&id),
         "catalog": registry.catalog_for(&id).unwrap_or_default(),
+        "default_catalog": registry.default_catalog_for(&id).unwrap_or_default(),
     }))
     .into_response()
 }

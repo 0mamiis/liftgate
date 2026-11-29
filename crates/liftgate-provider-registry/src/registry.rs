@@ -497,6 +497,19 @@ impl ProviderRegistry {
         Some(profile.merged_models(discovered.get(id).map(Vec::as_slice)))
     }
 
+    /// The catalog `id` would serve without its `custom_models` overrides: curated, discovered
+    /// and driver-default limits, so editors can show what an override replaces.
+    #[must_use]
+    pub fn default_catalog_for(&self, id: &ProviderId) -> Option<Vec<ProviderModelEntry>> {
+        let mut profile = self.read_guard().config.get(id).cloned()?;
+        profile.custom_models.clear();
+        let discovered = self
+            .discovered
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(profile.merged_models(discovered.get(id).map(Vec::as_slice)))
+    }
+
     /// Returns `(default_model, available_models)` advertised for `target_id`.
     #[must_use]
     pub fn models_for_provider(

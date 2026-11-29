@@ -27,10 +27,11 @@ use liftgate_types::{
     session_key::{WebToolBridgeConfig, truncate_head_tail_lines},
     telemetry::{
         AutoUpdateTelemetrySummary, CacheTelemetrySummary, CapturedAcpPromptBlock,
-        CapturedFullMessage, CapturedFullPart, CapturedMessageSummary, CapturedToolSpec,
-        ContextCaptureDetailResponse, ContextCaptureRecord, ContextCaptureSummary,
-        ContextCapturesResponse, ContextRewrite, ContextRewriteKind, ContextSegment,
-        ContextSegmentKey, ElasticIoTelemetry, FullContextPayload, GatewayMetricsSummary,
+        CapturedForwardedTool, CapturedFullMessage, CapturedFullPart, CapturedInjectedBlock,
+        CapturedMessageSummary, CapturedToolSpec, ContextCaptureDetailResponse,
+        ContextCaptureRecord, ContextCaptureSummary, ContextCapturesResponse, ContextRewrite,
+        ContextRewriteKind, ContextSegment, ContextSegmentKey, ElasticIoTelemetry,
+        ForwardedToolKind, FullContextPayload, GatewayMetricsSummary, InjectedBlockKind,
         LowCacheDiagnosticCause, LowCacheFullRequestPayload, LowCacheHitReason, LowCacheHitRecord,
         LowCacheHitsResponse, LowCachePayloadDetailResponse, LowCacheRequestCapture,
         LowCacheRequestMetrics, LowCacheRoutingStrategy, TaskPhase, TaskProtocol, TaskSnapshot,
@@ -91,6 +92,13 @@ const CONTEXT_REWRITE_BUDGET: PayloadBudget = PayloadBudget {
     per_image: 0,
     images_total: 0,
 };
+/// Bounds for forwarded tool definitions and injected system blocks kept per capture.
+const CONTEXT_STRUCTURE_BUDGET: PayloadBudget = PayloadBudget {
+    per_part: 256 * 1024,
+    total: 4 * 1024 * 1024,
+    per_image: 0,
+    images_total: 0,
+};
 /// Reasoning / output text retained per turn for full-context capture.
 const MAX_CAPTURED_TURN_TEXT_BYTES: usize = 1024 * 1024;
 /// Sessions whose latest context composition is kept for the tool catalog view.
@@ -102,6 +110,7 @@ const _: () = assert!(
     LOW_CACHE_PAYLOAD_BUDGET.per_part <= LOW_CACHE_PAYLOAD_BUDGET.total
         && CONTEXT_CAPTURE_PAYLOAD_BUDGET.per_part <= CONTEXT_CAPTURE_PAYLOAD_BUDGET.total
         && CONTEXT_REWRITE_BUDGET.per_part <= CONTEXT_REWRITE_BUDGET.total
+        && CONTEXT_STRUCTURE_BUDGET.per_part <= CONTEXT_STRUCTURE_BUDGET.total
         && LOW_CACHE_PAYLOAD_BUDGET.per_image <= LOW_CACHE_PAYLOAD_BUDGET.images_total
         && CONTEXT_CAPTURE_PAYLOAD_BUDGET.per_image <= CONTEXT_CAPTURE_PAYLOAD_BUDGET.images_total,
     "a single payload part must fit inside its payload budget"
@@ -1765,6 +1774,9 @@ struct TurnTextCapture {
     output_truncated: bool,
     tool_result_rewrites: Vec<PendingToolResultRewrite>,
     tool_result_rewrite_bytes: usize,
+    forwarded_tools: Vec<CapturedForwardedTool>,
+    injected_system: Vec<CapturedInjectedBlock>,
+    structure_truncated: bool,
 }
 
 /// A client tool result the gateway changed before handing it back to the model.
@@ -1783,6 +1795,50 @@ struct PendingToolResultRewrite {
 }
 
 /// Head/tail bounds `raw` within both the per-part and remaining turn rewrite budgets.
+/// Names the origin of a gateway-injected system block from its leading tag.
+fn classify_injected_block(text: &str) -> InjectedBlockKind {
+    let head = text.trim_start();
+    if head.starts_with("<web_tools>") {
+        InjectedBlockKind::WebTools
+    } else if head.starts_with("<caller_tool_aliases>") {
+        InjectedBlockKind::ToolAliases
+    } else {
+        InjectedBlockKind::BridgeRules
+    }
+}
+
+/// Converts a described `lg` catalog into captured upstream tool definitions, keeping `tools/list` order.
+#[must_use]
+pub fn forwarded_tools_from_description(
+    desc: &liftgate_tool_virtualizer::CatalogDescription,
+) -> Vec<CapturedForwardedTool> {
+    desc.wire_tools
+        .iter()
+        .map(|wire| {
+            let mut serves: Vec<String> = desc
+                .tools
+                .iter()
+                .filter(|t| t.wire_name.as_deref() == Some(wire.wire_name.as_str()))
+                .map(|t| t.client_name.clone())
+                .collect();
+            for folded in &wire.folded_actions {
+                if !serves.contains(folded) {
+                    serves.push(folded.clone());
+                }
+            }
+            CapturedForwardedTool {
+                name: wire.wire_name.clone(),
+                role: wire.role,
+                kind: ForwardedToolKind::Function,
+                description: wire.description.clone(),
+                input_schema: wire.input_schema.clone(),
+                bytes: wire.bytes,
+                serves,
+            }
+        })
+        .collect()
+}
+
 fn bound_rewrite_text(raw: &str, used_bytes: &mut usize, truncated: &mut bool) -> String {
     let remaining = CONTEXT_REWRITE_BUDGET.total.saturating_sub(*used_bytes);
     let cap = remaining.min(CONTEXT_REWRITE_BUDGET.per_part);
@@ -1985,6 +2041,48 @@ impl ActiveTaskGuard {
             Ok(mut g) => *g = Some(summary),
             Err(p) => *p.into_inner() = Some(summary),
         }
+    }
+
+    /// `true` when this turn keeps a full-context capture; callers skip building capture-only data otherwise.
+    #[must_use]
+    pub const fn captures_context(&self) -> bool {
+        self.text_capture.is_some()
+    }
+
+    /// Keeps the tool definitions sent upstream and the system blocks the gateway injected.
+    pub fn record_forwarded_context(&self, tools: Vec<CapturedForwardedTool>, injected: &[String]) {
+        let Some(capture) = self.text_capture.as_ref() else {
+            return;
+        };
+        let per_part = CONTEXT_STRUCTURE_BUDGET.per_part;
+        let mut remaining = CONTEXT_STRUCTURE_BUDGET.total;
+        let mut truncated = false;
+        let injected_system = injected
+            .iter()
+            .map(|text| CapturedInjectedBlock {
+                kind: classify_injected_block(text),
+                bytes: text.len(),
+                text: bound_part_string(text, &mut remaining, per_part, &mut truncated),
+            })
+            .collect();
+        let forwarded_tools = tools
+            .into_iter()
+            .map(|mut tool| {
+                tool.description = tool
+                    .description
+                    .map(|d| bound_part_string(&d, &mut remaining, per_part, &mut truncated));
+                tool.input_schema =
+                    bound_part_string(&tool.input_schema, &mut remaining, per_part, &mut truncated);
+                tool
+            })
+            .collect();
+        let mut buf = match capture.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        buf.forwarded_tools = forwarded_tools;
+        buf.injected_system = injected_system;
+        buf.structure_truncated = truncated;
     }
 
     pub fn bind_session(&self, session_id: &str, reused: bool, resolved_model: &str) {
@@ -2768,6 +2866,9 @@ impl ActiveTaskGuard {
             output_truncated,
             tool_result_rewrites,
             tool_result_rewrite_bytes: _,
+            forwarded_tools,
+            injected_system,
+            structure_truncated,
         } = {
             let mut buf = match capture.lock() {
                 Ok(g) => g,
@@ -2815,10 +2916,12 @@ impl ActiveTaskGuard {
             assistant_reasoning_truncated: reasoning_truncated,
             assistant_output_truncated: output_truncated,
             rewrites,
+            forwarded_tools,
+            injected_system,
         };
         // One indicator for "this capture is incomplete", wherever the cut happened.
         payload.request.payload_truncated |=
-            reasoning_truncated || output_truncated || rewrites_truncated;
+            reasoning_truncated || output_truncated || rewrites_truncated || structure_truncated;
         Some(PendingContextCapture {
             slot,
             ticket,

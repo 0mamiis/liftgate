@@ -35,6 +35,7 @@ import type {
   ModelPricingEntry,
   ModelUsage,
   PricingResponse,
+  ProviderModelEntry,
   ProviderTelemetrySummary,
   SessionSummary,
   SessionToolCatalog,
@@ -1205,7 +1206,34 @@ function buildPayload(session: DemoSession, turn: number, taskId: string): FullC
     assistant_reasoning: "需要先看遥测存储的结构，再决定工具调用记录放在哪一层。环形缓冲要同时限制条数和总字节数。",
     assistant_output: "已完成这一步，接下来继续校验编译并补充测试。\n\n- 新增 `tool_calls.rs`，实现有界环形缓冲\n- `telemetry.rs` 接入淘汰逻辑\n- 下一步：补上 `/api/telemetry/tool-calls` 路由",
     rewrites,
+    forwarded_tools: catalog.wire_tools.map((w) => {
+      const serves = catalog.tools.filter((t) => t.wire_name === w.wire_name).map((t) => t.client_name);
+      for (const folded of w.folded_actions) if (!serves.includes(folded)) serves.push(folded);
+      return { name: w.wire_name, role: w.role, description: w.description, input_schema: w.input_schema, bytes: w.bytes, serves };
+    }),
+    injected_system: session.passthrough
+      ? []
+      : [
+          {
+            kind: "web_tools",
+            text: "<web_tools>\n- For web search use your built-in web search (it can also open a page by URL); do not answer web questions from memory.\n</web_tools>",
+            bytes: 132,
+          },
+        ],
   };
+}
+
+/** Built-in models of a demo provider; `edited` applies one user override to show the limits editor. */
+function demoModelCatalog(defaultModel: string, edited: boolean): ProviderModelEntry[] {
+  const base: ProviderModelEntry[] = [
+    { id: defaultModel, display_name: defaultModel, context_window_tokens: 1_000_000, auto_compact_token_limit: 850_000, harness_context_window_tokens: 500_000, harness_auto_compact_token_limit: 425_000 },
+    { id: `${defaultModel}-mini`, display_name: `${defaultModel} mini`, context_window_tokens: 400_000, auto_compact_token_limit: 340_000 },
+    { id: `${defaultModel}-long`, display_name: `${defaultModel} long`, context_window_tokens: 2_000_000, auto_compact_token_limit: 1_700_000, harness_context_window_tokens: 500_000, harness_auto_compact_token_limit: 425_000 },
+  ];
+  if (!edited) return base;
+  return base.map((m, idx) =>
+    idx === 1 ? { ...m, context_window_tokens: 272_000, auto_compact_token_limit: 230_000, harness_context_window_tokens: 256_000 } : m,
+  );
 }
 
 /* ---------- client ---------- */
@@ -2101,7 +2129,8 @@ export function createDemoClient(): GatewayClient {
         builtin: ["agy", "openai", "anthropic", "gemini", "codex-app-server", "grok-acp"].includes(p.id),
         has_stored_key: p.auth_source === "stored:vault",
         status: p.status ?? null,
-        catalog: [{ id: p.default_model, display_name: p.default_model, context_window_tokens: 1_000_000, auto_compact_token_limit: 850_000 }],
+        catalog: demoModelCatalog(p.default_model, true),
+        default_catalog: demoModelCatalog(p.default_model, false),
       });
     },
     providerTemplates() {

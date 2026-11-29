@@ -27,10 +27,11 @@ use liftgate_types::{
         SessionNewResult, SessionUpdatePayload,
     },
     config::{AcpModeId, GatewayLimits, ModelId, SessionId},
+    provider::OptimizationMode,
     provider::{
         ApiKeySource, ProviderDriverKind, ProviderId, ProviderProfileConfig, ProviderRegistryConfig,
     },
-    telemetry::AcpProcessTelemetry,
+    telemetry::{AcpProcessTelemetry, ForwardedToolKind},
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -346,6 +347,8 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
     let addr = listener.local_addr().unwrap();
     let observed_instructions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let observed_srv = Arc::clone(&observed_instructions);
+    let observed_tools: Arc<Mutex<Vec<Vec<Value>>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_tools_srv = Arc::clone(&observed_tools);
 
     tokio::spawn(async move {
         for _ in 0..2 {
@@ -353,6 +356,8 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
             let req = read_raw_http_body(&mut s).await;
             let instr = req["instructions"].as_str().unwrap_or("").to_owned();
             observed_srv.lock().unwrap().push(instr);
+            let tools = req["tools"].as_array().cloned().unwrap_or_default();
+            observed_tools_srv.lock().unwrap().push(tools);
             let sse = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ack\"}\n\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":5}}}\n\n",
@@ -479,6 +484,57 @@ async fn passthrough_mode_preserves_raw_harness_prompt_and_records_three_stage_w
     assert_eq!(wire.provider_id, "openai");
     assert!(wire.isomorphic_wire);
     assert!(!wire.spill_enabled);
+
+    // The captured request structure must match what the upstream actually received.
+    let sent_tools = observed_tools.lock().unwrap().clone();
+    for record in &caps.records {
+        let passthrough = record.optimization_mode == Some(OptimizationMode::Passthrough);
+        let turn = usize::from(passthrough);
+        let payload = telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        let upstream_named: Vec<&Value> = sent_tools[turn]
+            .iter()
+            .filter(|t| t.get("name").is_some())
+            .collect();
+        assert_eq!(
+            payload.forwarded_tools.len(),
+            upstream_named.len(),
+            "captured tools {:?} vs upstream {upstream_named:?}",
+            payload.forwarded_tools
+        );
+        for tool in &payload.forwarded_tools {
+            let upstream = upstream_named
+                .iter()
+                .find(|t| t["name"] == tool.name.as_str())
+                .unwrap_or_else(|| panic!("{} was captured but never sent", tool.name));
+            assert_eq!(
+                tool.kind == ForwardedToolKind::Custom,
+                upstream["type"] == "custom",
+                "{} kind",
+                tool.name
+            );
+        }
+        let exec = payload
+            .forwarded_tools
+            .iter()
+            .find(|t| t.name == "exec_command")
+            .expect("exec_command forwarded");
+        assert_eq!(exec.serves, vec!["exec_command".to_owned()]);
+        assert!(exec.input_schema.contains("\"cmd\""));
+        for block in &payload.injected_system {
+            assert!(
+                captured_instrs[turn].contains(&block.text),
+                "injected block missing from upstream instructions: {}",
+                block.text
+            );
+        }
+        if passthrough {
+            assert!(payload.injected_system.is_empty());
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -3012,6 +3068,15 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     .unwrap();
     profile["endpoint"] = json!("https://llm.corp.example");
     profile["auth"] = json!({ "kind": "stored" });
+    // Override the default model's limits; the detail must still report the built-in default.
+    let default_model = profile["default_model"].as_str().unwrap().to_owned();
+    profile["custom_models"] = json!([{
+        "id": default_model,
+        "display_name": default_model,
+        "context_window_tokens": 123_000,
+        "auto_compact_token_limit": 100_000,
+        "harness_context_window_tokens": 120_000
+    }]);
     let upsert = json!({ "profile": profile, "api_key": "sk-secret-corp", "create": true });
 
     // Cross-site browser write is rejected before touching state.
@@ -3062,6 +3127,29 @@ async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_w
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["has_stored_key"], true);
     assert_eq!(detail["profile"]["endpoint"], "https://llm.corp.example");
+    let window_of = |list: &Value| {
+        list.as_array()
+            .and_then(|models| models.iter().find(|m| m["id"] == default_model.as_str()))
+            .map(|m| {
+                (
+                    m["context_window_tokens"].clone(),
+                    m["harness_context_window_tokens"].clone(),
+                )
+            })
+    };
+    assert_eq!(
+        window_of(&detail["catalog"]),
+        Some((json!(123_000), json!(120_000))),
+        "catalog serves the override: {detail}"
+    );
+    let (default_window, default_harness) =
+        window_of(&detail["default_catalog"]).expect("default catalog lists the default model");
+    assert_ne!(
+        default_window,
+        json!(123_000),
+        "default catalog ignores custom_models"
+    );
+    assert_eq!(default_harness, Value::Null);
     assert!(!detail.to_string().contains("sk-secret-corp"));
 
     // `create` refuses to overwrite; enable/disable and remove round-trip.
