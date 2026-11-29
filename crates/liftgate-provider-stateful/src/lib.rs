@@ -101,6 +101,46 @@ mod tests {
     }
 
     #[test]
+    fn hosted_web_activity_is_parsed_for_codex_items_and_grok_tool_calls() {
+        use crate::adapters::HostedWebActivity;
+        let codex_search = json!({"type": "webSearch", "id": "ws_1", "query": "", "action": {"type": "search", "queries": ["rfc 2606"]}});
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_search),
+            Some(HostedWebActivity::Search {
+                id: "ws_1".to_owned(),
+                query: Some("rfc 2606".to_owned())
+            })
+        );
+        let codex_open = json!({"type": "webSearch", "id": "ws_2", "action": {"type": "openPage", "url": "https://example.com"}});
+        assert!(matches!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_open),
+            Some(HostedWebActivity::Fetch { ref url, .. }) if url == "https://example.com"
+        ));
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&json!({"type": "agentMessage"})),
+            None
+        );
+        let grok_search = json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "search", "title": "Web search: iana example", "rawInput": {}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_search),
+            Some(HostedWebActivity::Search {
+                id: "t1".to_owned(),
+                query: Some("iana example".to_owned())
+            })
+        );
+        let grok_grep = json!({"toolCallId": "t2", "kind": "search", "title": "Grep TODO", "rawInput": {"pattern": "TODO"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_grep),
+            None
+        );
+        let grok_fetch = json!({"toolCallId": "t3", "kind": "fetch", "title": "Fetch: https://example.com", "rawInput": {}});
+        assert!(matches!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_fetch),
+            Some(HostedWebActivity::Fetch { ref url, .. }) if url == "https://example.com"
+        ));
+    }
+
+    #[test]
     fn codex_dynamic_tools_alias_reserved_shadowed_and_invalid_names_reversibly() {
         let spec = |name: &str| StatefulClientToolSpec {
             name: name.to_owned(),

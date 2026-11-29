@@ -249,6 +249,10 @@ pub struct NormalizedTurnRequest {
     pub enable_native_web_search: bool,
     pub force_native_web_search: bool,
     pub enable_native_web_fetch: bool,
+    /// Web search / fetch were switched on by the gateway for a harness that declares no web
+    /// tools of its own (Oh My Pi, OpenCode without `websearch`); the client never asked for
+    /// hosted web items, so they are not rendered back to it.
+    pub gateway_web_tools_injected: bool,
     pub force_native_web_fetch: bool,
     pub web_fetch_max_uses: Option<u32>,
     pub web_fetch_allowed_domains: Vec<String>,
@@ -882,4 +886,23 @@ mod tests {
             Some(AuxiliaryTaskKind::AwayRecapOrSuggestion)
         );
     }
+}
+
+/// Whether a harness declares its own web search and web fetch tools, as `(search, fetch)`.
+#[must_use]
+pub fn declared_web_tools(tools: &[CanonicalToolSpec]) -> (bool, bool) {
+    let mut search = false;
+    let mut fetch = false;
+    for tool in tools {
+        let name = tool.name.to_ascii_lowercase();
+        search |= matches!(
+            name.as_str(),
+            "web_search" | "websearch" | "search_web" | "google_search" | "exa_search"
+        );
+        fetch |= matches!(
+            name.as_str(),
+            "web_fetch" | "webfetch" | "fetch" | "fetch_url" | "read_url" | "read_url_content"
+        );
+    }
+    (search, fetch)
 }

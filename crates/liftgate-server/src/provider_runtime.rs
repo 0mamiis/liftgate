@@ -18,10 +18,11 @@ use liftgate_provider_registry::{
 };
 use liftgate_provider_stateful::{
     adapters::{
-        DialectTurnOutcome, DynamicToolDisposition, ResumedToolOutput, StatefulClientToolSpec,
-        StatefulDialect, StatefulInputImage, StatefulStreamEvent, StatefulTurnInput,
-        alias_reserved_codex_tool_names, codex_tool_alias_note, execute_session_turn_step,
-        is_grok_cli_program, resume_suspended_session_step, start_dialect_session_with_auth,
+        DialectTurnOutcome, DynamicToolDisposition, HostedWebActivity, ResumedToolOutput,
+        StatefulClientToolSpec, StatefulDialect, StatefulInputImage, StatefulStreamEvent,
+        StatefulTurnInput, alias_reserved_codex_tool_names, codex_tool_alias_note,
+        execute_session_turn_step, is_grok_cli_program, resume_suspended_session_step,
+        start_dialect_session_with_auth,
     },
     pool::{
         PooledDialectSession, StatefulCheckout, StatefulSessionPool, hash_conversation_prefix,
@@ -711,6 +712,23 @@ fn first_message_anchor(
     Some(format!("first:{}", format_conversation_hash_hex(&digest)))
 }
 
+/// Tells the model about web tools the gateway switched on for a harness that declares none
+/// (Oh My Pi, OpenCode): without it, Code Mode harnesses fetch through `eval`/shell or answer
+/// from memory.
+fn web_tools_note(req: &NormalizedTurnRequest, gateway_search: bool) -> Option<String> {
+    if !req.gateway_web_tools_injected {
+        return None;
+    }
+    let search = if gateway_search {
+        "`gateway_web_search`"
+    } else {
+        "the web search tool"
+    };
+    Some(format!(
+        "<web_tools>\n- Web search and web fetch are available here as tools: use {search} for current information and `gateway_web_fetch` (or the WebFetch tool) to read a URL. Call them as top-level tools: they are not callable from inside eval or Code Mode scripts, and shell/curl is not a substitute. Do not answer web questions from memory.\n</web_tools>"
+    ))
+}
+
 fn first_conversational_user_message(messages: &[CanonicalMessage]) -> Option<&CanonicalMessage> {
     messages
         .iter()
@@ -1340,6 +1358,9 @@ async fn execute_stateless_http_turn(
     };
     if let Some(ref rules) = bridge_rules {
         sys_blocks.push(rules.clone());
+    }
+    if let Some(note) = web_tools_note(&req, gateway_search) {
+        sys_blocks.push(note);
     }
 
     let cap = cfg.limits.channel_capacity().get();
@@ -2141,8 +2162,15 @@ fn execute_stateful_dialect_turn(
                     .unwrap_or("codex"),
             )
         });
+    // Claude Code's WebSearch / WebFetch are deferred tools a running Codex thread cannot load;
+    // give `codex app-server` its own live web search (which also opens pages) instead.
+    let (caller_search, caller_fetch) =
+        liftgate_types::canonical::declared_web_tools(&req.client_tools);
+    let codex_hosted_web =
+        matches!(dialect, StatefulDialect::CodexAppServer) && (caller_search || caller_fetch);
+    let effective_native_web_search = req.enable_native_web_search || codex_hosted_web;
     let mut args = if resolved.profile.command_args.is_empty() {
-        dialect.default_args_for_program(&program, req.enable_native_web_search)
+        dialect.default_args_for_program(&program, effective_native_web_search)
     } else {
         resolved.profile.command_args.clone()
     };
@@ -2364,6 +2392,20 @@ fn execute_stateful_dialect_turn(
         }
     }
 
+    if codex_hosted_web {
+        sys_blocks.push(
+            "<web_tools>\n- For web lookups use your built-in web search (it can also open a page by URL). The caller's WebSearch / WebFetch tools cannot be loaded in this session, so do not call ToolSearch for them.\n</web_tools>"
+                .to_owned(),
+        );
+    } else if let Some(note) = web_tools_note(&req, false) {
+        sys_blocks.push(note);
+    } else if matches!(dialect, StatefulDialect::GrokAcp) && req.enable_native_web_search {
+        // Our system prompt replaces Grok's default one, which is where it learns its web tools.
+        sys_blocks.push(
+            "<web_tools>\n- Use the built-in WebSearch tool for anything that needs current web results and WebFetch to read a specific URL; do not answer such requests from memory.\n</web_tools>"
+                .to_owned(),
+        );
+    }
     // `codex app-server` rejects `mcp__*` names and silently shadows caller tools that share a
     // built-in's name (`apply_patch`, `update_plan`, …): expose those under reversible aliases.
     let codex_aliases = if matches!(dialect, StatefulDialect::CodexAppServer) {
@@ -2434,7 +2476,7 @@ fn execute_stateful_dialect_turn(
     task_guard.set_tool_context(harness_id, orch_mode, initial_turn_idx);
 
     let mcp_server_for_worker = cfg.mcp_server.clone();
-    let enable_native_web_search = req.enable_native_web_search;
+    let enable_native_web_search = effective_native_web_search;
     let is_grok_native = is_grok_cli_program(&spawn_cfg.program);
 
     let cap = cfg.limits.channel_capacity().get();
@@ -2605,6 +2647,8 @@ fn execute_stateful_dialect_turn(
         let mut run_outcome: Option<StatefulStepCompletion> = None;
         let mut usage = AcpUsage::default();
         let mut saw_call_usage = false;
+        let mut seen_hosted_web: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut stop_reason = "end_turn".to_owned();
         let mut rpc_err: Option<StatefulRpcError> = None;
         let mut assistant_reasoning = String::new();
@@ -2831,6 +2875,13 @@ fn execute_stateful_dialect_turn(
                                         is_custom,
                                     })
                                     .await;
+                            }
+                            StatefulStreamEvent::HostedWeb(activity) => {
+                                any_client_event_emitted.store(true, Ordering::Release);
+                                if seen_hosted_web.insert(activity.id().to_owned()) {
+                                    record_hosted_web_activity(&task_guard, &events_tx, activity)
+                                        .await;
+                                }
                             }
                             StatefulStreamEvent::Usage(u) => {
                                 // Per model call: a turn may span several calls (gateway-local
@@ -3075,6 +3126,87 @@ fn execute_stateful_dialect_turn(
         cancel_guard,
         worker,
     ))
+}
+
+/// Records a web search / fetch the provider ran with its own built-in tools and mirrors it to
+/// the client as the standard hosted web events.
+async fn record_hosted_web_activity(
+    task_guard: &crate::telemetry::ActiveTaskGuard,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    activity: HostedWebActivity,
+) {
+    let started_ms = unix_timestamp_ms();
+    let (call_id, wire_tool, input, summary) = match activity {
+        HostedWebActivity::Search { id, query } => {
+            task_guard.record_web_search();
+            let _ = events_tx
+                .send(TurnEvent::WebSearch {
+                    call_id: id.clone(),
+                    status: "completed".to_owned(),
+                    query: query.clone(),
+                })
+                .await;
+            let q = query.unwrap_or_default();
+            (
+                id,
+                "web_search",
+                json!({ "query": q }),
+                format!("searched: {q}"),
+            )
+        }
+        HostedWebActivity::Fetch { id, url, pattern } => {
+            task_guard.record_web_fetch();
+            let _ = events_tx
+                .send(TurnEvent::WebFetchStart {
+                    call_id: id.clone(),
+                    url: url.clone(),
+                    pattern: pattern.clone(),
+                })
+                .await;
+            let _ = events_tx
+                .send(TurnEvent::WebFetchComplete {
+                    call_id: id.clone(),
+                    pattern: pattern.clone(),
+                    outcome: WebFetchOutcome::Success {
+                        url: url.clone(),
+                        title: None,
+                        media_type: "text/html".to_owned(),
+                        content: "(fetched by the provider's built-in browser)".to_owned(),
+                    },
+                })
+                .await;
+            (
+                id,
+                "web_fetch",
+                json!({ "url": url, "pattern": pattern }),
+                format!("fetched: {url}"),
+            )
+        }
+    };
+    task_guard.record_local_tool_call(
+        ToolCallStart {
+            call_id,
+            route: ToolCallRoute::ProviderHosted,
+            wire_tool_name: wire_tool.to_owned(),
+            client_tool_name: None,
+            is_orchestrator: false,
+            code_language: None,
+            wire_arguments: input.to_string(),
+            client_arguments: None,
+            v4a_auto_repaired: false,
+        },
+        ToolCallOutcome {
+            status: ToolCallStatus::Ok,
+            error_kind: None,
+            raw_bytes: summary.len(),
+            text: summary,
+            images: Vec::new(),
+            forwarded_output: None,
+            sanitized: false,
+            spilled: false,
+        },
+        started_ms,
+    );
 }
 
 struct ParkedMcpCall {

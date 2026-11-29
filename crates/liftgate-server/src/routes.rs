@@ -894,9 +894,11 @@ async fn handle_create_response<B: AcpBackend>(
 
     let is_stream = normalized.stream;
     let render_opts = OpenAiRenderOptions {
-        emit_web_search_items: normalized.enable_native_web_search,
+        emit_web_search_items: normalized.enable_native_web_search
+            && !normalized.gateway_web_tools_injected,
         force_web_search: normalized.force_native_web_search,
-        emit_web_fetch_items: normalized.enable_native_web_fetch,
+        emit_web_fetch_items: normalized.enable_native_web_fetch
+            && !normalized.gateway_web_tools_injected,
         emit_tool_search_items: tools.iter().any(|t| t.tool_type == "tool_search"),
         include_encrypted_reasoning: normalized.include_encrypted_reasoning,
         query_hint: extract_search_query_hint(&normalized.messages),
@@ -2890,9 +2892,11 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 
     let is_stream = normalized.stream;
     let render_opts = AnthropicRenderOptions {
-        emit_web_search: normalized.enable_native_web_search,
+        emit_web_search: normalized.enable_native_web_search
+            && !normalized.gateway_web_tools_injected,
         force_web_search: normalized.force_native_web_search,
-        emit_web_fetch: normalized.enable_native_web_fetch,
+        emit_web_fetch: normalized.enable_native_web_fetch
+            && !normalized.gateway_web_tools_injected,
         query_hint: extract_search_query_hint(&normalized.messages),
     };
     let msg_id = format!("msg_{}", generate_short_nonce());

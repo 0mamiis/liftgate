@@ -998,6 +998,8 @@ pub enum ToolCallRoute {
     ZeroRttPreflight,
     /// Gateway-hosted tool such as `mcp_lg_gateway_web_fetch`.
     GatewayManaged,
+    /// Built-in tool the upstream provider ran itself (Codex `web_search`, Grok `WebFetch`).
+    ProviderHosted,
     #[serde(other)]
     Unknown,
 }

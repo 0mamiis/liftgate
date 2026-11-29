@@ -600,6 +600,8 @@ export type ToolCallRoute =
   | "zero_rtt_preflight"
   /** Gateway-hosted tool such as `mcp_lg_gateway_web_fetch`. */
   | "gateway_managed"
+  /** Built-in tool the upstream provider ran itself (Codex web search, Grok WebFetch). */
+  | "provider_hosted"
   | "unknown";
 
 export type ToolCallStatus =

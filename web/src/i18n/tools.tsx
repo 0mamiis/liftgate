@@ -16,6 +16,7 @@ const zh = {
     zero_rtt_spill_read: "0-RTT 分片读",
     zero_rtt_preflight: "0-RTT 预检",
     gateway_managed: "网关托管",
+    provider_hosted: "Provider 内置",
     unknown: "未知路由",
   },
   errorKind: {
@@ -234,6 +235,7 @@ const en: ToolsMessages = {
     zero_rtt_spill_read: "0-RTT spill read",
     zero_rtt_preflight: "0-RTT preflight",
     gateway_managed: "Gateway managed",
+    provider_hosted: "Provider built-in",
     unknown: "Unknown route",
   },
   errorKind: {

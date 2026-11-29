@@ -129,6 +129,7 @@ function flowNodes(rec: ToolCallRecord): FlowNode[] {
         },
       ];
     case "gateway_managed":
+    case "provider_hosted":
       return [
         model,
         { caption: f.managed, name: rec.wire_tool_name },

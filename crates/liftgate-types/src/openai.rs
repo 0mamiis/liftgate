@@ -747,6 +747,29 @@ pub fn normalize_responses_request_with_options(
         .as_deref()
         .is_some_and(is_compaction_instructions_prompt);
     let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
+    // Oh My Pi (and OpenCode without a search tool) expose no web tools to custom providers:
+    // switch on the gateway-hosted ones so every provider path can search and fetch.
+    let mut gateway_web_tools_injected = false;
+    if auxiliary_task.is_none()
+        && !is_compaction
+        && matches!(
+            detected_harness,
+            Some(
+                crate::harness_prompt::DetectedHarness::Omp
+                    | crate::harness_prompt::DetectedHarness::OpenCode
+            )
+        )
+    {
+        let (has_search, has_fetch) = crate::canonical::declared_web_tools(&client_tools);
+        if !has_search && !enable_native_web_search {
+            enable_native_web_search = true;
+            gateway_web_tools_injected = true;
+        }
+        if !has_fetch && !enable_native_web_fetch {
+            enable_native_web_fetch = true;
+            gateway_web_tools_injected = true;
+        }
+    }
     let allow_prompt_distillation = auxiliary_task.is_none() && !is_compaction;
 
     let force_native_web_search = enable_native_web_search
@@ -799,6 +822,7 @@ pub fn normalize_responses_request_with_options(
         enable_native_web_search,
         force_native_web_search,
         enable_native_web_fetch,
+        gateway_web_tools_injected,
         force_native_web_fetch,
         web_fetch_max_uses,
         web_fetch_allowed_domains,

@@ -75,6 +75,9 @@ pub enum StatefulStreamEvent {
         arguments_json: String,
         is_custom: bool,
     },
+    /// Web activity the provider ran with its own built-in tools (Codex `webSearch` items,
+    /// Grok `WebSearch` / `WebFetch`), surfaced for telemetry and client web events.
+    HostedWeb(HostedWebActivity),
     /// Usage of one model call (or one turn delta); consumers sum these per HTTP turn.
     Usage(AcpUsage),
     /// Whole-prompt totals reported when an ACP prompt finishes. Only meaningful when no
@@ -85,11 +88,152 @@ pub enum StatefulStreamEvent {
     },
 }
 
+/// One provider-hosted web action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostedWebActivity {
+    Search {
+        id: String,
+        query: Option<String>,
+    },
+    Fetch {
+        id: String,
+        url: String,
+        pattern: Option<String>,
+    },
+}
+
+impl HostedWebActivity {
+    /// Provider call id (a call may be reported more than once; consumers de-duplicate on it).
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Search { id, .. } | Self::Fetch { id, .. } => id,
+        }
+    }
+}
+
+/// Parses a Codex `item/completed` `webSearch` item (`action`: `search` / `open_page` /
+/// `find_in_page`).
+fn codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
+    let ty = item.get("type").and_then(Value::as_str)?;
+    if !matches!(ty, "webSearch" | "web_search") {
+        return None;
+    }
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("web_search")
+        .to_owned();
+    let action = item.get("action");
+    let field = |k: &str| {
+        action
+            .and_then(|a| a.get(k))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    match action.and_then(|a| a.get("type")).and_then(Value::as_str) {
+        Some("openPage" | "open_page" | "findInPage" | "find_in_page") => {
+            Some(HostedWebActivity::Fetch {
+                id,
+                url: field("url")?,
+                pattern: field("pattern"),
+            })
+        }
+        _ => Some(HostedWebActivity::Search {
+            id,
+            query: item
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|q| !q.is_empty())
+                .map(str::to_owned)
+                .or_else(|| field("query"))
+                .or_else(|| {
+                    action
+                        .and_then(|a| a.get("queries"))
+                        .and_then(Value::as_array)
+                        .and_then(|q| q.first())
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }),
+        }),
+    }
+}
+
+/// Parses a Grok ACP `tool_call` for its built-in web tools (`kind: search` with
+/// `rawInput.variant` `WebSearch`/`XSearch` or a `Web search:` title; `kind: fetch`).
+fn grok_hosted_web_activity(upd: &Value) -> Option<HostedWebActivity> {
+    let id = upd
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("tool_call")
+        .to_owned();
+    let title = upd.get("title").and_then(Value::as_str).unwrap_or_default();
+    let raw = |k: &str| {
+        upd.get("rawInput")
+            .and_then(|r| r.get(k))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    match upd.get("kind").and_then(Value::as_str) {
+        Some("search")
+            if matches!(raw("variant").as_deref(), Some("WebSearch" | "XSearch"))
+                || title.starts_with("Web search:")
+                || title.starts_with("X search:") =>
+        {
+            Some(HostedWebActivity::Search {
+                id,
+                query: raw("query").or_else(|| {
+                    title
+                        .split_once(": ")
+                        .map(|(_, q)| q.trim().to_owned())
+                        .filter(|q| !q.is_empty())
+                }),
+            })
+        }
+        _ if raw("variant").as_deref() == Some("WebFetch")
+            || upd.get("kind").and_then(Value::as_str) == Some("fetch") =>
+        {
+            Some(HostedWebActivity::Fetch {
+                id,
+                url: raw("url").or_else(|| title.strip_prefix("Fetch: ").map(str::to_owned))?,
+                pattern: raw("prompt"),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
+    codex_hosted_web_activity(item)
+}
+
+#[cfg(test)]
+pub(crate) fn test_grok_hosted_web_activity(upd: &Value) -> Option<HostedWebActivity> {
+    grok_hosted_web_activity(upd)
+}
+
 impl StatefulDialect {
     #[must_use]
     pub fn default_args(self) -> Vec<String> {
         match self {
             Self::CodexAppServer => vec![
+                // Headless app-server has no browser host; these default-on features made models
+                // reach for an "unavailable browser host" instead of the caller's or built-in web
+                // tools. `-c features.*` only warns on keys an older Codex does not know, unlike
+                // `--disable`, which rejects them.
+                "-c".to_owned(),
+                "features.in_app_browser=false".to_owned(),
+                "-c".to_owned(),
+                "features.browser_use_external=false".to_owned(),
+                "-c".to_owned(),
+                "features.browser_use_full_cdp_access=false".to_owned(),
+                "-c".to_owned(),
+                "features.browser_annotation_api=false".to_owned(),
+                "-c".to_owned(),
+                "features.computer_use=false".to_owned(),
                 "app-server".to_owned(),
                 "--disable".to_owned(),
                 "shell_tool".to_owned(),
@@ -646,8 +790,9 @@ pub async fn start_dialect_session_with_auth(
             }
             let mut allowed_tools = vec!["mcp__lg__*"];
             if enable_native_web_search {
-                allowed_tools.push("WebSearch");
-                allowed_tools.push("WebFetch");
+                // Grok keeps its backend search only when the allowlist also names the
+                // toolset ids; `WebSearch`/`WebFetch` alone silently drop search.
+                allowed_tools.extend(["WebSearch", "WebFetch", "web_search", "web_fetch"]);
             }
 
             let mut meta = serde_json::Map::new();
@@ -1167,6 +1312,13 @@ where
                 {
                     let _ = events_tx
                         .send(Ok(StatefulStreamEvent::ReasoningDelta(delta.to_owned())))
+                        .await;
+                }
+            }
+            "item/completed" => {
+                if let Some(activity) = msg.params.get("item").and_then(codex_hosted_web_activity) {
+                    let _ = events_tx
+                        .send(Ok(StatefulStreamEvent::HostedWeb(activity)))
                         .await;
                 }
             }
@@ -1734,6 +1886,14 @@ async fn forward_acp_notification(
             let u_src = upd.get("usage").unwrap_or(upd);
             if let Some(usage) = parse_acp_usage(u_src) {
                 let _ = events_tx.send(Ok(StatefulStreamEvent::Usage(usage))).await;
+            }
+        }
+        // Grok fills in `kind: fetch` / `variant: WebFetch` only on a later `tool_call_update`.
+        "tool_call" | "tool_call_update" => {
+            if let Some(activity) = grok_hosted_web_activity(upd) {
+                let _ = events_tx
+                    .send(Ok(StatefulStreamEvent::HostedWeb(activity)))
+                    .await;
             }
         }
         // `grok agent stdio`: one `response_completed` per model call, with Messages-style usage
