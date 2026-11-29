@@ -1862,10 +1862,18 @@ pub fn build_native_api_bridge_rules(
     }
     let mut out = String::with_capacity(768);
     out.push_str("<api_gateway_bridge_rules>\n");
-    if matches!(
-        capabilities.tool_dispatch,
-        ToolDispatchStyle::NativeParallel
-    ) {
+    // Codex Code Mode batches independent calls inside one `exec` script; advertising native
+    // parallel calls next to it steers models into fan-outs of direct `exec_command` calls.
+    let codex_exec = matches!(
+        orchestrator,
+        Some(McpOrchestratorContract::CodexExec { .. })
+    );
+    if !codex_exec
+        && matches!(
+            capabilities.tool_dispatch,
+            ToolDispatchStyle::NativeParallel
+        )
+    {
         out.push_str(
             "- Native parallel tool calls are supported: emit independent read, search, or check tool calls in parallel in the same turn whenever safe.\n",
         );
@@ -1878,7 +1886,8 @@ pub fn build_native_api_bridge_rules(
                 has_update_plan,
             } => {
                 out.push_str(&format!(
-                    "- Codex Code Mode (`{mcp_name}`): pass raw JavaScript in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`), fan out reads via `await Promise.all([tools.exec_command(...), ...])`, and emit concise output via `text(...)`.\n"
+                    "- Codex Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ commands, reads, searches, or checks as ONE `{mcp_name}` script (independent calls via `await Promise.all([tools.exec_command(...), ...])`, dependent calls chained in the same script) and print only what you need via `text(...)` (<= 8 KB). Call top-level `exec_command` only for a single command, an interactive PTY session (`write_stdin`), or a long-running process you poll.\n\
+                     - `{mcp_name}` takes raw JavaScript in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`); `tools.exec_command(...)` resolves to `{{ output, exit_code, session_id, wall_time_seconds }}`.\n"
                 ));
                 if has_apply_patch {
                     out.push_str(
@@ -1994,9 +2003,15 @@ pub fn build_codex_app_server_bridge_rules(
     out.push_str(
         "- You are serving an external coding harness through Liftgate. Execute all workspace reads, edits, and shell commands strictly via the caller's declared tools; never rely on gateway-host tools.\n",
     );
-    out.push_str(
-        "- Emit independent read, search, and verification tool calls in parallel in the same turn whenever safe.\n",
-    );
+    // Codex Code Mode batches independent calls inside one `exec` script instead.
+    if !matches!(
+        orchestrator,
+        Some(McpOrchestratorContract::CodexExec { .. })
+    ) {
+        out.push_str(
+            "- Emit independent read, search, and verification tool calls in parallel in the same turn whenever safe.\n",
+        );
+    }
     if let Some(inner) = build_native_api_bridge_rules(
         capabilities,
         orchestrator,
@@ -2034,9 +2049,14 @@ pub fn build_grok_acp_bridge_rules(
     out.push_str(&format!(
         "- You are serving an external coding harness via Liftgate ACP. Caller tools are mounted on MCP server `{mcp_server_name}` as `{prefix}<tool>`: invoke them via `use_tool` with `{{\"tool_name\": \"{prefix}<tool>\", \"tool_input\": {{ ... }}}}` (use `search_tool` with `{{\"query\": \"{mcp_server_name} <keyword>\"}}` when you need an unfamiliar tool's parameter schema). Never invoke internal Grok host tools or `x.ai/*` operations.\n"
     ));
-    out.push_str(
-        "- Native parallel tool calls are supported: emit independent `use_tool` calls in parallel in the same turn whenever safe.\n",
-    );
+    if !matches!(
+        orchestrator,
+        Some(McpOrchestratorContract::CodexExec { .. })
+    ) {
+        out.push_str(
+            "- Native parallel tool calls are supported: emit independent `use_tool` calls in parallel in the same turn whenever safe.\n",
+        );
+    }
     if let Some(contract) = orchestrator {
         match contract {
             McpOrchestratorContract::CodexExec {
@@ -2045,7 +2065,7 @@ pub fn build_grok_acp_bridge_rules(
                 ..
             } => {
                 out.push_str(&format!(
-                    "- Codex Code Mode (`{prefix}exec` via `use_tool`): pass `{{\"tool_name\": \"{prefix}exec\", \"tool_input\": {{\"code\": \"...\"}}}}` (bare V8 isolate with `btoa`/`atob`, no Node `fs`/`process`/`require`) and fan out parallel reads via `await Promise.all(...)`.\n"
+                    "- Codex Code Mode (`{prefix}exec` via `use_tool`) is the default for workspace work: run any step that needs 2+ commands, reads, searches, or checks as ONE `{prefix}exec` script (independent calls via `await Promise.all(...)`, dependent calls chained in the same script) and print only what you need via `text(...)`; call `{prefix}exec_command` only for a single command or an interactive PTY session. Pass `{{\"tool_name\": \"{prefix}exec\", \"tool_input\": {{\"code\": \"...\"}}}}` (bare V8 isolate with `btoa`/`atob`, no Node `fs`/`process`/`require`).\n"
                 ));
                 if has_apply_patch {
                     out.push_str(&format!(
@@ -2123,6 +2143,48 @@ fn collapse_underscore_runs(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_exec_bridge_rules_make_code_mode_the_default() {
+        let codex = Some(McpOrchestratorContract::CodexExec {
+            mcp_name: "exec",
+            has_apply_patch: true,
+            has_update_plan: true,
+        });
+        let caps = ProviderCapabilities::for_driver(ProviderDriverKind::AnthropicMessages);
+        let native =
+            build_native_api_bridge_rules(&caps, codex, &[], false, false).unwrap_or_default();
+        assert!(native.contains("Codex Code Mode (`exec`) is the default for workspace work"));
+        assert!(native.contains("Call top-level `exec_command` only for a single command"));
+        assert!(
+            !native.contains("Native parallel tool calls are supported"),
+            "parallel direct calls compete with Code Mode batching: {native}"
+        );
+
+        let app_server = build_codex_app_server_bridge_rules(&caps, codex, &[], false, false);
+        assert!(app_server.contains("is the default for workspace work"));
+        assert!(
+            !app_server.contains("tool calls in parallel"),
+            "parallel direct calls compete with Code Mode batching: {app_server}"
+        );
+
+        let grok = build_grok_acp_bridge_rules("lg", codex, &[], false, false);
+        assert!(grok.contains("Codex Code Mode (`lg__exec` via `use_tool`) is the default"));
+        assert!(!grok.contains("Native parallel tool calls are supported"));
+
+        // Harnesses without Code Mode keep the native parallel-call hint.
+        let claude = build_native_api_bridge_rules(
+            &caps,
+            Some(McpOrchestratorContract::ClaudeBashFirst {
+                bash_mcp_name: "Bash",
+            }),
+            &[],
+            false,
+            false,
+        )
+        .unwrap_or_default();
+        assert!(claude.contains("Native parallel tool calls are supported"));
+    }
 
     #[test]
     fn harness_limits_cap_long_context_models_at_500k() {
