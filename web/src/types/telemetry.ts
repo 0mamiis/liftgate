@@ -800,6 +800,8 @@ export interface SessionToolCatalog {
 export interface ContextCaptureSummary {
   revision: number;
   enabled: boolean;
+  /** Failed turns are captured (request, error, tool calls) even while `enabled` is off. */
+  capture_failures?: boolean;
   max_records: number;
   max_total_bytes: number;
   stored_records: number;
@@ -827,6 +829,8 @@ export interface ContextCaptureRecord {
   prompt_preview: string;
   /** Places lg rewrote the harness context before forwarding; absent on older captures. */
   rewrite_count?: number;
+  /** Bounded error preview; present only when the turn failed. */
+  error?: string | null;
 }
 
 export type ContextRewriteKind =
@@ -894,6 +898,10 @@ export interface FullContextPayload extends LowCacheFullRequestPayload {
   forwarded_tools?: CapturedForwardedTool[];
   /** System blocks lg added on top of the harness prompt. */
   injected_system?: CapturedInjectedBlock[];
+  /** Error that ended the turn; absent for completed turns. */
+  error?: string | null;
+  /** Tool calls of this turn plus those whose results arrived with its request (failed turns). */
+  tool_calls?: ToolCallDetail[];
 }
 
 export type ForwardedToolRole =
@@ -931,6 +939,7 @@ export interface ContextCaptureDetailResponse {
 /** Body of `POST /api/telemetry/context-capture`. */
 export interface ContextCaptureConfigUpdate {
   enabled?: boolean;
+  capture_failures?: boolean;
   max_records?: number;
   /** Disk quota in MiB (16..=65536). */
   max_total_mib?: number;

@@ -1509,6 +1509,7 @@ export function createDemoClient(): GatewayClient {
   const contextSummary: ContextCaptureSummary = {
     revision: 1,
     enabled: true,
+    capture_failures: true,
     max_records: 200,
     max_total_bytes: 512 * 1024 * 1024,
     stored_records: 0,
@@ -1540,6 +1541,13 @@ export function createDemoClient(): GatewayClient {
         rewrite_count: session ? buildPayload(session, turn, task.task_id).rewrites?.length : 0,
       };
     });
+  // One failed turn, so the failure filter, error note and tool-call tab have something to show.
+  const failedDemo = contextRecords[1];
+  if (failedDemo) {
+    failedDemo.error =
+      "upstream provider kiro returned HTTP 500: stream ended without a terminal event after tool call `exec`";
+    failedDemo.output_tokens = 0;
+  }
   const refreshContextSummary = (): void => {
     contextSummary.stored_records = contextRecords.length;
     contextSummary.stored_bytes = contextRecords.reduce((sum, r) => sum + r.payload_bytes, 0);
@@ -2232,10 +2240,19 @@ export function createDemoClient(): GatewayClient {
       const record = contextRecords.find((r) => r.task_id === taskId);
       const session = sessionOf(record?.session_id ?? null);
       if (!record || !session) return Promise.reject(new ApiError(404, "capture not found"));
-      return wait({ record, payload: buildPayload(session, record.session_turn_index, taskId) }, 200);
+      const payload = buildPayload(session, record.session_turn_index, taskId);
+      if (record.error) {
+        payload.error = record.error;
+        payload.tool_calls = [...details.values()]
+          .filter((d) => d.session_id === record.session_id)
+          .slice(-3)
+          .map((d, idx, arr) => (idx === arr.length - 1 ? { ...d, status: "error" as const } : d));
+      }
+      return wait({ record, payload }, 200);
     },
     updateContextCapture(update: ContextCaptureConfigUpdate): Promise<ContextCaptureSummary> {
       if (update.enabled !== undefined) contextSummary.enabled = update.enabled;
+      if (update.capture_failures !== undefined) contextSummary.capture_failures = update.capture_failures;
       if (update.max_records !== undefined) contextSummary.max_records = update.max_records;
       if (update.max_total_mib !== undefined) contextSummary.max_total_bytes = update.max_total_mib * 1024 * 1024;
       contextRecords = contextRecords.slice(0, contextSummary.max_records);

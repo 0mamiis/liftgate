@@ -266,6 +266,7 @@ pub async fn run_serve_with_hook(
         tool_calls: ToolCallLimits::default(),
         context_capture: ContextCaptureConfig {
             enabled: capture_full_context,
+            capture_failures: settings.capture_failed_turns,
             max_records: max_context_captures,
             max_disk: max_context_capture_mib,
             dir: Some(context_capture_dir),

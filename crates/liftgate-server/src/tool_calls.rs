@@ -6,7 +6,7 @@
 //! stored field is clipped to a per-field cap, and the whole buffer is bounded by record count
 //! and total bytes, evicting the oldest records first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use liftgate_tool_virtualizer::strip_call_prefix;
 use liftgate_types::{
@@ -720,7 +720,43 @@ impl ToolCallStore {
     #[must_use]
     pub fn detail(&self, call_id: &str) -> Option<ToolCallDetail> {
         let entry = self.entry(call_key(call_id))?;
-        Some(ToolCallDetail {
+        Some(Self::entry_detail(entry))
+    }
+
+    /// Calls emitted by `task_id` plus the calls answered by `result_call_ids`, oldest first,
+    /// bounded to `max_entries` and `byte_budget` retained bytes. The flag is `true` when calls
+    /// were left out to stay within the bounds.
+    #[must_use]
+    pub fn details_for_task(
+        &self,
+        task_id: &str,
+        result_call_ids: &[&str],
+        max_entries: usize,
+        byte_budget: usize,
+    ) -> (Vec<ToolCallDetail>, bool) {
+        let task_key = capped_label(task_id);
+        let result_keys: HashSet<&str> = result_call_ids.iter().map(|id| call_key(id)).collect();
+        let mut out = Vec::new();
+        let mut used = 0_usize;
+        let mut truncated = false;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.record.task_id == task_key || result_keys.contains(e.key.as_str()))
+        {
+            let next = used.saturating_add(entry.retained_bytes);
+            if out.len() >= max_entries || next > byte_budget {
+                truncated = true;
+                continue;
+            }
+            used = next;
+            out.push(Self::entry_detail(entry));
+        }
+        (out, truncated)
+    }
+
+    fn entry_detail(entry: &ToolCallEntry) -> ToolCallDetail {
+        ToolCallDetail {
             record: entry.record.clone(),
             wire_arguments: entry.wire_arguments.clone(),
             client_arguments: entry.client_arguments.clone(),
@@ -730,7 +766,7 @@ impl ToolCallStore {
             input_truncated: entry.input_truncated,
             output_truncated: entry.output_truncated,
             forwarded_output_truncated: entry.forwarded_output_truncated,
-        })
+        }
     }
 
     fn position_of(&self, seq: u64) -> Option<usize> {

@@ -5,6 +5,9 @@
 //! model output) to `~/.liftgate/context-captures/ctx-<task_id>.json`. An index file keeps the
 //! list cheap to serve, and both a record-count and a disk quota evict the oldest captures.
 //!
+//! Failed turns are captured by default even while full capture is off, together with their
+//! error and tool calls, and are evicted only after every successful capture is gone.
+//!
 //! Payloads are written off the async workers. Each completed turn first takes a
 //! [`CaptureTicket`]: its sequence keeps the index in turn order however the writers finish, and
 //! its generation lets clearing (or switching capture off) reject writers that are still running.
@@ -37,6 +40,9 @@ pub const DEFAULT_MAX_PENDING_CAPTURE_WRITES: NonZeroUsize = NonZeroUsize::MIN.s
 pub struct ContextCaptureConfig {
     /// Capture every completed turn (`false` by default).
     pub enabled: bool,
+    /// Capture failed turns, with their request and tool calls, even when `enabled` is off
+    /// (`true` by default). Failures share the quota and are evicted after successful captures.
+    pub capture_failures: bool,
     pub max_records: ContextCaptureRecordLimit,
     pub max_disk: ContextCaptureDiskMib,
     /// Directory holding payload files and the index (`None` disables capture entirely).
@@ -51,12 +57,22 @@ impl Default for ContextCaptureConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            capture_failures: true,
             max_records: ContextCaptureRecordLimit::default(),
             max_disk: ContextCaptureDiskMib::default(),
             dir: None,
             max_pending_writes: DEFAULT_MAX_PENDING_CAPTURE_WRITES,
         }
     }
+}
+
+/// Runtime capture settings; `None` fields keep their current value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextCaptureUpdate {
+    pub enabled: Option<bool>,
+    pub capture_failures: Option<bool>,
+    pub max_records: Option<ContextCaptureRecordLimit>,
+    pub max_disk: Option<ContextCaptureDiskMib>,
 }
 
 /// Reservation taken when a turn completes, before its payload is written.
@@ -131,6 +147,7 @@ struct StoredCapture {
 /// In-memory index of captured turns plus their quota bookkeeping.
 pub struct ContextCaptureStore {
     enabled: bool,
+    capture_failures: bool,
     max_records: ContextCaptureRecordLimit,
     max_disk: ContextCaptureDiskMib,
     dir: Option<PathBuf>,
@@ -185,6 +202,7 @@ impl ContextCaptureStore {
         let last_capture_seq = records.back().map_or(0, |c| c.seq);
         let mut store = Self {
             enabled: config.enabled,
+            capture_failures: config.capture_failures,
             max_records: config.max_records,
             max_disk: config.max_disk,
             dir: config.dir,
@@ -208,6 +226,12 @@ impl ContextCaptureStore {
         self.enabled && self.dir.is_some()
     }
 
+    /// `true` when failed turns should be captured.
+    #[must_use]
+    pub const fn captures_failures(&self) -> bool {
+        (self.enabled || self.capture_failures) && self.dir.is_some()
+    }
+
     #[must_use]
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
@@ -218,6 +242,7 @@ impl ContextCaptureStore {
         ContextCaptureSummary {
             revision: self.revision,
             enabled: self.enabled,
+            capture_failures: self.capture_failures,
             max_records: self.max_records.get(),
             max_total_bytes: self.max_disk.bytes(),
             stored_records: self.records.len(),
@@ -254,18 +279,23 @@ impl ContextCaptureStore {
     }
 
     /// Applies new settings and returns records evicted by a smaller quota.
-    pub fn update_config(
-        &mut self,
-        enabled: Option<bool>,
-        max_records: Option<ContextCaptureRecordLimit>,
-        max_disk: Option<ContextCaptureDiskMib>,
-    ) -> Vec<ContextCaptureRecord> {
+    pub fn update_config(&mut self, update: ContextCaptureUpdate) -> Vec<ContextCaptureRecord> {
+        let ContextCaptureUpdate {
+            enabled,
+            capture_failures,
+            max_records,
+            max_disk,
+        } = update;
+        let was_capturing = (self.enabled, self.captures_failures());
         if let Some(flag) = enabled {
-            if self.enabled && !flag {
-                // Writers still finishing turns from before the switch must not land after it.
-                self.generation = self.generation.saturating_add(1);
-            }
             self.enabled = flag;
+        }
+        if let Some(flag) = capture_failures {
+            self.capture_failures = flag;
+        }
+        if (was_capturing.0 && !self.enabled) || (was_capturing.1 && !self.captures_failures()) {
+            // Writers still finishing turns from before the switch must not land after it.
+            self.generation = self.generation.saturating_add(1);
         }
         if let Some(limit) = max_records {
             self.max_records = limit;
@@ -278,8 +308,13 @@ impl ContextCaptureStore {
     }
 
     #[must_use]
-    pub const fn settings(&self) -> (bool, ContextCaptureRecordLimit, ContextCaptureDiskMib) {
-        (self.enabled, self.max_records, self.max_disk)
+    pub const fn settings(&self) -> ContextCaptureUpdate {
+        ContextCaptureUpdate {
+            enabled: Some(self.enabled),
+            capture_failures: Some(self.capture_failures),
+            max_records: Some(self.max_records),
+            max_disk: Some(self.max_disk),
+        }
     }
 
     /// Reserves the index position of a completed turn's capture before its payload is written.
@@ -346,7 +381,13 @@ impl ContextCaptureStore {
         while self.records.len() > self.max_records.get()
             || (self.stored_bytes > self.max_disk.bytes() && !self.records.is_empty())
         {
-            let Some(old) = self.records.pop_front() else {
+            // Failed turns are the rarer, more valuable captures: evict successes first.
+            let victim = self
+                .records
+                .iter()
+                .position(|c| c.record.error.is_none())
+                .unwrap_or(0);
+            let Some(old) = self.records.remove(victim) else {
                 break;
             };
             self.stored_bytes = self.stored_bytes.saturating_sub(old.record.payload_bytes);
@@ -467,6 +508,7 @@ mod tests {
             payload_bytes: bytes,
             prompt_preview: "hi".to_owned(),
             rewrite_count: Some(0),
+            error: None,
         }
     }
 
@@ -618,20 +660,61 @@ mod tests {
 
         // Switching capture off invalidates in-flight writers too, even after switching back on.
         let before_off = store.reserve();
-        let _ = store.update_config(Some(false), None, None);
-        let _ = store.update_config(Some(true), None, None);
+        let _ = store.update_config(ContextCaptureUpdate {
+            enabled: Some(false),
+            ..ContextCaptureUpdate::default()
+        });
+        let _ = store.update_config(ContextCaptureUpdate {
+            enabled: Some(true),
+            ..ContextCaptureUpdate::default()
+        });
         assert_eq!(
             store.commit(before_off, record("from-before-off", 1)),
             CaptureCommit::Stale
         );
         // Re-applying the same setting or changing quotas keeps writers valid.
         let current = store.reserve();
-        let _ = store.update_config(Some(true), None, None);
+        let _ = store.update_config(ContextCaptureUpdate {
+            enabled: Some(true),
+            ..ContextCaptureUpdate::default()
+        });
         assert_eq!(
             store.commit(current, record("fresh", 1)),
             CaptureCommit::Stored(Vec::new())
         );
         assert_eq!(listed_ids(&store), ["fresh"]);
+    }
+
+    #[test]
+    fn quota_evicts_successful_captures_before_failures() {
+        let mut store = ContextCaptureStore::load(ContextCaptureConfig {
+            enabled: true,
+            max_records: ContextCaptureRecordLimit::try_new(2).unwrap_or_default(),
+            ..ContextCaptureConfig::default()
+        });
+        let mut failed = record("failed", 1);
+        failed.error = Some("upstream 500".to_owned());
+        assert!(store_now(&mut store, failed).is_empty());
+        assert!(store_now(&mut store, record("ok-a", 1)).is_empty());
+        assert_eq!(store_now(&mut store, record("ok-b", 1)), ["ok-a"]);
+        assert_eq!(listed_ids(&store), ["ok-b", "failed"]);
+    }
+
+    #[test]
+    fn failures_are_captured_while_full_capture_is_off() {
+        let mut store = ContextCaptureStore::load(ContextCaptureConfig {
+            dir: Some(std::env::temp_dir()),
+            ..ContextCaptureConfig::default()
+        });
+        assert!(!store.is_capturing());
+        assert!(store.captures_failures());
+        let before_off = store.reserve();
+        let _ = store.update_config(ContextCaptureUpdate {
+            capture_failures: Some(false),
+            ..ContextCaptureUpdate::default()
+        });
+        assert!(!store.captures_failures());
+        assert!(!store.accepts(before_off));
     }
 
     #[test]

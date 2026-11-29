@@ -1515,14 +1515,26 @@ async fn execute_stateless_http_turn(
                     let acp_err = AcpError::TurnTimeout {
                         seconds: timeout_secs,
                     };
-                    task_guard.fail(acp_err.to_string());
+                    task_guard.fail_with_context(
+                        acp_err.to_string(),
+                        Some(TurnCompletionDiagnostics::for_failure(
+                            &req,
+                            bridge_rules.as_deref(),
+                        )),
+                    );
                     let _ = tx.send(Err(GatewayError::Acp { source: acp_err }));
                     return;
                 }
                 let acp_err = AcpError::TurnTimeout {
                     seconds: timeout_secs,
                 };
-                task_guard.fail(acp_err.to_string());
+                task_guard.fail_with_context(
+                    acp_err.to_string(),
+                    Some(TurnCompletionDiagnostics::for_failure(
+                        &req,
+                        bridge_rules.as_deref(),
+                    )),
+                );
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
                 return;
             }
@@ -1587,13 +1599,25 @@ async fn execute_stateless_http_turn(
                                 err,
                                 resolved_model_for_worker.as_str(),
                             );
-                            task_guard.fail(gw_err.client_message());
+                            task_guard.fail_with_context(
+                                gw_err.client_message(),
+                                Some(TurnCompletionDiagnostics::for_failure(
+                                    &req,
+                                    bridge_rules.as_deref(),
+                                )),
+                            );
                             let _ = tx.send(Err(gw_err));
                             return;
                         }
                         let acp_err =
                             map_platform_error_to_acp(err, resolved_model_for_worker.as_str());
-                        task_guard.fail(acp_err.to_string());
+                        task_guard.fail_with_context(
+                            acp_err.to_string(),
+                            Some(TurnCompletionDiagnostics::for_failure(
+                                &req,
+                                bridge_rules.as_deref(),
+                            )),
+                        );
                         let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
                         return;
                     }
@@ -1723,7 +1747,13 @@ async fn execute_stateless_http_turn(
 
             if let Some(err) = stream_err {
                 let acp_err = map_platform_error_to_acp(err, resolved_model_for_worker.as_str());
-                task_guard.fail(acp_err.to_string());
+                task_guard.fail_with_context(
+                    acp_err.to_string(),
+                    Some(TurnCompletionDiagnostics::for_failure(
+                        &req,
+                        bridge_rules.as_deref(),
+                    )),
+                );
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
                 return;
             }
@@ -3155,7 +3185,10 @@ fn execute_stateful_dialect_turn(
                     message: other.to_string(),
                 },
             };
-            task_guard.fail(acp_err.to_string());
+            task_guard.fail_with_context(
+                acp_err.to_string(),
+                Some(TurnCompletionDiagnostics::for_failure(&req, None)),
+            );
             let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
             return;
         }

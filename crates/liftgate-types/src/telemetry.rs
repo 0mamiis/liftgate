@@ -1342,6 +1342,9 @@ pub struct ContextCaptureSummary {
     pub revision: u64,
     #[serde(default)]
     pub enabled: bool,
+    /// Failed turns are captured with their request and tool calls even when `enabled` is off.
+    #[serde(default)]
+    pub capture_failures: bool,
     #[serde(default)]
     pub max_records: usize,
     #[serde(default)]
@@ -1393,6 +1396,9 @@ pub struct ContextCaptureRecord {
     /// ([`FullContextPayload::rewrites`]); `None` on captures written before rewrite tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_count: Option<usize>,
+    /// Bounded error preview; present only when the turn failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Why the gateway changed a piece of harness context before forwarding it upstream.
@@ -1502,6 +1508,13 @@ pub struct FullContextPayload {
     /// System / developer blocks the gateway added on top of the harness prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub injected_system: Vec<CapturedInjectedBlock>,
+    /// Error that ended the turn (bounded); `None` for completed turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Tool calls emitted in this turn plus those whose results arrived with its request
+    /// (kept on failed turns so the exchange that broke can be replayed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallDetail>,
 }
 
 /// One tool definition the gateway forwarded upstream for a captured turn.

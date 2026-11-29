@@ -46,7 +46,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     acp_client::AcpBackend,
-    context_capture::ContextCaptureIoError,
+    context_capture::{ContextCaptureIoError, ContextCaptureUpdate},
     error::{AcpError, GatewayError, RequestBodyError},
     provider_runtime::{
         compute_conversation_anchor_key, execute_provider_aware_turn_with_affinity,
@@ -5352,6 +5352,8 @@ struct ContextCaptureUpdatePayload {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
+    capture_failures: Option<bool>,
+    #[serde(default)]
     max_records: Option<usize>,
     #[serde(default)]
     max_total_mib: Option<usize>,
@@ -5396,7 +5398,12 @@ async fn handle_set_context_capture<B: AcpBackend>(
     };
     let telemetry = Arc::clone(&state.telemetry);
     let updated = tokio::task::spawn_blocking(move || {
-        telemetry.update_context_capture(parsed.enabled, max_records, max_disk)
+        telemetry.update_context_capture(ContextCaptureUpdate {
+            enabled: parsed.enabled,
+            capture_failures: parsed.capture_failures,
+            max_records,
+            max_disk,
+        })
     })
     .await;
     match updated {

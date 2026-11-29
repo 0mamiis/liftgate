@@ -1,12 +1,14 @@
 import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, CircleCheck, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
 import { ProseBlock } from "@/components/CodeBlock";
 import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
 import { MessageTimeline } from "@/components/MessageTimeline";
 import { AcpRequestView } from "@/components/PayloadViews";
 import { RequestStructureView } from "@/components/RequestStructure";
+import { InspectorTitle } from "@/components/ToolCallInspector";
+import { ToolInputView, ToolOutputView } from "@/components/ToolExchange";
 import { Sheet } from "@/components/ui/dialog";
 import {
   Button,
@@ -36,7 +38,7 @@ import { harnessMeta, sortHarnessIds } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
 import { providerMeta, sortProviderIds } from "@/lib/provider";
 import { UNKNOWN_HARNESS } from "@/lib/taskfilter";
-import type { ContextCaptureRecord, ContextCaptureSummary } from "@/types/telemetry";
+import type { ContextCaptureRecord, ContextCaptureSummary, ToolCallDetail } from "@/types/telemetry";
 import type { ViewProps } from "@/views/types";
 
 const MB = 1024 * 1024;
@@ -46,7 +48,7 @@ interface Banner {
   text: string;
 }
 
-type TabId = "timeline" | "structure" | "rewrites" | "request" | "output";
+type TabId = "timeline" | "structure" | "rewrites" | "request" | "toolcalls" | "output";
 
 interface CaptureFilter {
   /** Harness profile id, {@link UNKNOWN_HARNESS}, or `"all"`. */
@@ -56,6 +58,7 @@ interface CaptureFilter {
   model: string;
   rewrittenOnly: boolean;
   lowCacheOnly: boolean;
+  failedOnly: boolean;
   /** Case-insensitive substring over ids, model, and prompt preview. */
   query: string;
 }
@@ -67,6 +70,7 @@ const EMPTY_CAPTURE_FILTER: CaptureFilter = {
   model: "all",
   rewrittenOnly: false,
   lowCacheOnly: false,
+  failedOnly: false,
   query: "",
 };
 
@@ -84,13 +88,14 @@ function matchesCapture(rec: ContextCaptureRecord, filter: CaptureFilter, thresh
   if (filter.session !== "all" && rec.session_id !== filter.session) return false;
   if (filter.model !== "all" && rec.resolved_model !== filter.model) return false;
   if (filter.rewrittenOnly && (rec.rewrite_count ?? 0) === 0) return false;
+  if (filter.failedOnly && !rec.error) return false;
   if (filter.lowCacheOnly && !(typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps)) {
     return false;
   }
   const query = filter.query.trim().toLowerCase();
   return (
     query === "" ||
-    [rec.task_id, rec.session_id, rec.provider_id, rec.resolved_model, rec.prompt_preview].some(
+    [rec.task_id, rec.session_id, rec.provider_id, rec.resolved_model, rec.prompt_preview, rec.error].some(
       (field) => typeof field === "string" && field.toLowerCase().includes(query),
     )
   );
@@ -107,6 +112,47 @@ function tally(
     if (k) out.set(k, (out.get(k) ?? 0) + 1);
   }
   return out;
+}
+
+/** Tool calls kept with a failed turn, one collapsible card each. */
+function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.context.sheet;
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="lg-hint m-0">{t.toolCallsHint}</p>
+      {calls.map((call, idx) => (
+        <details
+          key={call.call_id}
+          className="rounded-md border border-line bg-surface"
+          open={idx === calls.length - 1 || call.status === "error"}
+        >
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2">
+            <span className="min-w-0 flex-1">
+              <InspectorTitle record={call} />
+            </span>
+            <span className="lg-num text-[11.5px] text-fg-4">{shortId(call.call_id)}</span>
+          </summary>
+          <div className="flex flex-col gap-3 px-3 pb-3">
+            <ToolInputView
+              toolName={call.client_tool_name ?? call.wire_tool_name}
+              raw={call.client_arguments ?? call.wire_arguments}
+              isOrchestrator={call.is_orchestrator}
+              language={call.code_language}
+              label={t.toolCallArgs}
+              maxHeight={320}
+            />
+            <ToolOutputView
+              blocks={call.output_blocks}
+              toolName={call.client_tool_name ?? call.wire_tool_name}
+              failed={call.status === "error"}
+              maxHeight={320}
+            />
+          </div>
+        </details>
+      ))}
+    </div>
+  );
 }
 
 function ContextSheet({
@@ -141,6 +187,8 @@ function ContextSheet({
   // Only agy turns hand `session/prompt` blocks to ACP; other drivers have nothing more to show.
   const hasAcpRequest =
     (payload?.outbound_acp_prompt_blocks.length ?? 0) > 0 || Boolean(payload?.tools_delta_xml);
+  const toolCalls = payload?.tool_calls ?? [];
+  const errorText = payload?.error ?? record?.error ?? null;
 
   return (
     <Sheet
@@ -196,6 +244,13 @@ function ContextSheet({
             <Figure label={t.payload} value={formatBytes(record.payload_bytes)} />
           </div>
 
+          {errorText && (
+            <Note tone="err" icon={<CircleX />}>
+              <strong>{t.failedTitle}</strong>
+              <pre className="lg-num m-0 mt-1 max-h-[200px] overflow-auto whitespace-pre-wrap text-[12px]">{errorText}</pre>
+            </Note>
+          )}
+
           {payload?.upstream_wire && <ThreeStagePipelineBanner wire={payload.upstream_wire} />}
 
           <div className="flex items-end justify-between gap-3">
@@ -221,6 +276,9 @@ function ContextSheet({
                       ]
                     : []),
                   ...(hasAcpRequest ? [{ value: "request" as const, label: t.tabRequest }] : []),
+                  ...(toolCalls.length > 0
+                    ? [{ value: "toolcalls" as const, label: t.tabToolCalls, count: toolCalls.length }]
+                    : []),
                   { value: "output", label: t.tabOutput },
                 ]}
               />
@@ -268,6 +326,7 @@ function ContextSheet({
               promptBlocks={payload.outbound_acp_prompt_blocks}
             />
           )}
+          {payload && tab === "toolcalls" && <CapturedToolCalls calls={toolCalls} />}
           {payload && tab === "output" && (
             <div className="flex flex-col gap-3">
               {payload.assistant_reasoning && (
@@ -365,6 +424,18 @@ function ControlCard({
               void apply(
                 () => client.updateContextCapture({ enabled: next }),
                 next ? t.enabled : t.disabled,
+              )
+            }
+          />
+          <SwitchRow
+            title={t.failuresTitle}
+            hint={t.failuresHint}
+            checked={summary.capture_failures ?? false}
+            disabled={busy || summary.capture_failures === undefined}
+            onChange={(next) =>
+              void apply(
+                () => client.updateContextCapture({ capture_failures: next }),
+                next ? t.failuresEnabled : t.failuresDisabled,
               )
             }
           />
@@ -483,6 +554,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
     filter.model !== "all" ||
     filter.rewrittenOnly ||
     filter.lowCacheOnly ||
+    filter.failedOnly ||
     filter.query.trim() !== "";
   const filtered = useMemo(
     () => records.filter((rec) => matchesCapture(rec, filter, thresholdBps)),
@@ -498,6 +570,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
       bySession: tally(without({ session: "all" }), (rec) => rec.session_id),
       byModel: tally(without({ model: "all" }), (rec) => rec.resolved_model),
       rewritten: without({ rewrittenOnly: false }).filter((rec) => (rec.rewrite_count ?? 0) > 0).length,
+      failed: without({ failedOnly: false }).filter((rec) => Boolean(rec.error)).length,
       lowCache: without({ lowCacheOnly: false }).filter(
         (rec) => typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps,
       ).length,
@@ -619,6 +692,19 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                   <span className="lg-seg-count">{facets.rewritten}</span>
                 </button>
               )}
+              {(facets.failed > 0 || filter.failedOnly) && (
+                <button
+                  type="button"
+                  className="lg-chip"
+                  aria-pressed={filter.failedOnly}
+                  title={fv.failedHint}
+                  onClick={() => patchFilter({ failedOnly: !filter.failedOnly })}
+                >
+                  <CircleX />
+                  {fv.failed}
+                  <span className="lg-seg-count">{facets.failed}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="lg-chip"
@@ -679,8 +765,8 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
         ) : records.length === 0 ? (
           <EmptyState
             icon={<ScrollText />}
-            title={summary?.enabled ? t.noneYet : t.off}
-            hint={summary?.enabled ? t.noneYetHint : t.offHint}
+            title={summary?.enabled ? t.noneYet : summary?.capture_failures ? t.failuresOnly : t.off}
+            hint={summary?.enabled ? t.noneYetHint : summary?.capture_failures ? t.failuresOnlyHint : t.offHint}
           />
         ) : filtered.length === 0 ? (
           <EmptyState icon={<ScrollText />} title={fv.noMatch} />
@@ -715,6 +801,11 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                   >
                     <td className="lg-num whitespace-nowrap text-[12px] text-fg-3">
                       {formatSmartTime(rec.recorded_at_unix_ms)}
+                      {rec.error && (
+                        <span className="ml-2" title={rec.error}>
+                          <Pill tone="err">{t.failedPill}</Pill>
+                        </span>
+                      )}
                     </td>
                     <td className="whitespace-nowrap">
                       <button

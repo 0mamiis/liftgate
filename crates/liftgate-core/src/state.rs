@@ -424,6 +424,10 @@ pub struct LiftgateSettings {
     /// Capture the complete context of every turn to `context-captures/` (`false` by default).
     #[serde(default)]
     pub capture_full_context: bool,
+    /// Capture failed turns (request, error and tool calls) even when full capture is off
+    /// (`true` by default).
+    #[serde(default = "default_true")]
+    pub capture_failed_turns: bool,
     /// Maximum retained full-context captures (`200` by default).
     #[serde(default)]
     pub max_context_captures: ContextCaptureRecordLimit,
@@ -461,6 +465,7 @@ impl Default for LiftgateSettings {
             low_cache_threshold_bps: CacheHitThresholdBps::default(),
             capture_low_cache_request_details: true,
             capture_full_context: false,
+            capture_failed_turns: true,
             max_context_captures: ContextCaptureRecordLimit::default(),
             max_context_capture_mib: ContextCaptureDiskMib::default(),
             agy_bin: None,

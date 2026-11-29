@@ -1123,7 +1123,10 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             Ok(t) => t,
             Err(err) => {
                 let err = upgrade_gateway_error(err, &resolved_model);
-                task_guard.fail(format_error_chain(&err));
+                task_guard.fail_with_context(
+                    format_error_chain(&err),
+                    Some(TurnCompletionDiagnostics::for_failure(&req, None)),
+                );
                 return Err(err);
             }
         };
@@ -1775,6 +1778,37 @@ async fn emit_commentary_boundary_if_needed(
     true
 }
 
+/// Context of a `run_turn_pipeline` turn that failed, for its failure capture.
+fn pipeline_failure_diag<'a>(
+    route_meta: &'a TurnRoutingMetadata,
+    req: &'a NormalizedTurnRequest,
+    web_cfg: WebToolBridgeConfig,
+    outbound_acp_blocks: &'a [AcpPromptBlock],
+    messages: &'a [CanonicalMessage],
+) -> TurnCompletionDiagnostics<'a> {
+    TurnCompletionDiagnostics {
+        routing_strategy: route_meta.routing_strategy,
+        delta_start_index: route_meta.delta_start_index,
+        session_turn_index: route_meta.session_turn_index,
+        session_idle_ms: route_meta.session_idle_ms,
+        previous_session_context_tokens: route_meta.previous_session_context_tokens,
+        model_switched: route_meta.model_switched,
+        previous_model: route_meta.previous_model.as_deref(),
+        previous_response_id: req.previous_response_id.as_deref(),
+        prefix_hash_hex: route_meta.prefix_hash_hex.as_deref(),
+        base_state_hash_hex: &route_meta.base_state_hash_hex,
+        reasoning_effort: req.reasoning_effort,
+        web_cfg,
+        acp_system_append: route_meta.acp_system_append.as_deref(),
+        tools_delta_xml: route_meta.tools_delta_xml.as_deref(),
+        outbound_acp_blocks,
+        messages,
+        client_tools: &req.client_tools,
+        distill_harness: route_meta.distill_harness,
+        developer_slots: &req.developer_slots,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal turn pipeline task owns explicit moved state without an extra heap struct"
@@ -1846,7 +1880,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
                 if let Some(old_lease) = lease.take() {
                     old_lease.finish_ephemeral();
                 }
-                task_guard.fail(format_error_chain(&err));
+                task_guard.fail_with_context(
+                    format_error_chain(&err),
+                    Some(pipeline_failure_diag(
+                        &route_meta,
+                        &req,
+                        web_cfg,
+                        &[],
+                        &full_messages,
+                    )),
+                );
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                 return;
             }
@@ -2237,7 +2280,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
             }
             let err = signal_to_acp_error(sig, &active_model, detail);
             tracing::error!(error = ?err, "aborting ACP prompt immediately due to upstream quota/context/rate-limit/fatal banner");
-            task_guard.fail(format_error_chain(&err));
+            task_guard.fail_with_context(
+                format_error_chain(&err),
+                Some(pipeline_failure_diag(
+                    &route_meta,
+                    &req,
+                    web_cfg,
+                    &initial_acp_blocks,
+                    &full_messages,
+                )),
+            );
             let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
             return;
         }
@@ -2248,7 +2300,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
             }
             let err = AcpError::CorruptedToolCallStream { tool: aborted_tool };
             tracing::error!(error = ?err, "aborting turn immediately due to corrupted in-progress XML tool call");
-            task_guard.fail(format_error_chain(&err));
+            task_guard.fail_with_context(
+                format_error_chain(&err),
+                Some(pipeline_failure_diag(
+                    &route_meta,
+                    &req,
+                    web_cfg,
+                    &initial_acp_blocks,
+                    &full_messages,
+                )),
+            );
             let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
             return;
         }
@@ -2289,7 +2350,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
                     }
                     let err = AcpError::CorruptedToolCallStream { tool: aborted_tool };
                     tracing::error!(error = ?err, "aborting turn due to truncated in-progress XML tool call");
-                    task_guard.fail(format_error_chain(&err));
+                    task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &route_meta,
+                            &req,
+                            web_cfg,
+                            &initial_acp_blocks,
+                            &full_messages,
+                        )),
+                    );
                     let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
@@ -2407,7 +2477,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
                 }
                 let err = upgrade_acp_error(err, &active_model);
                 tracing::error!(error = ?err, "ACP prompt turn failed");
-                task_guard.fail(format_error_chain(&err));
+                task_guard.fail_with_context(
+                    format_error_chain(&err),
+                    Some(pipeline_failure_diag(
+                        &route_meta,
+                        &req,
+                        web_cfg,
+                        &initial_acp_blocks,
+                        &full_messages,
+                    )),
+                );
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                 return;
             }
@@ -2452,7 +2531,16 @@ async fn run_turn_pipeline<B: AcpBackend>(
             error = ?err,
             "upstream ACP prompt completed with zero assistant output; failing turn instead of returning empty reply"
         );
-        task_guard.fail(format_error_chain(&err));
+        task_guard.fail_with_context(
+            format_error_chain(&err),
+            Some(pipeline_failure_diag(
+                &route_meta,
+                &req,
+                web_cfg,
+                &initial_acp_blocks,
+                &full_messages,
+            )),
+        );
         let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
         return;
     }
@@ -4588,7 +4676,16 @@ fn spawn_resumed_mcp_continuation<B: AcpBackend>(
                 VisionOffloadOutcome::FallbackOriginal => {}
                 VisionOffloadOutcome::RateLimited(err) => {
                     step_lease.finish_ephemeral();
-                    task_guard.fail(format_error_chain(&err));
+                    task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &route_meta,
+                            &req,
+                            web_cfg,
+                            &[],
+                            &full_messages,
+                        )),
+                    );
                     let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
@@ -5411,7 +5508,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
             VisionOffloadOutcome::FallbackOriginal => {}
             VisionOffloadOutcome::RateLimited(err) => {
                 cur_lease.finish_ephemeral();
-                cur_task_guard.fail(format_error_chain(&err));
+                cur_task_guard.fail_with_context(
+                    format_error_chain(&err),
+                    Some(pipeline_failure_diag(
+                        &cur_route_meta,
+                        &cur_req,
+                        cur_web_cfg,
+                        &[],
+                        &cur_full_messages,
+                    )),
+                );
                 let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                 return;
             }
@@ -5797,7 +5903,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                     let err = AcpError::TurnTimeout {
                         seconds: cur_timeout_secs,
                     };
-                    cur_task_guard.fail(format_error_chain(&err));
+                    cur_task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &cur_route_meta,
+                            &cur_req,
+                            cur_web_cfg,
+                            &cur_outbound_blocks,
+                            &cur_full_messages,
+                        )),
+                    );
                     let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
@@ -5805,7 +5920,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                 if let Some((sig, detail)) = upstream_abort {
                     cur_lease.finish_ephemeral();
                     let err = signal_to_acp_error(sig, &active_model, detail);
-                    cur_task_guard.fail(format_error_chain(&err));
+                    cur_task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &cur_route_meta,
+                            &cur_req,
+                            cur_web_cfg,
+                            &cur_outbound_blocks,
+                            &cur_full_messages,
+                        )),
+                    );
                     let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
@@ -5835,7 +5959,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                 if let Some(aborted_tool) = state.truncated_tool_abort.take() {
                     cur_lease.finish_ephemeral();
                     let err = AcpError::CorruptedToolCallStream { tool: aborted_tool };
-                    cur_task_guard.fail(format_error_chain(&err));
+                    cur_task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &cur_route_meta,
+                            &cur_req,
+                            cur_web_cfg,
+                            &cur_outbound_blocks,
+                            &cur_full_messages,
+                        )),
+                    );
                     let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
@@ -6636,7 +6769,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                             &suppressed_banners,
                             &recent_stderr,
                         );
-                        cur_task_guard.fail(format_error_chain(&err));
+                        cur_task_guard.fail_with_context(
+                            format_error_chain(&err),
+                            Some(pipeline_failure_diag(
+                                &cur_route_meta,
+                                &cur_req,
+                                cur_web_cfg,
+                                &cur_outbound_blocks,
+                                &cur_full_messages,
+                            )),
+                        );
                         let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                         return;
                     }
@@ -6866,7 +7008,16 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                 Some(Err(err)) => {
                     cur_lease.finish_ephemeral();
                     let err = upgrade_acp_error(err, &active_model);
-                    cur_task_guard.fail(format_error_chain(&err));
+                    cur_task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(pipeline_failure_diag(
+                            &cur_route_meta,
+                            &cur_req,
+                            cur_web_cfg,
+                            &cur_outbound_blocks,
+                            &cur_full_messages,
+                        )),
+                    );
                     let _ = cur_events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                     return;
                 }
