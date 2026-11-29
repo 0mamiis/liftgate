@@ -2850,3 +2850,184 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
     assert_eq!(hits_beta.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn provider_crud_endpoints_validate_hide_secrets_and_reject_cross_origin_writes() {
+    let (router, _telemetry) = build_test_router(
+        ProviderRuntimeRegistry::in_memory(ProviderRegistryConfig::default(), None),
+        None,
+    );
+    let call = |method: &str, uri: &str, origin: Option<&str>, body: Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:8787")
+            .header("content-type", "application/json");
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        req.body(if method == "GET" {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        })
+        .unwrap()
+    };
+    let read = |resp: axum::response::Response| async move {
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    };
+    let mut profile = serde_json::to_value(ProviderProfileConfig::builtin(
+        ProviderId::try_new("corp").unwrap(),
+        ProviderDriverKind::AnthropicMessages,
+    ))
+    .unwrap();
+    profile["endpoint"] = json!("https://llm.corp.example");
+    profile["auth"] = json!({ "kind": "stored" });
+    let upsert = json!({ "profile": profile, "api_key": "sk-secret-corp", "create": true });
+
+    // Cross-site browser write is rejected before touching state.
+    let (status, _) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/upsert",
+                Some("https://evil.example"),
+                upsert.clone(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Same-origin dashboard write succeeds; secrets are write-only.
+    let (status, body) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/upsert",
+                Some("http://127.0.0.1:8787"),
+                upsert.clone(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "ready");
+    let (status, detail) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "GET",
+                "/api/telemetry/providers/corp",
+                None,
+                Value::Null,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["has_stored_key"], true);
+    assert_eq!(detail["profile"]["endpoint"], "https://llm.corp.example");
+    assert!(!detail.to_string().contains("sk-secret-corp"));
+
+    // `create` refuses to overwrite; enable/disable and remove round-trip.
+    let (status, _) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/upsert",
+                None,
+                upsert,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/enabled",
+                None,
+                json!({"provider_id": "corp", "enabled": false}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/enabled",
+                None,
+                json!({"provider_id": "agy", "enabled": false}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "active provider cannot be disabled"
+    );
+    let (status, removed) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "POST",
+                "/api/telemetry/providers/remove",
+                None,
+                json!({"provider_id": "corp"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["removed"], true);
+    let (status, _) = read(
+        router
+            .clone()
+            .oneshot(call(
+                "GET",
+                "/api/telemetry/providers/corp",
+                None,
+                Value::Null,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, templates) = read(
+        router
+            .oneshot(call(
+                "GET",
+                "/api/telemetry/provider-templates",
+                None,
+                Value::Null,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(templates["templates"].as_array().map(Vec::len), Some(6));
+}

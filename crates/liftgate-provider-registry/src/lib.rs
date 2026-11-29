@@ -16,6 +16,7 @@
 
 pub mod affinity;
 pub mod continuation;
+pub mod conversation;
 pub mod error;
 pub mod persist;
 pub mod registry;
@@ -25,6 +26,7 @@ pub use continuation::{
     StoredResponseContinuation, is_self_contained_continuation, lookup_by_call_id_or_stem,
     normalize_tool_call_stem,
 };
+pub use conversation::ConversationTurn;
 pub use error::ProviderRegistryError;
 pub use persist::PersistError;
 pub use registry::{

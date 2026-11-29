@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-29
+
+Follow-up from live testing every harness (Codex CLI, Claude Code, Oh My Pi) against real
+OpenAI, an Anthropic-compatible gateway (Opus 5.5), `codex app-server` and `grok`.
+
+### Added
+- **Manage providers from the dashboard**: add, edit, enable/disable, delete (custom) or reset (built-in) providers, store or clear API keys (write-only, never shown), pick models from the endpoint's live catalog, set proxy, optimization and endpoint capabilities, and "Save & test" — backed by new `GET /api/telemetry/providers/{id}`, `GET /api/telemetry/provider-templates`, and `POST /api/telemetry/providers/{upsert,remove,enabled}`. Provider-changing requests from a browser must be same-origin (loopback or IP host without a gateway key), so a malicious page cannot re-point an endpoint at itself while keeping a stored key.
+- **Routes** card in the Providers view: the implicit `default` route shown as a route with members, the groundwork for weighted, quota-aware multi-provider routes (#38).
+- **Live model catalogs for HTTP providers**: the gateway discovers each endpoint's models (at startup, after edits, and on every test), so harness model pickers list what the endpoint really serves; OpenAI audio/image/embedding models are filtered out and stale curated ids are dropped.
+- **Gateway-hosted web search fallback**: when a harness asks for hosted web search and the provider has none (custom endpoints), the gateway offers a `gateway_web_search` tool answered in 0-RTT from the public web, with standard web-search events and telemetry.
+- Per-card usage (calls and cost) in the Providers view.
+
+### Fixed
+- **Sessions on HTTP providers no longer look new on every request**: each native conversation gets a stable session id (client session ids, the `previous_response_id` chain, or a first-message anchor) with real turn numbers and reuse flags, instead of one `native:<provider>:<model>` bucket marked cold every turn.
+- **Anthropic cache hits were recorded as 0%**: usage is now taken from `message_delta` when present (Anthropic-compatible gateways report provisional prompt counts in `message_start` and the authoritative cache split at the end), fixing hit rates, costs and the usage returned to clients.
+- **`codex app-server` refused or mis-routed caller tools**: names it reserves (`mcp__*`) or shadows with built-ins (`apply_patch`, `update_plan`, …) are exposed under reversible `lg_*` aliases, and its own read-only sandbox, environment and skills context is no longer injected (models refused edits the caller's tools would perform).
+- **Usage of stateful providers was attributed to the wrong turn**: Grok's per-model-call `response_completed` usage is read from `_x.ai/session_notification`, Codex usage is diffed against cumulative totals (its rate-limit refreshes repeat the previous call's numbers), and whole-prompt totals are only a fallback.
+- The built-in `grok-acp` profile uses the `grok` CLI's own login instead of requiring `XAI_API_KEY` (saved profiles with the old default migrate automatically; an exported key still reaches the child).
+
 ## [0.3.0] - 2026-11-29
 
 Liftgate grows from "Antigravity behind standard APIs" into a gateway that runs

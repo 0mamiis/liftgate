@@ -368,14 +368,27 @@ impl ProviderDriverKind {
         }
     }
 
+    /// Environment variable a built-in profile reads its API key from. Stdio agents (`agy`,
+    /// `codex`, `grok`) default to their CLI's own login instead.
     #[must_use]
     pub const fn default_api_key_env(self) -> Option<&'static str> {
         match self {
-            Self::AgyAcp | Self::CodexAppServer => None,
-            Self::GrokAcp => Some("XAI_API_KEY"),
+            Self::AgyAcp | Self::CodexAppServer | Self::GrokAcp => None,
             Self::OpenAiResponses => Some("OPENAI_API_KEY"),
             Self::AnthropicMessages => Some("ANTHROPIC_API_KEY"),
             Self::GoogleGemini => Some("GEMINI_API_KEY"),
+        }
+    }
+
+    /// Environment variables through which a configured API key is handed to a stdio child.
+    #[must_use]
+    pub const fn child_api_key_envs(self) -> &'static [&'static str] {
+        match self {
+            Self::CodexAppServer => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            Self::GrokAcp => &["XAI_API_KEY"],
+            Self::AgyAcp | Self::OpenAiResponses | Self::AnthropicMessages | Self::GoogleGemini => {
+                &[]
+            }
         }
     }
 
@@ -1299,6 +1312,64 @@ impl ProviderProfileConfig {
         out
     }
 
+    /// Merges a live model list with the profile: custom entries, then the default model, then
+    /// discovered models (curated metadata wins for known ids; unknown ids get driver limits).
+    /// Curated entries the endpoint does not list are dropped. Without a discovered list this is
+    /// [`Self::effective_models`].
+    #[must_use]
+    pub fn merged_models(
+        &self,
+        discovered: Option<&[ProviderModelEntry]>,
+    ) -> Vec<ProviderModelEntry> {
+        let Some(live) = discovered.filter(|d| !d.is_empty()) else {
+            return self.effective_models();
+        };
+        let curated = builtin_models_for_driver(self.driver);
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let mut out: Vec<ProviderModelEntry> = self.custom_models.clone();
+        let push = |entry: ProviderModelEntry, out: &mut Vec<ProviderModelEntry>| {
+            if !out.iter().any(|m| same(&m.id, &entry.id)) {
+                out.push(entry);
+            }
+        };
+        let default_id = self.default_model.as_str();
+        if let Some(entry) = live.iter().find(|m| same(&m.id, default_id)) {
+            let meta = curated.iter().find(|c| same(&c.id, default_id)).cloned();
+            push(meta.unwrap_or_else(|| entry.clone()), &mut out);
+        } else if !out.iter().any(|m| same(&m.id, default_id)) {
+            let (win, compact) = context_limits_for_driver(default_id, self.driver);
+            out.insert(
+                0,
+                ProviderModelEntry {
+                    id: default_id.to_owned(),
+                    display_name: default_id.to_owned(),
+                    context_window_tokens: win,
+                    auto_compact_token_limit: compact,
+                    max_output_tokens: default_max_output_tokens(),
+                    supports_reasoning: true,
+                    supports_vision: true,
+                },
+            );
+        }
+        for known in &curated {
+            if live.iter().any(|m| same(&m.id, &known.id)) {
+                push(known.clone(), &mut out);
+            }
+        }
+        let mut rest: Vec<&ProviderModelEntry> = live.iter().collect();
+        rest.sort_by(|a, b| a.id.cmp(&b.id));
+        for entry in rest {
+            push(entry.clone(), &mut out);
+        }
+        if let Some(pos) = out.iter().position(|m| same(&m.id, default_id))
+            && pos > 0
+        {
+            let entry = out.remove(pos);
+            out.insert(0, entry);
+        }
+        out
+    }
+
     #[must_use]
     pub fn effective_endpoint(&self) -> Option<&str> {
         self.endpoint
@@ -1361,6 +1432,14 @@ impl ProviderRegistryConfig {
             }
         }
         for profile in &mut self.providers {
+            // Before 0.3.1 the built-in `grok-acp` profile required `XAI_API_KEY`, which hid the
+            // `grok` CLI's own login. The child still inherits an exported `XAI_API_KEY`, so
+            // switching that exact old default to CLI login changes nothing but readiness.
+            if profile.driver == ProviderDriverKind::GrokAcp
+                && matches!(&profile.auth, ApiKeySource::Env { var } if var == "XAI_API_KEY")
+            {
+                profile.auth = ApiKeySource::None;
+            }
             if profile.driver == ProviderDriverKind::GrokAcp {
                 let replace_fast = profile.fast_model.as_ref().is_some_and(|m| {
                     m.as_str().starts_with("grok-4-1-fast") || m.as_str() == "grok-3-mini"
@@ -1884,6 +1963,42 @@ mod tests {
         let legacy: ProviderDriverKind =
             serde_json::from_value(serde_json::json!("open_ai_responses")).unwrap();
         assert_eq!(legacy, ProviderDriverKind::OpenAiResponses);
+    }
+
+    #[test]
+    fn merged_models_keep_only_live_ids_with_curated_metadata() {
+        let entry = |id: &str, win: u64| ProviderModelEntry {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            context_window_tokens: win,
+            auto_compact_token_limit: win,
+            max_output_tokens: 32_000,
+            supports_reasoning: true,
+            supports_vision: true,
+        };
+        let mut kiro = ProviderProfileConfig::builtin(
+            ProviderId::try_new("kiro").unwrap(),
+            ProviderDriverKind::AnthropicMessages,
+        );
+        kiro.default_model = ModelId::try_new("claude-opus-5-5").unwrap();
+        let live = vec![
+            entry("qwen3-coder-next", 1),
+            entry("claude-opus-5-5", 2),
+            entry("claude-opus-4-6", 3),
+        ];
+        let merged = kiro.merged_models(Some(&live));
+        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["claude-opus-5-5", "claude-opus-4-6", "qwen3-coder-next"]
+        );
+        // Curated metadata wins for known ids; unknown ids keep the discovered entry.
+        assert_eq!(merged[0].display_name, "Claude Opus 5.5");
+        assert_eq!(merged[2].context_window_tokens, 1);
+        // Curated ids the endpoint does not serve (e.g. claude-haiku-5-5) are dropped.
+        assert!(!ids.contains(&"claude-haiku-5-5"));
+        // No discovery: curated catalog.
+        assert_eq!(kiro.merged_models(None), kiro.effective_models());
     }
 
     #[test]

@@ -75,7 +75,11 @@ pub enum StatefulStreamEvent {
         arguments_json: String,
         is_custom: bool,
     },
+    /// Usage of one model call (or one turn delta); consumers sum these per HTTP turn.
     Usage(AcpUsage),
+    /// Whole-prompt totals reported when an ACP prompt finishes. Only meaningful when no
+    /// per-call [`Self::Usage`] arrived, since a suspended prompt spans several HTTP turns.
+    PromptUsageTotals(AcpUsage),
     Completed {
         stop_reason: String,
     },
@@ -142,6 +146,105 @@ impl StatefulDialect {
     }
 }
 
+/// Built-in tools a `codex app-server` thread may register. Codex silently *skips* a dynamic tool
+/// whose name is already registered (`ToolRegistry::register_external`), so a caller tool with
+/// one of these names would be shadowed by the app-server's own sandboxed built-in.
+const CODEX_BUILTIN_TOOL_NAMES: [&str; 27] = [
+    "apply_patch",
+    "exec",
+    "exec_command",
+    "write_stdin",
+    "shell",
+    "local_shell",
+    "unified_exec",
+    "update_plan",
+    "view_image",
+    "web_search",
+    "tool_search",
+    "request_user_input",
+    "request_permissions",
+    "spawn_agent",
+    "send_message",
+    "wait",
+    "wait_agent",
+    "list_agents",
+    "interrupt_agent",
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+    "get_context_remaining",
+    "imagegen",
+    "new_context",
+    "wait_for_environment",
+    "js_repl",
+];
+
+/// `codex app-server` dynamic tool names must match `^[a-zA-Z0-9_-]+$` (≤ 128 chars).
+const CODEX_DYNAMIC_TOOL_NAME_MAX_LEN: usize = 128;
+
+fn needs_codex_alias(name: &str) -> bool {
+    name == "mcp"
+        || name.starts_with("mcp__")
+        || name.len() > CODEX_DYNAMIC_TOOL_NAME_MAX_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || CODEX_BUILTIN_TOOL_NAMES.contains(&name)
+}
+
+/// Renames caller tools that `codex app-server` would reject (`mcp`, `mcp__*`, invalid or overlong
+/// identifiers) or shadow with a built-in (`apply_patch`, `update_plan`, …) to unique `lg_*`
+/// aliases, in place. Returns `(alias, original)` pairs so calls can be mapped back.
+pub fn alias_reserved_codex_tool_names(
+    tools: &mut [StatefulClientToolSpec],
+) -> Vec<(String, String)> {
+    let mut taken: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+    let mut aliases = Vec::new();
+    for tool in tools.iter_mut() {
+        if !needs_codex_alias(&tool.name) {
+            continue;
+        }
+        let sanitized: String = tool
+            .name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .take(CODEX_DYNAMIC_TOOL_NAME_MAX_LEN - 8)
+            .collect();
+        let base = format!("lg_{sanitized}");
+        let mut alias = base.clone();
+        let mut n = 2usize;
+        while taken.contains(&alias) {
+            alias = format!("{base}_{n}");
+            n = n.saturating_add(1);
+        }
+        taken.insert(alias.clone());
+        aliases.push((alias.clone(), std::mem::replace(&mut tool.name, alias)));
+    }
+    aliases
+}
+
+/// Developer note mapping aliased caller tools back to the names the harness instructions use.
+#[must_use]
+pub fn codex_tool_alias_note(aliases: &[(String, String)]) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = aliases
+        .iter()
+        .map(|(alias, original)| format!("`{alias}` is the caller's `{original}`"))
+        .collect();
+    Some(format!(
+        "<caller_tool_aliases>\nSome caller tools are exposed under gateway aliases; call them by the alias wherever instructions mention the original name: {}.\n</caller_tool_aliases>",
+        list.join(", ")
+    ))
+}
+
 /// Returns `true` when `program` refers to xAI's official `grok` / `grok-build` CLI.
 #[must_use]
 pub fn is_grok_cli_program(program: &Path) -> bool {
@@ -175,6 +278,8 @@ pub enum DialectSessionHandle {
         thread_id: String,
         active_model: String,
         enable_native_web_search: bool,
+        /// Last cumulative `tokenUsage.total` seen on this thread; per-turn usage is the delta.
+        usage_baseline: AcpUsage,
     },
     GrokAcp {
         session_id: String,
@@ -320,6 +425,18 @@ fn build_codex_thread_config(
         "model_provider".to_owned(),
         Value::String("openai".to_owned()),
     );
+    // The caller harness brings its own environment, permissions and skills context; the
+    // app-server's versions describe the isolated gateway directory and its read-only sandbox,
+    // which made models refuse edits that the caller's own tools would perform.
+    for key in [
+        "include_permissions_instructions",
+        "include_environment_context",
+        "include_apps_instructions",
+        "include_collaboration_mode_instructions",
+        "skills.include_instructions",
+    ] {
+        cfg.insert(key.to_owned(), Value::Bool(false));
+    }
     cfg.insert(
         "web_search".to_owned(),
         Value::String(
@@ -467,6 +584,7 @@ pub async fn start_dialect_session_with_auth(
                 thread_id,
                 active_model: input.model.clone(),
                 enable_native_web_search,
+                usage_baseline: AcpUsage::default(),
             })
         }
         StatefulDialect::GrokAcp => {
@@ -675,6 +793,7 @@ where
             thread_id,
             active_model,
             enable_native_web_search,
+            usage_baseline,
         } => {
             let mut input_items: Vec<Value> = Vec::with_capacity(1 + images.len());
             if !prompt_text.is_empty() || images.is_empty() {
@@ -711,7 +830,14 @@ where
                 }
             }
             let _: Value = peer.request("turn/start", &turn_params).await?;
-            pump_codex_turn_stream(peer, custom_tool_names, events_tx, on_tool_call).await
+            pump_codex_turn_stream(
+                peer,
+                custom_tool_names,
+                usage_baseline,
+                events_tx,
+                on_tool_call,
+            )
+            .await
         }
         DialectSessionHandle::GrokAcp {
             session_id,
@@ -800,6 +926,7 @@ where
 )]
 pub async fn resume_suspended_session_step<F, Fut>(
     peer: &StdioRpcPeer,
+    handle: &mut DialectSessionHandle,
     custom_tool_names: &HashSet<String>,
     suspended: DialectTurnOutcome,
     tool_outputs: &[ResumedToolOutput],
@@ -855,7 +982,12 @@ where
                 )
                 .await?;
             }
-            pump_codex_turn_stream(peer, custom_tool_names, events_tx, on_tool_call).await
+            let mut scratch = AcpUsage::default();
+            let baseline = match handle {
+                DialectSessionHandle::Codex { usage_baseline, .. } => usage_baseline,
+                DialectSessionHandle::GrokAcp { .. } => &mut scratch,
+            };
+            pump_codex_turn_stream(peer, custom_tool_names, baseline, events_tx, on_tool_call).await
         }
         DialectTurnOutcome::SuspendedAcpPrompt {
             prompt_rx,
@@ -917,6 +1049,7 @@ fn find_matching_tool_output<'a>(
 async fn pump_codex_turn_stream<F, Fut>(
     peer: &StdioRpcPeer,
     custom_names: &HashSet<String>,
+    usage_baseline: &mut AcpUsage,
     events_tx: &mpsc::Sender<Result<StatefulStreamEvent, StatefulRpcError>>,
     on_tool_call: &mut F,
 ) -> Result<DialectTurnOutcome, StatefulRpcError>
@@ -1038,39 +1171,25 @@ where
                 }
             }
             "thread/tokenUsage/updated" | "turn/tokenUsage/updated" => {
-                if let Some(usage_obj) = msg
-                    .params
-                    .get("tokenUsage")
-                    .and_then(|u| u.get("last"))
-                    .or_else(|| msg.params.get("usage"))
-                {
-                    let raw_input_tokens = usage_obj
-                        .get("inputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let output_tokens = usage_obj
-                        .get("outputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let thought_tokens = usage_obj
-                        .get("reasoningOutputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cached_read_tokens = usage_obj
-                        .get("cachedInputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let uncached_input_tokens = raw_input_tokens.saturating_sub(cached_read_tokens);
-                    let _ = events_tx
-                        .send(Ok(StatefulStreamEvent::Usage(AcpUsage {
-                            total_tokens: raw_input_tokens.saturating_add(output_tokens),
-                            input_tokens: uncached_input_tokens,
-                            output_tokens,
-                            thought_tokens,
-                            cached_read_tokens,
-                            cached_write_tokens: 0,
-                        })))
-                        .await;
+                // Codex re-sends `TokenCount` when rate limits refresh (carrying the previous
+                // call's `last`), so diff the cumulative `total` instead of summing `last`.
+                let token_usage = msg.params.get("tokenUsage");
+                let current = token_usage
+                    .and_then(|u| u.get("total"))
+                    .and_then(parse_codex_token_usage);
+                let delta = match current {
+                    Some(total) => {
+                        let delta = codex_usage_delta(total, *usage_baseline);
+                        *usage_baseline = total;
+                        delta
+                    }
+                    None => token_usage
+                        .and_then(|u| u.get("last"))
+                        .or_else(|| msg.params.get("usage"))
+                        .and_then(parse_codex_token_usage),
+                };
+                if let Some(delta) = delta {
+                    let _ = events_tx.send(Ok(StatefulStreamEvent::Usage(delta))).await;
                 }
             }
             "turn/completed" => {
@@ -1269,7 +1388,9 @@ where
                 if let Some(usage_val) = res_usage_val
                     && let Some(usage) = parse_acp_usage(usage_val)
                 {
-                    let _ = events_tx.send(Ok(StatefulStreamEvent::Usage(usage))).await;
+                    let _ = events_tx
+                        .send(Ok(StatefulStreamEvent::PromptUsageTotals(usage)))
+                        .await;
                 }
                 let stop_reason = prompt_res
                     .get("stopReason")
@@ -1283,6 +1404,63 @@ where
             }
         }
     }
+}
+
+/// Parses a Codex `TokenUsageBreakdown` (`inputTokens` includes `cachedInputTokens`).
+fn parse_codex_token_usage(usage_obj: &Value) -> Option<AcpUsage> {
+    let field = |k: &str| usage_obj.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let raw_input = field("inputTokens");
+    let cached_read = field("cachedInputTokens");
+    let output_tokens = field("outputTokens");
+    Some(AcpUsage {
+        total_tokens: raw_input.saturating_add(output_tokens),
+        input_tokens: raw_input.saturating_sub(cached_read),
+        output_tokens,
+        thought_tokens: field("reasoningOutputTokens"),
+        cached_read_tokens: cached_read,
+        cached_write_tokens: 0,
+    })
+}
+
+/// Component-wise `total - baseline`; `None` when nothing new was billed.
+fn codex_usage_delta(total: AcpUsage, baseline: AcpUsage) -> Option<AcpUsage> {
+    let delta = AcpUsage {
+        total_tokens: total.total_tokens.saturating_sub(baseline.total_tokens),
+        input_tokens: total.input_tokens.saturating_sub(baseline.input_tokens),
+        output_tokens: total.output_tokens.saturating_sub(baseline.output_tokens),
+        thought_tokens: total.thought_tokens.saturating_sub(baseline.thought_tokens),
+        cached_read_tokens: total
+            .cached_read_tokens
+            .saturating_sub(baseline.cached_read_tokens),
+        cached_write_tokens: total
+            .cached_write_tokens
+            .saturating_sub(baseline.cached_write_tokens),
+    };
+    (delta.total_tokens > 0 || delta.output_tokens > 0).then_some(delta)
+}
+
+/// Parses a Messages-style per-call usage object (`input_tokens` uncached).
+fn parse_response_usage(usage_val: &Value) -> Option<AcpUsage> {
+    let field = |k: &str| usage_val.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let uncached = field("input_tokens");
+    let cached_read = field("cache_read_input_tokens");
+    let cached_write = field("cache_creation_input_tokens");
+    let output_tokens = field("output_tokens");
+    let thought_tokens = field("reasoning_tokens");
+    if uncached == 0 && cached_read == 0 && cached_write == 0 && output_tokens == 0 {
+        return None;
+    }
+    Some(AcpUsage {
+        total_tokens: uncached
+            .saturating_add(cached_read)
+            .saturating_add(cached_write)
+            .saturating_add(output_tokens),
+        input_tokens: uncached,
+        output_tokens,
+        thought_tokens,
+        cached_read_tokens: cached_read,
+        cached_write_tokens: cached_write,
+    })
 }
 
 fn parse_acp_usage(usage_val: &Value) -> Option<AcpUsage> {
@@ -1510,7 +1688,14 @@ async fn forward_acp_notification(
     params: &Value,
     events_tx: &mpsc::Sender<Result<StatefulStreamEvent, StatefulRpcError>>,
 ) {
-    if !matches!(method, "session/update" | "x.ai/session/update") {
+    if !matches!(
+        method,
+        "session/update"
+            | "x.ai/session/update"
+            | "_x.ai/session/update"
+            | "x.ai/session_notification"
+            | "_x.ai/session_notification"
+    ) {
         return;
     }
     let Some(upd) = params.get("update") else {
@@ -1548,6 +1733,13 @@ async fn forward_acp_notification(
         "usage_update" => {
             let u_src = upd.get("usage").unwrap_or(upd);
             if let Some(usage) = parse_acp_usage(u_src) {
+                let _ = events_tx.send(Ok(StatefulStreamEvent::Usage(usage))).await;
+            }
+        }
+        // `grok agent stdio`: one `response_completed` per model call, with Messages-style usage
+        // (`input_tokens` already excludes cache reads and cache creation).
+        "response_completed" => {
+            if let Some(usage) = upd.get("usage").and_then(parse_response_usage) {
                 let _ = events_tx.send(Ok(StatefulStreamEvent::Usage(usage))).await;
             }
         }

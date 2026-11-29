@@ -794,3 +794,241 @@ mod tests {
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }
+
+/// Name of the gateway-hosted search tool offered to providers without native web search.
+pub const GATEWAY_WEB_SEARCH_TOOL: &str = "gateway_web_search";
+const MAX_SEARCH_RESULTS: usize = 8;
+const MAX_SEARCH_QUERY_CHARS: usize = 400;
+
+/// Why a gateway-hosted web search failed.
+#[derive(Debug, thiserror::Error)]
+pub enum WebSearchError {
+    #[error("search query is empty")]
+    EmptyQuery,
+    #[error("failed to start the search fetcher")]
+    Spawn {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("search timed out")]
+    TimedOut,
+    #[error("search endpoint failed (curl exit {code:?})")]
+    Fetcher { code: Option<i32> },
+}
+
+/// One search hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Searches the public web through DuckDuckGo's HTML endpoint (no API key), returning up to
+/// eight hits. Used when the selected provider has no native search tool.
+pub async fn gateway_web_search(
+    query: &str,
+    proxy: Option<&ProxyUrl>,
+) -> Result<Vec<WebSearchHit>, WebSearchError> {
+    let query: String = query.trim().chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    if query.is_empty() {
+        return Err(WebSearchError::EmptyQuery);
+    }
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        percent_encode_query(&query)
+    );
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-sS",
+        "-L",
+        "--proto",
+        "=https",
+        "--max-redirs",
+        "3",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        MAX_RAW_BYTES_STR,
+        "-A",
+        "Mozilla/5.0 (compatible; Liftgate; +https://github.com/acking-you/liftgate)",
+        &url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_acp_child_env(&mut cmd, proxy);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = match timeout(Duration::from_secs(MAX_FETCH_TIMEOUT_SECS), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(source)) => return Err(WebSearchError::Spawn { source }),
+        Err(_) => return Err(WebSearchError::TimedOut),
+    };
+    if !output.status.success() {
+        return Err(WebSearchError::Fetcher {
+            code: output.status.code(),
+        });
+    }
+    Ok(parse_duckduckgo_html(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Formats hits as the tool result text the model reads.
+#[must_use]
+pub fn format_search_hits(query: &str, hits: &[WebSearchHit]) -> String {
+    if hits.is_empty() {
+        return format!("No web results for \"{query}\".");
+    }
+    let mut out = format!("Web results for \"{query}\":\n");
+    for (i, hit) in hits.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n   {}\n", i + 1, hit.title, hit.url));
+        if !hit.snippet.is_empty() {
+            out.push_str(&format!("   {}\n", hit.snippet));
+        }
+    }
+    out
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(h), Some(l)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let Ok(v) = u8::from_str_radix(&format!("{}{}", char::from(*h), char::from(*l)), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(if b == b'+' { b' ' } else { b });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_tags(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut in_tag = false;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts result anchors (`class="result__a"`) and snippets from DuckDuckGo's HTML page,
+/// unwrapping its `/l/?uddg=` redirect links.
+fn parse_duckduckgo_html(html: &str) -> Vec<WebSearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = html;
+    while hits.len() < MAX_SEARCH_RESULTS {
+        let Some(pos) = rest.find("class=\"result__a\"") else {
+            break;
+        };
+        let Some(after) = rest.get(pos..) else { break };
+        let Some(href_pos) = after.find("href=\"") else {
+            break;
+        };
+        let Some(href_tail) = after.get(href_pos + 6..) else {
+            break;
+        };
+        let Some(href_end) = href_tail.find('"') else {
+            break;
+        };
+        let raw_href = href_tail
+            .get(..href_end)
+            .unwrap_or_default()
+            .replace("&amp;", "&");
+        let Some(text_start) = href_tail.find('>') else {
+            break;
+        };
+        let Some(text_tail) = href_tail.get(text_start + 1..) else {
+            break;
+        };
+        let text_end = text_tail.find("</a>").unwrap_or(text_tail.len());
+        let title = strip_tags(text_tail.get(..text_end).unwrap_or_default());
+        let url = match raw_href.split_once("uddg=") {
+            Some((_, enc)) => percent_decode(enc.split('&').next().unwrap_or_default()),
+            None if raw_href.starts_with("//") => format!("https:{raw_href}"),
+            None => raw_href,
+        };
+        let block_end = text_tail
+            .find("class=\"result__a\"")
+            .unwrap_or(text_tail.len());
+        let block = text_tail.get(..block_end).unwrap_or_default();
+        let snippet = block
+            .find("class=\"result__snippet\"")
+            .and_then(|p| block.get(p..))
+            .and_then(|s| s.find('>').and_then(|g| s.get(g + 1..)))
+            .map(|s| {
+                strip_tags(
+                    s.get(..s.find("</a>").unwrap_or(s.len()))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        if url.starts_with("http") && !url.contains("duckduckgo.com/y.js") && !title.is_empty() {
+            hits.push(WebSearchHit {
+                title,
+                url,
+                snippet,
+            });
+        }
+        rest = text_tail.get(text_end..).unwrap_or_default();
+    }
+    hits
+}
+
+#[cfg(test)]
+mod web_search_tests {
+    use super::*;
+
+    #[test]
+    fn duckduckgo_results_unwrap_redirects_and_snippets() {
+        let html = r#"<div class="result"><h2><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.iana.org%2Fhelp%2Fexample%2Ddomains&amp;rut=x">Example <b>Domains</b></a></h2>
+<a class="result__snippet" href="x">As described in <b>RFC 2606</b> and RFC 6761</a></div>
+<div class="result"><a class="result__a" href="https://www.rfc-editor.org/rfc/rfc2606">RFC 2606</a></div>"#;
+        let hits = parse_duckduckgo_html(html);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, "https://www.iana.org/help/example-domains");
+        assert_eq!(hits[0].title, "Example Domains");
+        assert_eq!(hits[0].snippet, "As described in RFC 2606 and RFC 6761");
+        assert_eq!(hits[1].url, "https://www.rfc-editor.org/rfc/rfc2606");
+        assert!(format_search_hits("q", &hits).contains("1. Example Domains"));
+        assert_eq!(percent_encode_query("a b&c"), "a+b%26c");
+    }
+}

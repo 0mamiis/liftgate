@@ -32,6 +32,8 @@ without the `/v1` prefix, and every client route also answers under
 | `POST /api/telemetry/providers/active` | `{"provider_id"}`: default provider for new sessions (rejects unknown or disabled providers; running sessions keep theirs) |
 | `POST /api/telemetry/providers/test` | `{"provider_id"}`: live probe; `200` with `latency_ms`, `models_discovered`, `endpoint` or `binary`, or `502` with a stable `kind` (`missing_credentials`, `authentication_failed`, `unreachable`, `binary_not_found`, …) and `error` |
 | `POST /api/telemetry/optimization` | `{"mode": "optimized" \| "passthrough"}` or `{"policy": {…}}`: global optimization policy |
+| `GET /api/telemetry/providers/{id}`, `GET /api/telemetry/provider-templates` | one provider's editable profile, `has_stored_key` and live model catalog (never the key); default profiles per driver |
+| `POST /api/telemetry/providers/upsert`, `POST /api/telemetry/providers/remove`, `POST /api/telemetry/providers/enabled` | create or replace a provider (`{"profile", "api_key"?, "create"?}`; `api_key` is write-only, `""` deletes it), delete a custom / reset a built-in provider, enable or disable one. Browser requests must be same-origin |
 | `POST /api/admin/providers/reload` | re-read `providers.json` / `credentials.json` after an out-of-process edit (`lg provider` calls it) |
 | `POST /api/admin/shutdown` | graceful shutdown for managed background daemons (requires `x-liftgate-shutdown-token`) |
 

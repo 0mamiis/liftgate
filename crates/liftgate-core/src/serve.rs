@@ -275,6 +275,12 @@ pub async fn run_serve_with_hook(
         usage_path: Some(state_paths.usage_ledger_file()),
     }));
     telemetry.set_provider_registry(Arc::clone(&provider_registry));
+    {
+        // Pull live model catalogs of HTTP providers so harness pickers list what each endpoint
+        // really serves (best effort, in the background).
+        let registry = Arc::clone(&provider_registry);
+        tokio::spawn(async move { registry.refresh_http_catalogs(None).await });
+    }
     let ui_dist_dir = resolve_ui_dist_dir(args.ui_dir);
     let (embedded_ui, full_bundle_embedded) = active_embedded_ui();
     let api_key = normalize_optional_api_key(args.api_key.as_deref()).map(Arc::<str>::from);

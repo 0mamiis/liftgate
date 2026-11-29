@@ -381,6 +381,26 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_optimization_policy::<B>),
         )
         .route(
+            "/api/telemetry/provider-templates",
+            get(handle_get_provider_templates::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/upsert",
+            post(handle_upsert_provider::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/remove",
+            post(handle_remove_provider::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/enabled",
+            post(handle_set_provider_enabled::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/{provider_id}",
+            get(handle_get_provider_detail::<B>),
+        )
+        .route(
             "/api/admin/providers/reload",
             post(handle_reload_providers::<B>),
         )
@@ -5528,6 +5548,9 @@ async fn handle_set_active_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
+    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
     let payload: SetActiveProviderPayload =
         match read_authenticated_json_body(&state, http_req).await {
             Ok(p) => p,
@@ -5547,6 +5570,9 @@ async fn handle_set_optimization_policy<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
+    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
     let payload: SetOptimizationPayload = match read_authenticated_json_body(&state, http_req).await
     {
         Ok(p) => p,
@@ -5621,8 +5647,216 @@ async fn handle_reload_providers<B: AcpBackend>(
     }
     match state.telemetry.provider_registry().reload_from_disk() {
         Ok(reloaded) => {
+            let registry = state.telemetry.provider_registry();
+            tokio::spawn(async move { registry.refresh_http_catalogs(None).await });
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
+        }
+        Err(err) => registry_error_response(err),
+    }
+}
+
+/// Browser requests that change provider state must be same-origin, and without a gateway API
+/// key the host must be loopback or an IP literal (defeats cross-site forms and DNS rebinding that
+/// could re-point an endpoint at an attacker while keeping a stored key). Non-browser clients
+/// send no `Origin` and are unaffected.
+fn provider_mutation_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+    let hostname = |authority: &str| -> String {
+        let without_port = match authority.rsplit_once(':') {
+            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => authority,
+        };
+        without_port.trim_matches(['[', ']']).to_ascii_lowercase()
+    };
+    let is_loopback = |h: &str| {
+        h == "localhost"
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    let (origin_host, host_name) = (hostname(origin_authority), hostname(host));
+    if is_loopback(&origin_host) && is_loopback(&host_name) {
+        return true;
+    }
+    origin_authority.eq_ignore_ascii_case(host)
+        && (api_key_configured || host_name.parse::<std::net::IpAddr>().is_ok())
+}
+
+fn forbidden_origin_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "provider changes must come from the dashboard origin" } })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertProviderPayload {
+    profile: liftgate_types::provider::ProviderProfileConfig,
+    /// `None` keeps the stored key, `""` removes it, anything else stores it (write-only).
+    #[serde(default)]
+    api_key: Option<String>,
+    /// Reject when a provider with this id already exists.
+    #[serde(default)]
+    create: bool,
+}
+
+#[derive(Deserialize)]
+struct SetProviderEnabledPayload {
+    provider_id: String,
+    enabled: bool,
+}
+
+async fn handle_get_provider_templates<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    let templates: Vec<_> = liftgate_types::provider::ProviderDriverKind::ALL
+        .iter()
+        .map(|driver| {
+            let placeholder = liftgate_types::provider::ProviderId::try_new(driver.as_str().replace('_', "-"))
+                .unwrap_or_default();
+            json!({
+                "driver": driver,
+                "display_name": driver.display_name(),
+                "family": driver.family(),
+                "profile": liftgate_types::provider::ProviderProfileConfig::builtin(placeholder, *driver),
+            })
+        })
+        .collect();
+    Json(json!({ "templates": templates })).into_response()
+}
+
+async fn handle_get_provider_detail<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    let Ok(id) = liftgate_types::provider::ProviderId::try_new(&provider_id) else {
+        return invalid_provider_id_response();
+    };
+    let registry = state.telemetry.provider_registry();
+    let Some(profile) = registry.profile(&id) else {
+        return GatewayError::NotFound {
+            resource: format!("provider:{id}"),
+        }
+        .into_openai_response();
+    };
+    Json(json!({
+        "profile": profile,
+        "builtin": liftgate_types::provider::ProviderId::is_builtin_id_or_alias(id.as_str()),
+        "has_stored_key": registry.has_stored_key(&id),
+        "status": registry.readiness(&id),
+        "catalog": registry.catalog_for(&id).unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+async fn handle_upsert_provider<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    http_req: Request,
+) -> Response {
+    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
+    let payload: UpsertProviderPayload = match read_authenticated_json_body(&state, http_req).await
+    {
+        Ok(p) => p,
+        Err(err) => return err.into_openai_response(),
+    };
+    let registry = state.telemetry.provider_registry();
+    let id = payload.profile.id.clone();
+    if payload.create && registry.profile(&id).is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "type": "invalid_request_error", "code": "provider_exists", "message": format!("provider `{id}` already exists") } })),
+        )
+            .into_response();
+    }
+    if let Err(err) = registry.upsert_provider(payload.profile, payload.api_key) {
+        return registry_error_response(err);
+    }
+    let refresh = state.telemetry.provider_registry();
+    let refresh_id = id.clone();
+    tokio::spawn(async move { refresh.refresh_http_catalogs(Some(&refresh_id)).await });
+    state.telemetry.notify_change();
+    Json(json!({ "ok": true, "provider_id": id.as_str(), "status": registry.readiness(&id) }))
+        .into_response()
+}
+
+async fn handle_remove_provider<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    http_req: Request,
+) -> Response {
+    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
+    let payload: TestProviderPayload = match read_authenticated_json_body(&state, http_req).await {
+        Ok(p) => p,
+        Err(err) => return err.into_openai_response(),
+    };
+    let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
+        return invalid_provider_id_response();
+    };
+    let registry = state.telemetry.provider_registry();
+    match registry.remove_provider(&id) {
+        Ok(removed) => {
+            registry.set_discovered_models(&id, Vec::new());
+            state.telemetry.notify_change();
+            Json(json!({
+                "ok": true,
+                "removed": removed,
+                "reset": liftgate_types::provider::ProviderId::is_builtin_id_or_alias(id.as_str()),
+                "active_provider": registry.active_provider().as_str(),
+            }))
+            .into_response()
+        }
+        Err(err) => registry_error_response(err),
+    }
+}
+
+async fn handle_set_provider_enabled<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    http_req: Request,
+) -> Response {
+    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
+    let payload: SetProviderEnabledPayload =
+        match read_authenticated_json_body(&state, http_req).await {
+            Ok(p) => p,
+            Err(err) => return err.into_openai_response(),
+        };
+    let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
+        return invalid_provider_id_response();
+    };
+    match state
+        .telemetry
+        .provider_registry()
+        .set_provider_enabled(&id, payload.enabled)
+    {
+        Ok(()) => {
+            state.telemetry.notify_change();
+            Json(json!({ "ok": true, "provider_id": id.as_str(), "enabled": payload.enabled }))
+                .into_response()
         }
         Err(err) => registry_error_response(err),
     }

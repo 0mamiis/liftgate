@@ -6,9 +6,9 @@ pub mod sse;
 pub mod transport;
 
 pub use codecs::{
-    NativeDriverInput, NativeStreamEvent, NativeWireTool, OpenedDriverSseStep, PreparedWireMetrics,
-    build_driver_http_request, execute_driver_sse_step, open_driver_sse_step, probe_http_provider,
-    pump_opened_driver_sse_step,
+    DiscoveredHttpModel, NativeDriverInput, NativeStreamEvent, NativeWireTool, OpenedDriverSseStep,
+    PreparedWireMetrics, build_driver_http_request, discover_http_models, execute_driver_sse_step,
+    open_driver_sse_step, probe_http_provider, pump_opened_driver_sse_step,
 };
 pub use error::PlatformApiError;
 pub use transport::{DefaultHttpTransport, HttpJsonResponse, HttpRequestSpec, HttpSseTransport};
@@ -155,6 +155,71 @@ mod tests {
                     && u.cached_read_tokens == 768
                     && u.total_prompt_tokens() == 1000
         )));
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_delta_usage_overrides_provisional_message_start_counts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = read_full_http_request(&mut sock).await;
+            // Gateways (and newer Anthropic API versions) report provisional prompt counts in
+            // `message_start` and the authoritative cache split in `message_delta`.
+            let sse_body = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9854,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":9851,\"output_tokens\":2}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            );
+            let resp =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{sse_body}");
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let input = NativeDriverInput {
+            provider_id: "kiro".to_owned(),
+            driver: ProviderDriverKind::AnthropicMessages,
+            endpoint: format!("http://{addr}"),
+            api_key: Some("sk-ant-test".to_owned()),
+            proxy: None,
+            force_direct_proxy: true,
+            model: "claude-opus-5-5".to_owned(),
+            effort: None,
+            max_output_tokens: Some(1024),
+            system_blocks: vec!["System prompt".to_owned()],
+            messages: vec![CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text("Hello".to_owned())],
+            }],
+            tools: Vec::new(),
+            enable_native_web_search: false,
+            thought_signatures: std::collections::HashMap::new(),
+            prompt_cache_key: None,
+            align_cache_breakpoints: true,
+            connect_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(10),
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        execute_driver_sse_step(&DefaultHttpTransport, &input, &tx)
+            .await
+            .expect("step ok");
+        drop(tx);
+        let mut usage = None;
+        while let Some(ev) = rx.recv().await {
+            if let NativeStreamEvent::Usage(u) = ev.expect("event ok") {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("usage event");
+        assert_eq!(usage.input_tokens, 3);
+        assert_eq!(usage.cached_read_tokens, 9_851);
+        assert_eq!(usage.output_tokens, 2);
+        assert_eq!(usage.total_prompt_tokens(), 9_854);
     }
 
     #[tokio::test]

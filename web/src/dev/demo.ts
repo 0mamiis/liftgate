@@ -2078,6 +2078,88 @@ export function createDemoClient(): GatewayClient {
       }
       return wait({ ok: true, optimization_mode: optMode, optimization_policy: { ...optPolicy } });
     },
+    providerDetail(providerId: string) {
+      const p = DEMO_PROVIDERS.find((x) => x.id === providerId);
+      if (!p) return Promise.reject(new ApiError(404, "unknown provider"));
+      return wait({
+        profile: {
+          id: p.id,
+          driver: p.driver,
+          display_name: p.display_name,
+          enabled: p.enabled,
+          endpoint: p.endpoint ?? null,
+          auth: p.auth_source.startsWith("env:")
+            ? { kind: "env" as const, var: p.auth_source.slice(4) }
+            : p.auth_source === "stored:vault"
+              ? { kind: "stored" as const }
+              : { kind: "none" as const },
+          force_direct_proxy: false,
+          default_model: p.default_model,
+          fast_model: p.fast_model ?? null,
+          title_model: p.title_model ?? null,
+        },
+        builtin: ["agy", "openai", "anthropic", "gemini", "codex-app-server", "grok-acp"].includes(p.id),
+        has_stored_key: p.auth_source === "stored:vault",
+        status: p.status ?? null,
+        catalog: [{ id: p.default_model, display_name: p.default_model, context_window_tokens: 1_000_000, auto_compact_token_limit: 850_000 }],
+      });
+    },
+    providerTemplates() {
+      return wait({
+        templates: DEMO_PROVIDERS.slice(0, 5).map((p) => ({
+          driver: p.driver,
+          display_name: p.display_name,
+          family: p.family,
+          profile: {
+            id: p.driver.replace(/_/g, "-"),
+            driver: p.driver,
+            display_name: p.display_name,
+            enabled: true,
+            endpoint: p.endpoint ?? null,
+            auth: { kind: "none" as const },
+            force_direct_proxy: false,
+            default_model: p.default_model,
+          },
+        })),
+      });
+    },
+    upsertProvider(profile) {
+      const existing = DEMO_PROVIDERS.findIndex((x) => x.id === profile.id);
+      const next: ProviderTelemetrySummary = {
+        id: profile.id,
+        display_name: profile.display_name || profile.id,
+        driver: profile.driver,
+        family: profile.driver === "agy_acp" || profile.driver === "codex_app_server" || profile.driver === "grok_acp" ? "stateful_session" : "stateless_http",
+        wire_protocol: profile.driver,
+        tool_wire_mode: "native_api_tools",
+        enabled: profile.enabled,
+        active: false,
+        status: profile.enabled ? "ready" : "disabled",
+        auth_configured: true,
+        auth_source: profile.auth.kind === "env" ? `env:${profile.auth.var}` : profile.auth.kind === "stored" ? "stored:vault" : "cli/none",
+        endpoint: profile.endpoint ?? null,
+        default_model: profile.default_model,
+        fast_model: profile.fast_model ?? null,
+        title_model: profile.title_model ?? null,
+        spill_enabled: false,
+      };
+      if (existing >= 0) DEMO_PROVIDERS[existing] = next;
+      else DEMO_PROVIDERS.push(next);
+      return wait({ ok: true });
+    },
+    removeProvider(providerId: string) {
+      const idx = DEMO_PROVIDERS.findIndex((x) => x.id === providerId);
+      if (idx >= 0) DEMO_PROVIDERS.splice(idx, 1);
+      return wait({ ok: true, removed: idx >= 0, reset: false });
+    },
+    setProviderEnabled(providerId: string, enabled: boolean) {
+      const p = DEMO_PROVIDERS.find((x) => x.id === providerId);
+      if (p) {
+        p.enabled = enabled;
+        p.status = enabled ? "ready" : "disabled";
+      }
+      return wait({ ok: true });
+    },
     testProvider(providerId: string) {
       if (providerId === "gemini") {
         return wait(
