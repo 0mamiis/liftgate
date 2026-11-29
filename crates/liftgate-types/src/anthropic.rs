@@ -589,8 +589,10 @@ pub fn normalize_anthropic_request_with_options(
     let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
     // Oh My Pi (and OpenCode without a search tool) expose no web tools to custom providers:
     // switch on the gateway-hosted ones so every provider path can search and fetch.
-    let mut gateway_web_tools_injected = false;
-    if auxiliary_task.is_none()
+    let mut gateway_web_search_injected = false;
+    let mut gateway_web_fetch_injected = false;
+    if !tool_choice_is_none
+        && auxiliary_task.is_none()
         && !is_compaction
         && matches!(
             detected_harness,
@@ -603,11 +605,11 @@ pub fn normalize_anthropic_request_with_options(
         let (has_search, has_fetch) = crate::canonical::declared_web_tools(&client_tools);
         if !has_search && !enable_native_web_search {
             enable_native_web_search = true;
-            gateway_web_tools_injected = true;
+            gateway_web_search_injected = true;
         }
         if !has_fetch && !enable_native_web_fetch {
             enable_native_web_fetch = true;
-            gateway_web_tools_injected = true;
+            gateway_web_fetch_injected = true;
         }
     }
     let allow_prompt_distillation = auxiliary_task.is_none() && !is_compaction;
@@ -642,11 +644,13 @@ pub fn normalize_anthropic_request_with_options(
     }
 
     let force_native_web_search = enable_native_web_search
+        && !gateway_web_search_injected
         && (choice_tool_name == Some("web_search")
             || auxiliary_task == Some(crate::canonical::AuxiliaryTaskKind::WebSearchSubrequest)
             || (choice_type == Some("any") && client_tools.is_empty() && !enable_native_web_fetch));
 
     let force_native_web_fetch = enable_native_web_fetch
+        && !gateway_web_fetch_injected
         && (choice_tool_name == Some("web_fetch")
             || (choice_type == Some("any")
                 && client_tools.is_empty()
@@ -682,7 +686,8 @@ pub fn normalize_anthropic_request_with_options(
         enable_native_web_search,
         force_native_web_search,
         enable_native_web_fetch,
-        gateway_web_tools_injected,
+        gateway_web_search_injected,
+        gateway_web_fetch_injected,
         force_native_web_fetch,
         web_fetch_max_uses,
         web_fetch_allowed_domains,

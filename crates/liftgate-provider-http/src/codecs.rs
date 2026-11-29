@@ -820,12 +820,34 @@ async fn decode_openai_sse(
                                 .await;
                         }
                         "web_search_call" => {
-                            let query = item
-                                .get("action")
+                            let action = item.get("action");
+                            let query = action
                                 .and_then(|a| a.get("query"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    action
+                                        .and_then(|a| a.get("queries"))
+                                        .and_then(Value::as_array)
+                                        .and_then(|arr| {
+                                            arr.iter().find_map(|v| {
+                                                v.as_str()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_owned)
+                                            })
+                                        })
+                                })
+                                .or_else(|| {
+                                    item.get("query")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_default();
                             let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
                         }
                         _ => {}
@@ -1604,6 +1626,32 @@ async fn decode_anthropic_sse(
 // 3. Google Gemini API (/v1beta/models/{model}:streamGenerateContent?alt=sse)
 // ============================================================================
 
+/// Gemini `enum` only accepts strings on `STRING` schemas: keep string enums (dropping `null`
+/// members as `nullable`), turn a string `const` into a one-member enum, and drop the rest
+/// (`enum: [true]`, numeric enums) so the declaration is not rejected with `400`.
+fn gemini_enum_values(v: &Value, declared_type: Option<&Value>) -> Option<(Vec<Value>, bool)> {
+    if declared_type
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != "string")
+    {
+        return None;
+    }
+    let members: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        other => vec![other],
+    };
+    let nullable = members.iter().any(|m| m.is_null());
+    let mut strings = Vec::with_capacity(members.len());
+    for m in members {
+        match m {
+            Value::String(_) => strings.push(m.clone()),
+            Value::Null => {}
+            _ => return None,
+        }
+    }
+    (!strings.is_empty()).then_some((strings, nullable))
+}
+
 fn sanitize_gemini_schema(raw: &Value) -> Value {
     match raw {
         Value::Object(map) => {
@@ -1620,6 +1668,21 @@ fn sanitize_gemini_schema(raw: &Value) -> Value {
                         | "examples"
                         | "strict"
                 ) {
+                    continue;
+                }
+                if matches!(k.as_str(), "enum" | "const") {
+                    if k == "const" && map.contains_key("enum") {
+                        continue;
+                    }
+                    if let Some((values, nullable)) = gemini_enum_values(v, map.get("type")) {
+                        out.insert("enum".to_owned(), Value::Array(values));
+                        if !map.contains_key("type") {
+                            out.insert("type".to_owned(), Value::String("string".to_owned()));
+                        }
+                        if nullable {
+                            out.insert("nullable".to_owned(), Value::Bool(true));
+                        }
+                    }
                     continue;
                 }
                 if k == "properties"

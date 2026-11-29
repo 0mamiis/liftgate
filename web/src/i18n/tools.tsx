@@ -47,6 +47,8 @@ const zh = {
     readSpill: "读取分片",
     managed: "网关托管工具",
     gatewayRuns: "网关执行",
+    providerBuiltin: "Provider 内置工具",
+    providerRuns: "Provider 执行",
     noRoundtrip: "无客户端往返",
   },
   input: {
@@ -266,6 +268,8 @@ const en: ToolsMessages = {
     readSpill: "Read a spill slice",
     managed: "Gateway-managed tool",
     gatewayRuns: "Gateway runs it",
+    providerBuiltin: "Provider built-in tool",
+    providerRuns: "Provider runs it",
     noRoundtrip: "No client round trip",
   },
   input: {

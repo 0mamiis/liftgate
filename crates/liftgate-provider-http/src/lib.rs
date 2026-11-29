@@ -708,6 +708,39 @@ mod tests {
         let model_part = &gem_json["contents"][1]["parts"][0];
         assert_eq!(model_part["functionCall"]["name"], "read_file");
         assert_eq!(model_part["thoughtSignature"], "sig_gemini3_opaque_xyz");
+
+        // 4. Gemini rejects non-string `enum` members (`enum: [true]` from Codex tools): keep
+        // string enums, fold `const` / `null` members, and drop the rest.
+        let mut gem_tools_in = gem_in;
+        gem_tools_in.tools = vec![NativeWireTool {
+            name: "spawn_agent".to_owned(),
+            description: None,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "boolean", "enum": [true]},
+                    "level": {"type": "integer", "enum": [1, 2]},
+                    "mode": {"const": "fast"},
+                    "kind": {"type": ["string", "null"], "enum": ["a", "b", null]},
+                    "untyped": {"enum": [true, "x"]}
+                }
+            }),
+            is_custom_freeform: false,
+            custom_format: None,
+        }];
+        let (gem_tools_spec, _) =
+            crate::build_driver_http_request(&gem_tools_in).expect("gemini tools build");
+        let gem_tools_json: Value =
+            serde_json::from_slice(gem_tools_spec.body.as_deref().expect("body")).expect("json");
+        let props =
+            &gem_tools_json["tools"][0]["functionDeclarations"][0]["parameters"]["properties"];
+        assert_eq!(props["flag"], json!({"type": "boolean"}));
+        assert_eq!(props["level"], json!({"type": "integer"}));
+        assert_eq!(props["mode"], json!({"type": "string", "enum": ["fast"]}));
+        assert_eq!(props["kind"]["enum"], json!(["a", "b"]));
+        assert_eq!(props["kind"]["type"], "string");
+        assert_eq!(props["kind"]["nullable"], true);
+        assert!(props["untyped"].get("enum").is_none());
     }
 
     #[test]

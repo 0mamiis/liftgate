@@ -111,6 +111,15 @@ mod tests {
                 query: Some("rfc 2606".to_owned())
             })
         );
+        let codex_multi_queries =
+            json!({"type": "webSearch", "action": {"type": "search", "queries": ["", "rfc 9110"]}});
+        assert_eq!(
+            crate::adapters::test_codex_hosted_web_activity(&codex_multi_queries),
+            Some(HostedWebActivity::Search {
+                id: String::new(),
+                query: Some("rfc 9110".to_owned())
+            })
+        );
         let codex_open = json!({"type": "webSearch", "id": "ws_2", "action": {"type": "openPage", "url": "https://example.com"}});
         assert!(matches!(
             crate::adapters::test_codex_hosted_web_activity(&codex_open),
@@ -138,6 +147,25 @@ mod tests {
             crate::adapters::test_grok_hosted_web_activity(&grok_fetch),
             Some(HostedWebActivity::Fetch { ref url, .. }) if url == "https://example.com"
         ));
+        // Initial `tool_call` notifications without a populated query or URL wait for `tool_call_update`.
+        let grok_pending_search = json!({"sessionUpdate": "tool_call", "toolCallId": "t4", "kind": "search", "title": "Web search: ", "rawInput": {"variant": "WebSearch"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_pending_search),
+            None
+        );
+        let grok_updated_search = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t4", "kind": "search", "title": "Web search: iana", "rawInput": {"variant": "WebSearch", "query": "iana"}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_updated_search),
+            Some(HostedWebActivity::Search {
+                id: "t4".to_owned(),
+                query: Some("iana".to_owned())
+            })
+        );
+        let grok_pending_fetch = json!({"sessionUpdate": "tool_call", "toolCallId": "t5", "kind": "fetch", "title": "Fetch: ", "rawInput": {}});
+        assert_eq!(
+            crate::adapters::test_grok_hosted_web_activity(&grok_pending_fetch),
+            None
+        );
     }
 
     #[test]

@@ -251,8 +251,9 @@ pub struct NormalizedTurnRequest {
     pub enable_native_web_fetch: bool,
     /// Web search / fetch were switched on by the gateway for a harness that declares no web
     /// tools of its own (Oh My Pi, OpenCode without `websearch`); the client never asked for
-    /// hosted web items, so they are not rendered back to it.
-    pub gateway_web_tools_injected: bool,
+    /// hosted web items, so those specific items are not rendered back to it.
+    pub gateway_web_search_injected: bool,
+    pub gateway_web_fetch_injected: bool,
     pub force_native_web_fetch: bool,
     pub web_fetch_max_uses: Option<u32>,
     pub web_fetch_allowed_domains: Vec<String>,
@@ -271,6 +272,19 @@ pub struct NormalizedTurnRequest {
 }
 
 impl NormalizedTurnRequest {
+    /// Clears web search / fetch flags that were injected by the gateway rather than requested
+    /// by the caller (used when `OptimizationMode::Passthrough` is active).
+    pub fn clear_injected_web_tools(&mut self) {
+        if self.gateway_web_search_injected {
+            self.enable_native_web_search = false;
+            self.gateway_web_search_injected = false;
+        }
+        if self.gateway_web_fetch_injected {
+            self.enable_native_web_fetch = false;
+            self.gateway_web_fetch_injected = false;
+        }
+    }
+
     /// Enforces the canonical ACP gateway invariant across every protocol adapter (OpenAI,
     /// Anthropic, and future harnesses such as OpenCode): drains any caller `system_instructions`
     /// into `<developer_instructions>` blocks inside `messages` so `_meta.antigravity.systemPrompt.append`
@@ -283,8 +297,8 @@ impl NormalizedTurnRequest {
                     Some(&sys),
                     &self.messages,
                     &self.client_tools,
-                    self.enable_native_web_search,
-                    self.enable_native_web_fetch,
+                    self.enable_native_web_search && !self.gateway_web_search_injected,
+                    self.enable_native_web_fetch && !self.gateway_web_fetch_injected,
                 )
                 .is_some();
             let is_compaction = crate::session_key::is_compaction_instructions_prompt(&sys)
@@ -904,5 +918,66 @@ mod tests {
             ),
             Some(AuxiliaryTaskKind::AwayRecapOrSuggestion)
         );
+    }
+
+    #[test]
+    fn web_tool_injection_splits_search_and_fetch_and_honors_tool_choice_none_and_passthrough() {
+        use serde_json::json;
+
+        // OpenCode declares `webfetch` (`has_fetch == true`) without a search tool: only search
+        // is injected, while `enable_native_web_fetch` remains false.
+        let opencode_req: crate::openai::CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "latest release"}],
+            "tools": [
+                {"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "workdir": {"type": "string"}}}},
+                {"type": "function", "name": "read", "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}}}},
+                {"type": "function", "name": "edit", "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}, "oldString": {"type": "string"}, "newString": {"type": "string"}}}},
+                {"type": "function", "name": "webfetch", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}
+            ]
+        }))
+        .expect("valid OpenCode request");
+        let mut norm = crate::openai::normalize_responses_request_with_options(&opencode_req, true)
+            .expect("normalized");
+        assert_eq!(
+            norm.detected_harness,
+            Some(crate::harness_prompt::DetectedHarness::OpenCode)
+        );
+        assert!(norm.enable_native_web_search);
+        assert!(norm.gateway_web_search_injected);
+        assert!(!norm.enable_native_web_fetch);
+        assert!(!norm.gateway_web_fetch_injected);
+
+        // Passthrough clears only gateway-injected flags while keeping caller-requested ones.
+        norm.enable_native_web_fetch = true; // simulate caller-requested fetch
+        norm.clear_injected_web_tools();
+        assert!(!norm.enable_native_web_search);
+        assert!(!norm.gateway_web_search_injected);
+        assert!(norm.enable_native_web_fetch);
+
+        // `tool_choice: "none"` prevents web tool injection even on Oh My Pi.
+        let omp_none_req: crate::anthropic::AnthropicMessagesRequest =
+            serde_json::from_value(json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 1024,
+                "tool_choice": {"type": "none"},
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [
+                    {"name": "eval", "description": "omp://eval", "input_schema": {"type": "object", "properties": {"code": {"type": "string"}, "lang": {"type": "string"}}}},
+                    {"name": "wait", "input_schema": {"type": "object", "properties": {"jobs": {"type": "array"}}}}
+                ]
+            }))
+            .expect("valid OMP request");
+        let omp_norm =
+            crate::anthropic::normalize_anthropic_request_with_options(omp_none_req, true)
+                .expect("normalized");
+        assert_eq!(
+            omp_norm.detected_harness,
+            Some(crate::harness_prompt::DetectedHarness::Omp)
+        );
+        assert!(!omp_norm.enable_native_web_search);
+        assert!(!omp_norm.enable_native_web_fetch);
+        assert!(!omp_norm.gateway_web_search_injected);
+        assert!(!omp_norm.gateway_web_fetch_injected);
     }
 }

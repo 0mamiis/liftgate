@@ -893,12 +893,18 @@ async fn handle_create_response<B: AcpBackend>(
     drop((model, input, reasoning, include));
 
     let is_stream = normalized.stream;
+    if matches!(
+        resolved_provider.optimization.mode(),
+        liftgate_types::provider::OptimizationMode::Passthrough
+    ) {
+        normalized.clear_injected_web_tools();
+    }
     let render_opts = OpenAiRenderOptions {
         emit_web_search_items: normalized.enable_native_web_search
-            && !normalized.gateway_web_tools_injected,
+            && !normalized.gateway_web_search_injected,
         force_web_search: normalized.force_native_web_search,
         emit_web_fetch_items: normalized.enable_native_web_fetch
-            && !normalized.gateway_web_tools_injected,
+            && !normalized.gateway_web_fetch_injected,
         emit_tool_search_items: tools.iter().any(|t| t.tool_type == "tool_search"),
         include_encrypted_reasoning: normalized.include_encrypted_reasoning,
         query_hint: extract_search_query_hint(&normalized.messages),
@@ -2863,7 +2869,7 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 
     let requested_model_echo = req.model.clone();
 
-    let normalized = match normalize_anthropic_request_with_options(
+    let mut normalized = match normalize_anthropic_request_with_options(
         req,
         resolved_provider.optimization.strip_billing_noise,
     ) {
@@ -2891,12 +2897,18 @@ async fn handle_anthropic_messages<B: AcpBackend>(
     }
 
     let is_stream = normalized.stream;
+    if matches!(
+        resolved_provider.optimization.mode(),
+        liftgate_types::provider::OptimizationMode::Passthrough
+    ) {
+        normalized.clear_injected_web_tools();
+    }
     let render_opts = AnthropicRenderOptions {
         emit_web_search: normalized.enable_native_web_search
-            && !normalized.gateway_web_tools_injected,
+            && !normalized.gateway_web_search_injected,
         force_web_search: normalized.force_native_web_search,
         emit_web_fetch: normalized.enable_native_web_fetch
-            && !normalized.gateway_web_tools_injected,
+            && !normalized.gateway_web_fetch_injected,
         query_hint: extract_search_query_hint(&normalized.messages),
     };
     let msg_id = format!("msg_{}", generate_short_nonce());

@@ -122,13 +122,15 @@ fn codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
     let id = item
         .get("id")
         .and_then(Value::as_str)
-        .unwrap_or("web_search")
+        .map(str::trim)
+        .unwrap_or_default()
         .to_owned();
     let action = item.get("action");
     let field = |k: &str| {
         action
             .and_then(|a| a.get(k))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     };
@@ -145,6 +147,7 @@ fn codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
             query: item
                 .get("query")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|q| !q.is_empty())
                 .map(str::to_owned)
                 .or_else(|| field("query"))
@@ -152,9 +155,14 @@ fn codex_hosted_web_activity(item: &Value) -> Option<HostedWebActivity> {
                     action
                         .and_then(|a| a.get("queries"))
                         .and_then(Value::as_array)
-                        .and_then(|q| q.first())
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                        })
                 }),
         }),
     }
@@ -166,13 +174,15 @@ fn grok_hosted_web_activity(upd: &Value) -> Option<HostedWebActivity> {
     let id = upd
         .get("toolCallId")
         .and_then(Value::as_str)
-        .unwrap_or("tool_call")
+        .map(str::trim)
+        .unwrap_or_default()
         .to_owned();
     let title = upd.get("title").and_then(Value::as_str).unwrap_or_default();
     let raw = |k: &str| {
         upd.get("rawInput")
             .and_then(|r| r.get(k))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     };
@@ -182,22 +192,34 @@ fn grok_hosted_web_activity(upd: &Value) -> Option<HostedWebActivity> {
                 || title.starts_with("Web search:")
                 || title.starts_with("X search:") =>
         {
-            Some(HostedWebActivity::Search {
-                id,
-                query: raw("query").or_else(|| {
-                    title
-                        .split_once(": ")
-                        .map(|(_, q)| q.trim().to_owned())
-                        .filter(|q| !q.is_empty())
-                }),
-            })
+            let query = raw("query").or_else(|| {
+                title
+                    .split_once(':')
+                    .map(|(_, q)| q.trim().to_owned())
+                    .filter(|q| !q.is_empty())
+            });
+            // Wait for `tool_call_update` when an initial `tool_call` notification has not
+            // populated the query yet, so de-duplication does not lock in an empty query.
+            let is_initial_call =
+                upd.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call");
+            let is_completed = upd.get("status").and_then(Value::as_str) == Some("completed");
+            if query.is_none() && is_initial_call && !is_completed {
+                return None;
+            }
+            Some(HostedWebActivity::Search { id, query })
         }
         _ if raw("variant").as_deref() == Some("WebFetch")
             || upd.get("kind").and_then(Value::as_str) == Some("fetch") =>
         {
             Some(HostedWebActivity::Fetch {
                 id,
-                url: raw("url").or_else(|| title.strip_prefix("Fetch: ").map(str::to_owned))?,
+                url: raw("url").or_else(|| {
+                    title
+                        .strip_prefix("Fetch:")
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_owned)
+                })?,
                 pattern: raw("prompt"),
             })
         }
