@@ -2393,10 +2393,19 @@ fn execute_stateful_dialect_turn(
     }
 
     if codex_hosted_web {
-        sys_blocks.push(
-            "<web_tools>\n- For web lookups use your built-in web search (it can also open a page by URL). The caller's WebSearch / WebFetch tools cannot be loaded in this session, so do not call ToolSearch for them.\n</web_tools>"
-                .to_owned(),
-        );
+        // Only callers with deferred tools (Claude Code's `ToolSearch`) need the warning; for
+        // OpenCode `webfetch` is an ordinary tool and stays usable.
+        let defers_tools = req
+            .client_tools
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case("ToolSearch"));
+        sys_blocks.push(if defers_tools {
+            "<web_tools>\n- For web lookups use your built-in web search (it can also open a page by URL). The caller's deferred WebSearch / WebFetch tools cannot be loaded in this session, so do not call ToolSearch for them.\n</web_tools>"
+                .to_owned()
+        } else {
+            "<web_tools>\n- For web search use your built-in web search (it can also open a page by URL).\n</web_tools>"
+                .to_owned()
+        });
     } else if let Some(note) = web_tools_note(&req, false) {
         sys_blocks.push(note);
     } else if matches!(dialect, StatefulDialect::GrokAcp) && req.enable_native_web_search {
