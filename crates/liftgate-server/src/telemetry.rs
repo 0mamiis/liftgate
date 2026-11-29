@@ -103,6 +103,8 @@ const CONTEXT_STRUCTURE_BUDGET: PayloadBudget = PayloadBudget {
 /// Error text kept in a failed turn's capture payload, and its preview on the index row.
 const MAX_CAPTURED_ERROR_BYTES: usize = 16 * 1024;
 const MAX_CAPTURED_ERROR_PREVIEW_CHARS: usize = 240;
+/// Request body kept verbatim when the gateway could not parse or normalize it.
+const MAX_CAPTURED_RAW_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 /// Tool-call details attached to a failed turn's capture.
 const MAX_FAILURE_TOOL_CALLS: usize = 64;
 const MAX_FAILURE_TOOL_CALL_BYTES: usize = 4 * 1024 * 1024;
@@ -1002,6 +1004,31 @@ impl TelemetryHub {
             error_message,
             Some(TurnCompletionDiagnostics::for_failure(req, None)),
         );
+    }
+
+    /// Records an authenticated turn whose body could not be parsed or normalized (malformed
+    /// JSON, unknown item shape, no input, unsupported image URL) as a failed task; failure
+    /// capture keeps the body verbatim, up to 8 MiB, with the error.
+    /// `provider_id` is `None` when the body failed before routing (recorded as `unresolved`).
+    pub fn record_unparsed_turn(
+        self: &Arc<Self>,
+        task_id: String,
+        protocol: TaskProtocol,
+        requested_model: Option<String>,
+        provider_id: Option<&str>,
+        raw_body: &[u8],
+        error_message: String,
+    ) {
+        let guard = self.begin_task(
+            task_id,
+            protocol,
+            false,
+            requested_model.unwrap_or_default(),
+            None,
+            &[],
+        );
+        guard.set_provider(provider_id.unwrap_or("unresolved"), None);
+        guard.fail_with_raw_request(error_message, raw_body);
     }
 
     /// Registers a newly arrived API turn and returns an RAII `ActiveTaskGuard` that guarantees
@@ -3029,6 +3056,7 @@ impl ActiveTaskGuard {
             rewrite_count: None,
             error: error.map(|e| truncate_chars(e.trim(), MAX_CAPTURED_ERROR_PREVIEW_CHARS)),
             tool_error_count: (tool_errors > 0).then_some(tool_errors),
+            raw_request_bytes: None,
         };
         let (rewrites, rewrites_truncated) = collect_context_rewrites(diag, tool_result_rewrites);
         record.rewrite_count = Some(rewrites.len());
@@ -3048,6 +3076,7 @@ impl ActiveTaskGuard {
             injected_system,
             error: error.map(|e| capped_error(e, MAX_CAPTURED_ERROR_BYTES)),
             tool_calls,
+            raw_request: None,
         };
         // One indicator for "this capture is incomplete", wherever the cut happened.
         payload.request.payload_truncated |= reasoning_truncated
@@ -3066,11 +3095,10 @@ impl ActiveTaskGuard {
     /// Marks the turn failed and, when failure capture is on, persists its request context, the
     /// error and the tool calls involved so the failing exchange can be inspected later.
     pub fn fail_with_context(
-        mut self,
+        self,
         error_message: String,
         diagnostics: Option<TurnCompletionDiagnostics<'_>>,
     ) {
-        self.armed = false;
         let now_ms = unix_timestamp_ms();
         let failure_capture = diagnostics.as_ref().and_then(|diag| {
             let measure = measure_messages(diag.messages, diag.delta_start_index);
@@ -3082,6 +3110,99 @@ impl ActiveTaskGuard {
                 Some(&error_message),
             )
         });
+        self.finish_failed(error_message, now_ms, failure_capture);
+    }
+
+    /// Marks the turn failed and, when failure capture is on, keeps the request body the
+    /// gateway could not parse or normalize (bounded) with the error.
+    pub fn fail_with_raw_request(self, error_message: String, raw_body: &[u8]) {
+        let now_ms = unix_timestamp_ms();
+        let capture = self.build_raw_request_capture(raw_body, now_ms, &error_message);
+        self.finish_failed(error_message, now_ms, capture);
+    }
+
+    /// Capture of a turn that never became a normalized request: no messages or tools, only the
+    /// received body and the error.
+    fn build_raw_request_capture(
+        &self,
+        raw_body: &[u8],
+        now_ms: u64,
+        error: &str,
+    ) -> Option<PendingContextCapture> {
+        let (slot, ticket, (provider_id, opt_mode, resolved_model)) = {
+            let mut guard = self.hub.lock_inner();
+            if !guard.context_store.captures_failures() {
+                return None;
+            }
+            let task = guard.active_tasks.get(&self.task_id)?;
+            let fields = (
+                task.provider_id.clone(),
+                task.optimization_mode,
+                task.resolved_model.clone(),
+            );
+            let Ok(slot) = Arc::clone(&self.hub.context_write_slots).try_acquire_owned() else {
+                guard.context_store.note_skipped();
+                tracing::warn!(
+                    task_id = %self.task_id,
+                    "skipping raw request capture: earlier captures are still being written"
+                );
+                return None;
+            };
+            (slot, guard.context_store.reserve(), fields)
+        };
+        let (raw_request, raw_truncated) =
+            bounded_body_text(raw_body, MAX_CAPTURED_RAW_REQUEST_BYTES);
+        let record = ContextCaptureRecord {
+            task_id: self.task_id.clone(),
+            recorded_at_unix_ms: now_ms,
+            provider_id,
+            optimization_mode: opt_mode,
+            session_id: None,
+            harness_profile: None,
+            resolved_model,
+            session_turn_index: 0,
+            cache_hit_rate_bps: None,
+            total_prompt_tokens: 0,
+            output_tokens: 0,
+            message_count: 0,
+            delta_message_count: 0,
+            payload_bytes: 0,
+            prompt_preview: String::new(),
+            rewrite_count: None,
+            error: Some(truncate_chars(
+                error.trim(),
+                MAX_CAPTURED_ERROR_PREVIEW_CHARS,
+            )),
+            tool_error_count: None,
+            raw_request_bytes: Some(u64::try_from(raw_body.len()).unwrap_or(u64::MAX)),
+        };
+        let payload = FullContextPayload {
+            request: LowCacheFullRequestPayload {
+                task_id: self.task_id.clone(),
+                recorded_at_unix_ms: now_ms,
+                payload_truncated: raw_truncated,
+                ..LowCacheFullRequestPayload::default()
+            },
+            error: Some(capped_error(error, MAX_CAPTURED_ERROR_BYTES)),
+            raw_request: Some(raw_request),
+            ..FullContextPayload::default()
+        };
+        Some(PendingContextCapture {
+            slot,
+            ticket,
+            record,
+            payload,
+        })
+    }
+
+    /// Moves the task to `recent_tasks` as failed and persists `capture`, if any.
+    fn finish_failed(
+        mut self,
+        error_message: String,
+        now_ms: u64,
+        capture: Option<PendingContextCapture>,
+    ) {
+        self.armed = false;
         {
             let mut guard = match self.hub.inner.lock() {
                 Ok(g) => g,
@@ -3097,7 +3218,7 @@ impl ActiveTaskGuard {
             guard.metrics.active_requests = guard.active_tasks.len();
             guard.metrics.failed_requests += 1;
         }
-        if let Some(capture) = failure_capture {
+        if let Some(capture) = capture {
             self.hub.persist_context_capture(capture);
         }
         self.hub.notify_change();
@@ -3168,6 +3289,16 @@ fn capped_error(error: &str, max_bytes: usize) -> String {
     let mut out = error.get(..end).unwrap_or_default().to_owned();
     out.push('…');
     out
+}
+
+/// The first `max_bytes` of a request body as text (invalid UTF-8 replaced) and whether it was
+/// cut.
+fn bounded_body_text(body: &[u8], max_bytes: usize) -> (String, bool) {
+    let kept = body.get(..max_bytes).unwrap_or(body);
+    (
+        String::from_utf8_lossy(kept).into_owned(),
+        kept.len() < body.len(),
+    )
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
@@ -4336,6 +4467,71 @@ mod tests {
             Some(("kiro", TaskPhase::Failed))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requests_that_fail_to_parse_are_captured_with_their_raw_body() {
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-unparsed-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let body = br#"{"model":"m","input":[{"type":"mystery_item"}]}"#;
+        hub.record_unparsed_turn(
+            "task_unparsed".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            Some("m".to_owned()),
+            None,
+            body,
+            "malformed JSON request body: unknown variant `mystery_item`".to_owned(),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_unparsed")
+            .expect("read capture")
+            .expect("unparsed turn captured");
+        assert_eq!(detail.record.provider_id, "unresolved");
+        assert_eq!(
+            detail.record.raw_request_bytes,
+            u64::try_from(body.len()).ok()
+        );
+        assert!(
+            detail
+                .record
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("mystery_item"))
+        );
+        assert_eq!(
+            detail.payload.raw_request.as_deref(),
+            std::str::from_utf8(body).ok()
+        );
+        assert!(detail.payload.request.messages.is_empty());
+        assert!(!detail.payload.request.payload_truncated);
+        let (metrics, _, active, recent) = hub.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, 1);
+        assert!(active.is_empty());
+        assert_eq!(
+            recent
+                .first()
+                .map(|t| (t.provider_id.as_str(), t.requested_model.as_str(), t.phase)),
+            Some(("unresolved", "m", TaskPhase::Failed))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_request_bodies_are_bounded_and_lossy() {
+        assert_eq!(bounded_body_text(b"abcdef", 4), ("abcd".to_owned(), true));
+        assert_eq!(bounded_body_text(b"ab", 4), ("ab".to_owned(), false));
+        assert_eq!(
+            bounded_body_text(b"a\xffb", 8),
+            ("a\u{fffd}b".to_owned(), false)
+        );
     }
 
     #[test]

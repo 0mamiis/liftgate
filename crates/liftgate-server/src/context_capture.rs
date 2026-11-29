@@ -511,6 +511,7 @@ mod tests {
             rewrite_count: Some(0),
             error: None,
             tool_error_count: None,
+            raw_request_bytes: None,
         }
     }
 

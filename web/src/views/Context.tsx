@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
-import { ProseBlock } from "@/components/CodeBlock";
+import { CodeBlock, ProseBlock } from "@/components/CodeBlock";
 import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
 import { MessageTimeline } from "@/components/MessageTimeline";
@@ -33,10 +33,11 @@ import {
 import { useGateway } from "@/hooks/gateway";
 import { useResource, useRevisionResource } from "@/hooks/useResource";
 import { errorMessage } from "@/lib/api";
-import { formatBytes, formatDateTime, formatNumber, formatSmartTime, shortId } from "@/lib/format";
+import { byteLength, formatBytes, formatDateTime, formatNumber, formatSmartTime, shortId } from "@/lib/format";
 import { harnessMeta, sortHarnessIds } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
 import { providerMeta, sortProviderIds } from "@/lib/provider";
+import { prettyJson } from "@/lib/toolcalls";
 import { UNKNOWN_HARNESS } from "@/lib/taskfilter";
 import type { ContextCaptureRecord, ContextCaptureSummary, ToolCallDetail } from "@/types/telemetry";
 import type { ViewProps } from "@/views/types";
@@ -48,7 +49,10 @@ interface Banner {
   text: string;
 }
 
-type TabId = "timeline" | "structure" | "rewrites" | "request" | "toolcalls" | "output";
+type TabId = "timeline" | "structure" | "rewrites" | "request" | "toolcalls" | "output" | "raw";
+
+/** Raw bodies above this size are shown as received instead of re-indented. */
+const MAX_PRETTY_RAW_BYTES = 2 * 1024 * 1024;
 
 interface CaptureFilter {
   /** Harness profile id, {@link UNKNOWN_HARNESS}, or `"all"`. */
@@ -160,6 +164,35 @@ function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.El
   );
 }
 
+/** Body of a request lg could not parse or normalize, re-indented when it is JSON. */
+function RawRequestView({
+  raw,
+  bytes,
+  truncated,
+}: {
+  raw: string;
+  bytes: number;
+  truncated: boolean;
+}): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.context.sheet;
+  const pretty = useMemo(() => (raw.length <= MAX_PRETTY_RAW_BYTES ? prettyJson(raw) : null), [raw]);
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="lg-hint m-0">{t.rawHint}</p>
+      <CodeBlock
+        code={pretty ?? raw}
+        language={pretty ? "json" : "text"}
+        title={t.rawBody}
+        meta={t.rawMeta(formatBytes(bytes), pretty !== null)}
+        maxHeight={520}
+        wrap
+      />
+      {truncated && <p className="lg-hint m-0">{t.rawCut}</p>}
+    </div>
+  );
+}
+
 function ContextSheet({
   record,
   thresholdBps,
@@ -194,6 +227,11 @@ function ContextSheet({
     (payload?.outbound_acp_prompt_blocks.length ?? 0) > 0 || Boolean(payload?.tools_delta_xml);
   const toolCalls = payload?.tool_calls ?? [];
   const errorText = payload?.error ?? record?.error ?? null;
+  // A request lg could not parse has no messages or tools, only the body it received.
+  const rawOnly = payload?.raw_request != null || record?.raw_request_bytes != null;
+  const shownTab: TabId = rawOnly ? (tab === "toolcalls" && toolCalls.length > 0 ? tab : "raw") : tab;
+  const toolCallsTab =
+    toolCalls.length > 0 ? [{ value: "toolcalls" as const, label: t.tabToolCalls, count: toolCalls.length }] : [];
 
   return (
     <Sheet
@@ -219,35 +257,39 @@ function ContextSheet({
       description={
         record && (
           <span className="lg-num">
-            {t.description(
-              record.resolved_model,
-              shortId(record.session_id),
-              record.session_turn_index,
-              formatDateTime(record.recorded_at_unix_ms),
-            )}
+            {record.raw_request_bytes != null
+              ? t.rawDescription(record.resolved_model, formatDateTime(record.recorded_at_unix_ms))
+              : t.description(
+                  record.resolved_model,
+                  shortId(record.session_id),
+                  record.session_turn_index,
+                  formatDateTime(record.recorded_at_unix_ms),
+                )}
           </span>
         )
       }
     >
       {record && (
         <>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <Figure
-              label={t.hitRate}
-              value={<HitRate bps={record.cache_hit_rate_bps} thresholdBps={thresholdBps} digits={2} />}
-            />
-            <Figure
-              label={t.io}
-              value={`${formatNumber(record.total_prompt_tokens)} / ${formatNumber(record.output_tokens)}`}
-              sub="tokens"
-            />
-            <Figure
-              label={t.messages}
-              value={t.messageCount(record.message_count)}
-              sub={t.deltaCount(record.delta_message_count)}
-            />
-            <Figure label={t.payload} value={formatBytes(record.payload_bytes)} />
-          </div>
+          {!rawOnly && (
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <Figure
+                label={t.hitRate}
+                value={<HitRate bps={record.cache_hit_rate_bps} thresholdBps={thresholdBps} digits={2} />}
+              />
+              <Figure
+                label={t.io}
+                value={`${formatNumber(record.total_prompt_tokens)} / ${formatNumber(record.output_tokens)}`}
+                sub="tokens"
+              />
+              <Figure
+                label={t.messages}
+                value={t.messageCount(record.message_count)}
+                sub={t.deltaCount(record.delta_message_count)}
+              />
+              <Figure label={t.payload} value={formatBytes(record.payload_bytes)} />
+            </div>
+          )}
 
           {errorText && (
             <Note tone="err" icon={<CircleX />}>
@@ -267,30 +309,36 @@ function ContextSheet({
             <div className="min-w-0 flex-1">
               <Tabs<TabId>
                 ariaLabel={t.tabsAria}
-                value={tab}
+                value={shownTab}
                 onChange={(next) => {
                   setTab(next);
                   setFocusMessage(null);
                   setFocusRewrite(null);
                 }}
-                tabs={[
-                  { value: "timeline", label: t.tabTimeline, count: payload?.messages.length ?? record.message_count },
-                  { value: "structure", label: t.tabStructure },
-                  ...(tracksRewrites
-                    ? [
+                tabs={
+                  rawOnly
+                    ? [{ value: "raw" as const, label: t.tabRaw }, ...toolCallsTab]
+                    : [
                         {
-                          value: "rewrites" as const,
-                          label: t.tabRewrites,
-                          count: payload ? rewrites.length : record.rewrite_count,
+                          value: "timeline" as const,
+                          label: t.tabTimeline,
+                          count: payload?.messages.length ?? record.message_count,
                         },
+                        { value: "structure" as const, label: t.tabStructure },
+                        ...(tracksRewrites
+                          ? [
+                              {
+                                value: "rewrites" as const,
+                                label: t.tabRewrites,
+                                count: payload ? rewrites.length : record.rewrite_count,
+                              },
+                            ]
+                          : []),
+                        ...(hasAcpRequest ? [{ value: "request" as const, label: t.tabRequest }] : []),
+                        ...toolCallsTab,
+                        { value: "output" as const, label: t.tabOutput },
                       ]
-                    : []),
-                  ...(hasAcpRequest ? [{ value: "request" as const, label: t.tabRequest }] : []),
-                  ...(toolCalls.length > 0
-                    ? [{ value: "toolcalls" as const, label: t.tabToolCalls, count: toolCalls.length }]
-                    : []),
-                  { value: "output", label: t.tabOutput },
-                ]}
+                }
               />
             </div>
             {payload && <CopyButton value={() => JSON.stringify(detail.data, null, 2)} label={t.copyJson} />}
@@ -304,7 +352,14 @@ function ContextSheet({
           )}
           {detail.status === "unsupported" && <Note icon={<CircleAlert />}>{t.reclaimed}</Note>}
 
-          {payload && tab === "timeline" && (
+          {payload && shownTab === "raw" && (
+            <RawRequestView
+              raw={payload.raw_request ?? ""}
+              bytes={record.raw_request_bytes ?? byteLength(payload.raw_request ?? "")}
+              truncated={payload.payload_truncated}
+            />
+          )}
+          {payload && shownTab === "timeline" && (
             <MessageTimeline
               key={record.task_id}
               messages={payload.messages}
@@ -316,10 +371,10 @@ function ContextSheet({
               }}
             />
           )}
-          {payload && tab === "structure" && (
+          {payload && shownTab === "structure" && (
             <RequestStructureView key={record.task_id} payload={payload} onOpenTimeline={() => setTab("timeline")} />
           )}
-          {payload && tab === "rewrites" && (
+          {payload && shownTab === "rewrites" && (
             <ContextRewritesView
               rewrites={rewrites}
               focus={focusRewrite}
@@ -329,15 +384,15 @@ function ContextSheet({
               }}
             />
           )}
-          {payload && tab === "request" && (
+          {payload && shownTab === "request" && (
             <AcpRequestView
               systemAppend={payload.acp_system_append}
               toolsDelta={payload.tools_delta_xml}
               promptBlocks={payload.outbound_acp_prompt_blocks}
             />
           )}
-          {payload && tab === "toolcalls" && <CapturedToolCalls calls={toolCalls} />}
-          {payload && tab === "output" && (
+          {payload && shownTab === "toolcalls" && <CapturedToolCalls calls={toolCalls} />}
+          {payload && shownTab === "output" && (
             <div className="flex flex-col gap-3">
               {payload.assistant_reasoning && (
                 <ProseBlock
@@ -359,7 +414,7 @@ function ContextSheet({
               />
             </div>
           )}
-          {payload?.payload_truncated && <p className="lg-hint m-0">{t.truncated}</p>}
+          {payload?.payload_truncated && !rawOnly && <p className="lg-hint m-0">{t.truncated}</p>}
         </>
       )}
     </Sheet>
@@ -821,6 +876,11 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                           <Pill tone="warn">{t.toolErrorPill(rec.tool_error_count)}</Pill>
                         </span>
                       ) : null}
+                      {rec.raw_request_bytes != null && (
+                        <span className="ml-1.5">
+                          <Pill>{t.rawPill}</Pill>
+                        </span>
+                      )}
                     </td>
                     <td className="whitespace-nowrap">
                       <button

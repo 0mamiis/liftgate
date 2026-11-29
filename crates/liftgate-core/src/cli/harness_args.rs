@@ -407,7 +407,7 @@ pub struct OpencodeArgs {
     #[arg(long)]
     pub no_bypass: bool,
 
-    /// Force OpenCode full Code Mode (`full_codemode`: built-in file/shell tools + `Bun.file`/`Bun.write` inside `execute`; enabled by default on OpenCode v2).
+    /// Force OpenCode v2 full Code Mode (`full_codemode`: built-in file/shell tools + `Bun.file`/`Bun.write` inside `execute`; enabled by default on v2). OpenCode 1.x has no full Code Mode: its `execute` only wraps MCP tools.
     #[arg(
         long,
         visible_alias = "code-mode-only",

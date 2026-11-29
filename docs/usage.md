@@ -520,7 +520,10 @@ For manual setup, add the `agy` provider to `~/.config/opencode/opencode.json`
   pass `lg oc --mcp-code-mode` to keep built-in file/shell tools direct while
   retaining `execute` for MCP/namespace tools, or `lg oc --no-code-mode` to
   expose all tools directly (virtualized within `<= 24` Eager slots by
-  Liftgate's `OpenCodeToolProfile`).
+  Liftgate's `OpenCodeToolProfile`). OpenCode 1.x has no full Code Mode:
+  `OPENCODE_EXPERIMENTAL_CODE_MODE=true` only adds `execute` for MCP tools
+  (OpenCode drops it when no MCP server is configured), so built-in tools stay
+  direct calls there and `--full-code-mode` has no effect.
 - **Calibrated compaction & fast lanes**: `limit.context = 500000` aligns
   OpenCode's default `15%` buffer directly with `425,000` tokens (safely below
   `agy acp`'s `524,288` internal ceiling), while OpenCode's `patch`

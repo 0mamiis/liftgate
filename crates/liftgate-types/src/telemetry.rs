@@ -1404,6 +1404,10 @@ pub struct ContextCaptureRecord {
     /// such turns are saved like failures while full capture is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_error_count: Option<usize>,
+    /// Size of a request body the gateway could not parse or normalize; its payload keeps the
+    /// body verbatim ([`FullContextPayload::raw_request`]) instead of messages and tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_request_bytes: Option<u64>,
 }
 
 /// Why the gateway changed a piece of harness context before forwarding it upstream.
@@ -1520,6 +1524,11 @@ pub struct FullContextPayload {
     /// (kept on failed turns so the exchange that broke can be replayed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallDetail>,
+    /// Request body exactly as received (bounded; `payload_truncated` marks a cut), kept only
+    /// when the gateway could not parse or normalize it, so `messages` and the tool lists are
+    /// empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_request: Option<String>,
 }
 
 /// One tool definition the gateway forwarded upstream for a captured turn.

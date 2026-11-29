@@ -1550,6 +1550,35 @@ export function createDemoClient(): GatewayClient {
   // One completed turn that carried errored tool results.
   const toolErrorDemo = contextRecords[3];
   if (toolErrorDemo) toolErrorDemo.tool_error_count = 2;
+  // One request lg could not parse: no messages or tools, only the body it received.
+  // `input` must be a string or an item array; an object fails to parse.
+  const rawDemoBody = JSON.stringify({
+    model: "gpt-5.5",
+    stream: true,
+    input: { role: "user", content: "Summarize the open PR." },
+  });
+  const firstRecord = contextRecords[0];
+  if (firstRecord) {
+    contextRecords.splice(2, 0, {
+      task_id: "resp_demo_unparsed",
+      recorded_at_unix_ms: firstRecord.recorded_at_unix_ms - 90_000,
+      provider_id: "unresolved",
+      session_id: null,
+      harness_profile: null,
+      resolved_model: "gpt-5.5",
+      session_turn_index: 0,
+      cache_hit_rate_bps: null,
+      total_prompt_tokens: 0,
+      output_tokens: 0,
+      message_count: 0,
+      delta_message_count: 0,
+      payload_bytes: rawDemoBody.length + 400,
+      prompt_preview: "",
+      error:
+        "invalid HTTP request body: malformed JSON request body: data did not match any variant of untagged enum ResponseInput at line 1 column 92",
+      raw_request_bytes: rawDemoBody.length,
+    });
+  }
   const refreshContextSummary = (): void => {
     contextSummary.stored_records = contextRecords.length;
     contextSummary.stored_bytes = contextRecords.reduce((sum, r) => sum + r.payload_bytes, 0);
@@ -2240,6 +2269,25 @@ export function createDemoClient(): GatewayClient {
     contextCaptures: (): Promise<ContextCapturesResponse> => wait({ summary: { ...contextSummary }, records: contextRecords }),
     contextCaptureDetail(taskId: string): Promise<ContextCaptureDetailResponse> {
       const record = contextRecords.find((r) => r.task_id === taskId);
+      if (record?.raw_request_bytes != null) {
+        return wait(
+          {
+            record,
+            payload: {
+              task_id: record.task_id,
+              recorded_at_unix_ms: record.recorded_at_unix_ms,
+              outbound_acp_prompt_blocks: [],
+              messages: [],
+              client_tools: [],
+              assistant_output_preview: "",
+              payload_truncated: false,
+              error: record.error,
+              raw_request: rawDemoBody,
+            },
+          },
+          200,
+        );
+      }
       const session = sessionOf(record?.session_id ?? null);
       if (!record || !session) return Promise.reject(new ApiError(404, "capture not found"));
       const payload = buildPayload(session, record.session_turn_index, taskId);

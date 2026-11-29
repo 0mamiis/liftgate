@@ -26,6 +26,7 @@ use liftgate_types::{
     config::{
         CacheHitThresholdBps, ContextCaptureDiskMib, ContextCaptureRecordLimit, LowCacheRecordLimit,
     },
+    error::ProtocolError,
     openai::{
         CodexCatalogLimits, CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata,
         ModelListResponse, ModelModalities, OutputMessageContentPart, ReasoningSummaryPart,
@@ -888,20 +889,61 @@ struct OpenAiRenderOptions {
     query_hint: Option<String>,
 }
 
+/// Id of a turn rejected before it got a response id of its own.
+fn rejected_task_id(protocol: TaskProtocol) -> String {
+    let prefix = match protocol {
+        TaskProtocol::OpenaiResponses => "resp",
+        TaskProtocol::AnthropicMessages => "msg",
+    };
+    format!("{prefix}_{}", generate_short_nonce())
+}
+
+/// `model` of a body that does not parse as a full request but is still a JSON object; other
+/// fields are skipped without being materialized.
+fn sniff_requested_model(raw_body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ModelOnly {
+        #[serde(default)]
+        model: Option<String>,
+    }
+    serde_json::from_slice::<ModelOnly>(raw_body)
+        .ok()?
+        .model
+        .filter(|m| !m.trim().is_empty())
+}
+
+/// Keeps an authenticated turn whose body could not be parsed or normalized for failure
+/// capture, with the body as received.
+fn record_unparsed_turn(
+    telemetry: &Arc<TelemetryHub>,
+    protocol: TaskProtocol,
+    requested_model: Option<String>,
+    provider_id: Option<&str>,
+    raw_body: &[u8],
+    err: &GatewayError,
+) {
+    telemetry.record_unparsed_turn(
+        rejected_task_id(protocol),
+        protocol,
+        requested_model,
+        provider_id,
+        raw_body,
+        liftgate_types::error::format_error_chain(err),
+    );
+}
+
 /// Keeps a turn whose provider could not be resolved (unknown or disabled provider, invalid
 /// route, unreadable provider state) for failure capture. `normalized` uses the default
-/// billing-noise policy because no provider policy applies; it is `None` when normalization
-/// fails too, and that turn is only logged.
+/// billing-noise policy because no provider policy applies; when normalization fails too, the
+/// raw body is kept instead.
 fn record_unroutable_turn(
     telemetry: &Arc<TelemetryHub>,
     protocol: TaskProtocol,
-    task_id: String,
-    normalized: Option<NormalizedTurnRequest>,
+    requested_model: Option<String>,
+    normalized: Result<NormalizedTurnRequest, ProtocolError>,
+    raw_body: &[u8],
     err: &GatewayError,
 ) {
-    let Some(req) = normalized else {
-        return;
-    };
     let provider_id = match err {
         GatewayError::ProviderDisabled { provider_id } => provider_id.as_str(),
         GatewayError::NotFound { resource } => {
@@ -909,8 +951,19 @@ fn record_unroutable_turn(
         }
         _ => "unresolved",
     };
+    let Ok(req) = normalized else {
+        record_unparsed_turn(
+            telemetry,
+            protocol,
+            requested_model,
+            Some(provider_id),
+            raw_body,
+            err,
+        );
+        return;
+    };
     telemetry.record_rejected_turn(
-        task_id,
+        rejected_task_id(protocol),
         protocol,
         Some(provider_id),
         None,
@@ -925,9 +978,24 @@ async fn handle_create_response<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let req: CreateResponseRequest = match read_authenticated_json_body(&state, http_req).await {
-        Ok(parsed) => parsed,
+    let raw_body = match read_authenticated_body(&state, http_req).await {
+        Ok(body) => body,
         Err(err) => return err.into_openai_response(),
+    };
+    let req: CreateResponseRequest = match serde_json::from_slice(&raw_body) {
+        Ok(parsed) => parsed,
+        Err(source) => {
+            let err = GatewayError::from(RequestBodyError::from(source));
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                sniff_requested_model(&raw_body),
+                None,
+                &raw_body,
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
     let body_session_keys = extract_openai_body_session_keys(&req);
     let (mut resolved_provider, mut is_explicit_override) = match state
@@ -945,8 +1013,9 @@ async fn handle_create_response<B: AcpBackend>(
             record_unroutable_turn(
                 &state.telemetry,
                 TaskProtocol::OpenaiResponses,
-                format!("resp_{}", generate_short_nonce()),
-                normalize_responses_request_with_options(&req, true).ok(),
+                req.model.clone(),
+                normalize_responses_request_with_options(&req, true),
+                &raw_body,
                 &err,
             );
             return err.into_openai_response();
@@ -958,8 +1027,21 @@ async fn handle_create_response<B: AcpBackend>(
         resolved_provider.optimization.strip_billing_noise,
     ) {
         Ok(n) => n,
-        Err(err) => return GatewayError::from(err).into_openai_response(),
+        Err(err) => {
+            let err = GatewayError::from(err);
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                req.model.clone(),
+                Some(resolved_provider.profile.id.as_str()),
+                &raw_body,
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
+    // Kept only to save requests that fail before normalization; free it before the turn runs.
+    drop(raw_body);
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
     if !is_explicit_override
@@ -2915,9 +2997,24 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 ) -> Response {
     let req_uri_path = http_req.uri().path().to_owned();
     let req_headers = http_req.headers().clone();
-    let req: AnthropicMessagesRequest = match read_authenticated_json_body(&state, http_req).await {
-        Ok(parsed) => parsed,
+    let raw_body = match read_authenticated_body(&state, http_req).await {
+        Ok(body) => body,
         Err(err) => return err.into_anthropic_response(),
+    };
+    let req: AnthropicMessagesRequest = match serde_json::from_slice(&raw_body) {
+        Ok(parsed) => parsed,
+        Err(source) => {
+            let err = GatewayError::from(RequestBodyError::from(source));
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                sniff_requested_model(&raw_body),
+                None,
+                &raw_body,
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
     let body_session_keys = extract_anthropic_body_session_keys(&req);
     let (mut resolved_provider, mut is_explicit_override) = match state
@@ -2930,8 +3027,9 @@ async fn handle_anthropic_messages<B: AcpBackend>(
             record_unroutable_turn(
                 &state.telemetry,
                 TaskProtocol::AnthropicMessages,
-                format!("msg_{}", generate_short_nonce()),
-                normalize_anthropic_request_with_options(req, true).ok(),
+                Some(req.model.clone()),
+                normalize_anthropic_request_with_options(req, true),
+                &raw_body,
                 &err,
             );
             return err.into_anthropic_response();
@@ -2945,8 +3043,21 @@ async fn handle_anthropic_messages<B: AcpBackend>(
         resolved_provider.optimization.strip_billing_noise,
     ) {
         Ok(n) => n,
-        Err(err) => return GatewayError::from(err).into_anthropic_response(),
+        Err(err) => {
+            let err = GatewayError::from(err);
+            record_unparsed_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                Some(requested_model_echo.clone()),
+                Some(resolved_provider.profile.id.as_str()),
+                &raw_body,
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
+    // Kept only to save requests that fail before normalization; free it before the turn runs.
+    drop(raw_body);
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
     if !is_explicit_override
@@ -4341,6 +4452,15 @@ async fn read_authenticated_json_body<T: serde::de::DeserializeOwned, B: AcpBack
     state: &AppState<B>,
     req: Request,
 ) -> Result<T, GatewayError> {
+    let buf = read_authenticated_body(state, req).await?;
+    Ok(serde_json::from_slice(&buf).map_err(RequestBodyError::from)?)
+}
+
+/// Authenticates `req` and reads its body within the configured size and time limits.
+async fn read_authenticated_body<B: AcpBackend>(
+    state: &AppState<B>,
+    req: Request,
+) -> Result<Vec<u8>, GatewayError> {
     check_auth(req.headers(), state.config.api_key.as_deref())?;
 
     let max_body = state.config.limits.max_body_bytes().get();
@@ -4408,7 +4528,7 @@ async fn read_authenticated_json_body<T: serde::de::DeserializeOwned, B: AcpBack
         return Err(RequestBodyError::ContentLengthMismatch.into());
     }
 
-    Ok(serde_json::from_slice(&buf).map_err(RequestBodyError::from)?)
+    Ok(buf)
 }
 
 const fn next_seq(seq: &mut u64) -> u64 {

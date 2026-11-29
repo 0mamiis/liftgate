@@ -833,6 +833,8 @@ export interface ContextCaptureRecord {
   error?: string | null;
   /** Errored or preflight-rejected tool calls a completed turn carried; absent when none. */
   tool_error_count?: number | null;
+  /** Size of a request body lg could not parse or normalize; its payload keeps the body verbatim. */
+  raw_request_bytes?: number | null;
 }
 
 export type ContextRewriteKind =
@@ -904,6 +906,8 @@ export interface FullContextPayload extends LowCacheFullRequestPayload {
   error?: string | null;
   /** Tool calls of this turn plus those whose results arrived with its request (failed turns). */
   tool_calls?: ToolCallDetail[];
+  /** Request body as received (bounded), kept only when lg could not parse or normalize it. */
+  raw_request?: string | null;
 }
 
 export type ForwardedToolRole =

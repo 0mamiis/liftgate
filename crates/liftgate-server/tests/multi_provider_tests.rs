@@ -1137,6 +1137,83 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
 }
 
 #[tokio::test]
+async fn requests_that_fail_to_parse_or_normalize_keep_their_raw_body() {
+    let capture_dir =
+        std::env::temp_dir().join(format!("liftgate-unparsed-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let (router, telemetry) = build_test_router(
+        ProviderRuntimeRegistry::in_memory(ProviderRegistryConfig::default(), None),
+        Some(capture_dir.clone()),
+    );
+    // Truncated JSON and an `input` object fail to parse (before routing); an input made only of
+    // unknown items and an Anthropic turn without messages fail to normalize (after routing).
+    let malformed = r#"{"model": "gpt-5.4", "input": "#.to_owned();
+    let bad_shape = json!({"model": "gpt-5.5", "input": {"role": "user"}}).to_string();
+    let unknown_item = json!({"model": "gpt-5.5", "input": [{"type": "mystery_item"}]}).to_string();
+    let empty = json!({"model": "claude-opus-5-5", "max_tokens": 16, "messages": []}).to_string();
+    let cases = [
+        ("/v1/responses", &malformed),
+        ("/v1/responses", &bad_shape),
+        ("/v1/responses", &unknown_item),
+        ("/v1/messages", &empty),
+    ];
+    for (idx, (uri, body)) in cases.iter().enumerate() {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(*uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from((*body).clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+        // Captures are written in the background with bounded write slots; wait for this one
+        // so the next request never finds the slots busy.
+        for _ in 0..50 {
+            if telemetry.context_captures().records.len() > idx {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    let listed = telemetry.context_captures();
+    assert_eq!(listed.summary.skipped_records, 0);
+    let mut kept = Vec::new();
+    for record in &listed.records {
+        assert!(record.error.is_some(), "{record:?}");
+        let payload = telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        assert!(payload.request.messages.is_empty());
+        let raw = payload.raw_request.unwrap_or_default();
+        assert_eq!(record.raw_request_bytes, u64::try_from(raw.len()).ok());
+        kept.push((
+            record.provider_id.clone(),
+            record.resolved_model.clone(),
+            raw,
+        ));
+    }
+    kept.sort();
+    assert_eq!(
+        kept,
+        vec![
+            ("agy".to_owned(), "claude-opus-5-5".to_owned(), empty),
+            ("agy".to_owned(), "gpt-5.5".to_owned(), unknown_item),
+            ("unresolved".to_owned(), String::new(), malformed),
+            ("unresolved".to_owned(), "gpt-5.5".to_owned(), bad_shape),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&capture_dir);
+}
+
+#[tokio::test]
 async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_across_continuations()
  {
     // 1. Disabled provider must be rejected on both explicit `/p/<id>` and active-provider routes
