@@ -725,6 +725,25 @@ pub fn parse_base64_data_url(url: &str) -> Result<(String, String), ValidationEr
     Ok((media_type.to_owned(), cleaned_data.to_owned()))
 }
 
+/// Whether a harness declares its own web search and web fetch tools, as `(search, fetch)`.
+#[must_use]
+pub fn declared_web_tools(tools: &[CanonicalToolSpec]) -> (bool, bool) {
+    let mut search = false;
+    let mut fetch = false;
+    for tool in tools {
+        let name = tool.name.to_ascii_lowercase();
+        search |= matches!(
+            name.as_str(),
+            "web_search" | "websearch" | "search_web" | "google_search" | "exa_search"
+        );
+        fetch |= matches!(
+            name.as_str(),
+            "web_fetch" | "webfetch" | "fetch" | "fetch_url" | "read_url" | "read_url_content"
+        );
+    }
+    (search, fetch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,23 +905,4 @@ mod tests {
             Some(AuxiliaryTaskKind::AwayRecapOrSuggestion)
         );
     }
-}
-
-/// Whether a harness declares its own web search and web fetch tools, as `(search, fetch)`.
-#[must_use]
-pub fn declared_web_tools(tools: &[CanonicalToolSpec]) -> (bool, bool) {
-    let mut search = false;
-    let mut fetch = false;
-    for tool in tools {
-        let name = tool.name.to_ascii_lowercase();
-        search |= matches!(
-            name.as_str(),
-            "web_search" | "websearch" | "search_web" | "google_search" | "exa_search"
-        );
-        fetch |= matches!(
-            name.as_str(),
-            "web_fetch" | "webfetch" | "fetch" | "fetch_url" | "read_url" | "read_url_content"
-        );
-    }
-    (search, fetch)
 }
