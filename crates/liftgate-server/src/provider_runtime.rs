@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use liftgate_provider_http::{
-    DefaultHttpTransport, NativeDriverInput, NativeStreamEvent, NativeWireTool, PlatformApiError,
-    open_driver_sse_step, probe_http_provider, pump_opened_driver_sse_step,
+    DefaultHttpTransport, DiscoveredHttpModel, NativeDriverInput, NativeStreamEvent,
+    NativeWireTool, PlatformApiError, discover_http_models, open_driver_sse_step,
+    pump_opened_driver_sse_step,
 };
 use liftgate_provider_registry::{
     RouteHints, lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key,
@@ -19,8 +20,8 @@ use liftgate_provider_stateful::{
     adapters::{
         DialectTurnOutcome, DynamicToolDisposition, ResumedToolOutput, StatefulClientToolSpec,
         StatefulDialect, StatefulInputImage, StatefulStreamEvent, StatefulTurnInput,
-        execute_session_turn_step, is_grok_cli_program, resume_suspended_session_step,
-        start_dialect_session_with_auth,
+        alias_reserved_codex_tool_names, codex_tool_alias_note, execute_session_turn_step,
+        is_grok_cli_program, resume_suspended_session_step, start_dialect_session_with_auth,
     },
     pool::{
         PooledDialectSession, StatefulCheckout, StatefulSessionPool, hash_conversation_prefix,
@@ -43,17 +44,18 @@ use liftgate_types::{
     harness_prompt::detect_harness_by_tools,
     model::resolve_model_id,
     provider::{
-        ApiKeySource, OptimizationMode, PromptCacheSemantics, ProviderDriverKind, ProviderId,
-        ProviderProfileConfig, ProviderRegistryConfig, build_codex_app_server_bridge_rules,
-        build_grok_acp_bridge_rules, build_native_api_bridge_rules,
+        ApiKeySource, OptimizationMode, PromptCacheSemantics, ProviderDriverKind, ProviderFamily,
+        ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
+        build_codex_app_server_bridge_rules, build_grok_acp_bridge_rules,
+        build_native_api_bridge_rules, context_limits_for_driver,
     },
     session_key::{
         NoopSpillSink, WebToolBridgeConfig, format_conversation_hash_hex, hash_conversation_state,
         is_code_mode_orchestrator_tool, scrub_terminal_control_noise, strip_billing_noise,
     },
     telemetry::{
-        LowCacheRoutingStrategy, TaskProtocol, ToolCallErrorKind, ToolCallRoute, ToolCallStatus,
-        UpstreamWireSummary,
+        LowCacheRoutingStrategy, ProviderReadiness, TaskProtocol, ToolCallErrorKind, ToolCallRoute,
+        ToolCallStatus, UpstreamWireSummary,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -71,7 +73,10 @@ use crate::{
     turn_runner::{
         ActiveTurnStream, GatewayRuntimeConfig, TurnEvent, execute_normalized_turn_with_provider,
     },
-    web_fetch::{WebFetchOutcome, fetch_url_sanitized_with_options_and_pattern},
+    web_fetch::{
+        GATEWAY_WEB_SEARCH_TOOL, WebFetchOutcome, fetch_url_sanitized_with_options_and_pattern,
+        format_search_hits, gateway_web_search,
+    },
 };
 
 pub const HEADER_PROVIDER_ID: &str = "x-liftgate-provider";
@@ -310,7 +315,7 @@ impl ProviderRuntimeRegistry {
                         provider_id: profile.id.as_str().to_owned(),
                     }
                 })?;
-                let count = probe_http_provider(
+                let models = discover_http_models(
                     &DefaultHttpTransport,
                     profile.driver,
                     endpoint,
@@ -324,12 +329,65 @@ impl ProviderRuntimeRegistry {
                     source,
                 })?;
                 report.endpoint = Some(endpoint.to_owned());
-                report.models_discovered = Some(count);
+                report.models_discovered = Some(models.len());
+                self.core.set_discovered_models(
+                    &profile.id,
+                    discovered_to_entries(profile.driver, models),
+                );
             }
         }
         report.latency_ms = elapsed_ms();
         Ok(report)
     }
+}
+
+impl ProviderRuntimeRegistry {
+    /// Refreshes the live model catalog of every enabled HTTP provider whose credentials resolve
+    /// (best effort; failures keep the previous catalog). Pass `only` to refresh one provider.
+    pub async fn refresh_http_catalogs(&self, only: Option<&ProviderId>) {
+        let targets: Vec<ProviderId> = self
+            .core
+            .config_snapshot()
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.driver.family() == ProviderFamily::StatelessHttp)
+            .filter(|p| only.is_none_or(|id| id == &p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        for id in targets {
+            if self.core.readiness(&id) != Some(ProviderReadiness::Ready) {
+                continue;
+            }
+            let no_agy: Option<Arc<crate::acp_client::LiveAcpClient>> = None;
+            if let Err(err) = self.probe_provider(&id, &no_agy).await {
+                tracing::debug!(provider = %id, error = ?err, "model catalog refresh failed");
+            }
+        }
+    }
+}
+
+fn discovered_to_entries(
+    driver: ProviderDriverKind,
+    models: Vec<DiscoveredHttpModel>,
+) -> Vec<ProviderModelEntry> {
+    models
+        .into_iter()
+        .map(|m| {
+            let (window, compact) = match m.context_window_tokens {
+                Some(window) => (window, window.saturating_mul(85) / 100),
+                None => context_limits_for_driver(&m.id, driver),
+            };
+            ProviderModelEntry {
+                display_name: m.display_name.unwrap_or_else(|| m.id.clone()),
+                id: m.id,
+                context_window_tokens: window,
+                auto_compact_token_limit: compact,
+                max_output_tokens: m.max_output_tokens.unwrap_or(32_768),
+                supports_reasoning: true,
+                supports_vision: true,
+            }
+        })
+        .collect()
 }
 
 /// Extracts `<provider_spec>` from `/p/<provider_spec>/...` paths.
@@ -443,7 +501,26 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
         ProviderDriverKind::OpenAiResponses
         | ProviderDriverKind::AnthropicMessages
         | ProviderDriverKind::GoogleGemini => {
-            execute_stateless_http_turn(telemetry, cfg, resolved, protocol, req, response_id).await
+            let mut conversation_keys = client_keys.clone();
+            if !response_id.trim().is_empty() {
+                let own = format!("resp:{}", response_id.trim());
+                if !conversation_keys.contains(&own) {
+                    conversation_keys.push(own);
+                }
+            }
+            if let Some(anchor) = first_message_anchor(req.detected_harness, &req.messages) {
+                conversation_keys.push(anchor);
+            }
+            execute_stateless_http_turn(
+                telemetry,
+                cfg,
+                resolved,
+                protocol,
+                req,
+                response_id,
+                &conversation_keys,
+            )
+            .await
         }
         ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp => {
             execute_stateful_dialect_turn(telemetry, cfg, resolved, protocol, req, response_id)
@@ -615,6 +692,23 @@ fn compute_conversation_anchor_from_pair(
         "conv:{}",
         liftgate_types::session_key::format_conversation_hash_hex(&digest)
     ))
+}
+
+/// Stable conversation key from the harness and its first conversational user message, for
+/// clients that send neither session ids nor `previous_response_id`.
+fn first_message_anchor(
+    harness: Option<liftgate_types::harness_prompt::DetectedHarness>,
+    messages: &[CanonicalMessage],
+) -> Option<String> {
+    let first_user = first_conversational_user_message(messages)?;
+    let tag = ModelId::try_new(match harness {
+        Some(h) => h.id(),
+        None => "generic",
+    })
+    .ok()?;
+    let digest =
+        liftgate_types::session_key::hash_dialogue_state(&tag, std::slice::from_ref(first_user));
+    Some(format!("first:{}", format_conversation_hash_hex(&digest)))
 }
 
 fn first_conversational_user_message(messages: &[CanonicalMessage]) -> Option<&CanonicalMessage> {
@@ -997,6 +1091,7 @@ async fn execute_stateless_http_turn(
     protocol: TaskProtocol,
     mut req: NormalizedTurnRequest,
     response_id: String,
+    conversation_keys: &[String],
 ) -> Result<ActiveTurnStream, GatewayError> {
     if let Some(aux_kind) = req.auxiliary_task {
         req.client_tools.clear();
@@ -1055,8 +1150,26 @@ async fn execute_stateless_http_turn(
         &req.messages,
     );
     task_guard.set_provider_and_optimization(&provider_id_str, opt_mode);
-    let synthetic_session_id = format!("native:{}:{}", provider_id_str, resolved_model.as_str());
-    task_guard.bind_session(&synthetic_session_id, false, resolved_model.as_str());
+    // Stateless APIs keep no session, but the harness conversation continues across turns:
+    // label it stably so telemetry shows one warm session instead of a new one per request.
+    let (session_label, session_turn_index, conversation_continued) =
+        if req.auxiliary_task.is_some() {
+            (format!("native:{provider_id_str}:aux"), 1, false)
+        } else {
+            let turn = telemetry
+                .provider_registry()
+                .record_conversation_turn(conversation_keys);
+            (
+                format!("native:{provider_id_str}:{}", turn.conversation_id),
+                turn.turn_index,
+                turn.continued,
+            )
+        };
+    task_guard.bind_session(
+        &session_label,
+        conversation_continued,
+        resolved_model.as_str(),
+    );
 
     let detected_harness = req
         .detected_harness
@@ -1102,7 +1215,7 @@ async fn execute_stateless_http_turn(
     let orch_mode = native_catalog
         .as_ref()
         .and_then(|c| c.orchestrator_contract().map(|o| o.mode_id()));
-    task_guard.set_tool_context(harness_id, orch_mode, 1);
+    task_guard.set_tool_context(harness_id, orch_mode, session_turn_index);
 
     let custom_tool_names: std::collections::HashSet<String> = req
         .client_tools
@@ -1169,6 +1282,30 @@ async fn execute_stateless_http_turn(
             })
             .collect()
     };
+
+    // The harness asked for hosted web search but this provider has none (e.g. a custom
+    // Anthropic- or OpenAI-compatible endpoint): offer a gateway-hosted search tool instead.
+    let gateway_search =
+        req.enable_native_web_search && !resolved.capabilities.supports_native_web_search;
+    let mut wire_tools = wire_tools;
+    if gateway_search {
+        wire_tools.push(NativeWireTool {
+            name: GATEWAY_WEB_SEARCH_TOOL.to_owned(),
+            description: Some(
+                "Search the public web. Returns result titles, URLs and snippets; fetch a result to read it."
+                    .to_owned(),
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query." }
+                },
+                "required": ["query"]
+            }),
+            is_custom_freeform: false,
+            custom_format: None,
+        });
+    }
 
     let forwarded_tool_count = wire_tools.len();
     let forwarded_tool_bytes: usize = wire_tools.iter().fold(0usize, |acc, t| {
@@ -1493,6 +1630,71 @@ async fn execute_stateless_http_turn(
 
             for (call_id, wire_name, raw_args, raw_is_custom) in emitted_raw_calls {
                 let started_ms = unix_timestamp_ms();
+                if gateway_search && wire_name == GATEWAY_WEB_SEARCH_TOOL {
+                    let query = serde_json::from_str::<Value>(&raw_args)
+                        .ok()
+                        .and_then(|v| v.get("query").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or_default();
+                    task_guard.record_web_search();
+                    let (text, is_error) =
+                        match gateway_web_search(&query, resolved.effective_proxy.as_ref()).await {
+                            Ok(hits) => (format_search_hits(&query, &hits), false),
+                            Err(err) => (
+                                format!(
+                                    "Web search failed: {}",
+                                    liftgate_types::error::format_error_chain(&err)
+                                ),
+                                true,
+                            ),
+                        };
+                    let _ = events_tx
+                        .send(TurnEvent::WebSearch {
+                            call_id: format!("ws_{call_id}"),
+                            status: if is_error { "failed" } else { "completed" }.to_owned(),
+                            query: (!query.is_empty()).then(|| query.clone()),
+                        })
+                        .await;
+                    task_guard.record_local_tool_call(
+                        ToolCallStart {
+                            call_id: call_id.clone(),
+                            route: ToolCallRoute::GatewayManaged,
+                            wire_tool_name: wire_name.clone(),
+                            client_tool_name: None,
+                            is_orchestrator: false,
+                            code_language: None,
+                            wire_arguments: raw_args.clone(),
+                            client_arguments: None,
+                            v4a_auto_repaired: false,
+                        },
+                        ToolCallOutcome {
+                            status: if is_error {
+                                ToolCallStatus::Error
+                            } else {
+                                ToolCallStatus::Ok
+                            },
+                            error_kind: is_error.then_some(ToolCallErrorKind::ToolError),
+                            raw_bytes: text.len(),
+                            text: text.clone(),
+                            images: Vec::new(),
+                            forwarded_output: None,
+                            sanitized: false,
+                            spilled: false,
+                        },
+                        started_ms,
+                    );
+                    local_continuation_parts.push(CanonicalPart::ToolCall {
+                        call_id: call_id.clone(),
+                        name: wire_name,
+                        arguments: raw_args,
+                        is_custom: raw_is_custom,
+                    });
+                    local_result_parts.push(CanonicalPart::ToolResult {
+                        call_id,
+                        output: text,
+                        is_error,
+                    });
+                    continue;
+                }
                 if let Some(ref cat) = native_catalog {
                     let parsed_args = if raw_is_custom {
                         json!({ "code": raw_args, "patch": raw_args, "input": raw_args })
@@ -1837,9 +2039,13 @@ async fn execute_stateless_http_turn(
         ));
         let distill_harness = req.distillation_harness();
         let diag = TurnCompletionDiagnostics {
-            routing_strategy: LowCacheRoutingStrategy::ColdNewSession,
+            routing_strategy: if conversation_continued {
+                LowCacheRoutingStrategy::PrefixHash
+            } else {
+                LowCacheRoutingStrategy::ColdNewSession
+            },
             delta_start_index: 0,
-            session_turn_index: 1,
+            session_turn_index,
             session_idle_ms: None,
             previous_session_context_tokens: 0,
             model_switched: false,
@@ -1992,11 +2198,8 @@ fn execute_stateful_dialect_turn(
 
     let mut env = Vec::new();
     if let Some(ref k) = resolved.api_key {
-        if let Some(env_name) = resolved.profile.driver.default_api_key_env() {
-            env.push((env_name.to_owned(), k.clone()));
-        } else if matches!(resolved.profile.driver, ProviderDriverKind::CodexAppServer) {
-            env.push(("OPENAI_API_KEY".to_owned(), k.clone()));
-            env.push(("CODEX_API_KEY".to_owned(), k.clone()));
+        for env_name in resolved.profile.driver.child_api_key_envs() {
+            env.push(((*env_name).to_owned(), k.clone()));
         }
     }
     if matches!(resolved.profile.driver, ProviderDriverKind::CodexAppServer) {
@@ -2161,6 +2364,19 @@ fn execute_stateful_dialect_turn(
         }
     }
 
+    // `codex app-server` rejects `mcp__*` names and silently shadows caller tools that share a
+    // built-in's name (`apply_patch`, `update_plan`, …): expose those under reversible aliases.
+    let codex_aliases = if matches!(dialect, StatefulDialect::CodexAppServer) {
+        alias_reserved_codex_tool_names(&mut dynamic_tools)
+    } else {
+        Vec::new()
+    };
+    if let Some(note) = codex_tool_alias_note(&codex_aliases) {
+        sys_blocks.push(note);
+    }
+    let alias_to_client: Arc<HashMap<String, String>> =
+        Arc::new(codex_aliases.iter().cloned().collect());
+
     let forwarded_tool_count = if let Some(ref c) = fresh_mcp_catalog {
         c.wire_tools.len()
     } else {
@@ -2266,11 +2482,21 @@ fn execute_stateful_dialect_turn(
         let provider_id_for_run = provider_id_str.clone();
         let model_str_for_run = resolved_model_worker.as_str().to_owned();
         let effort_for_run = req.reasoning_effort;
-        let custom_names_for_run = custom_tool_names.clone();
+        let mut custom_names_for_run = custom_tool_names.clone();
+        for (alias, original) in &codex_aliases {
+            if custom_tool_names.contains(original) {
+                custom_names_for_run.insert(alias.clone());
+            }
+        }
+        let aliases_for_peer = Arc::clone(&alias_to_client);
 
         let run_fut = async {
             let st_tx = st_tx;
             let mut on_tool_call = |wire_name: String, args_val: Value| {
+                let wire_name = aliases_for_peer
+                    .get(&wire_name)
+                    .cloned()
+                    .unwrap_or(wire_name);
                 let dyn_cat = dyn_cat_for_peer.clone();
                 let tools = tools_for_peer.clone();
                 let allowed = allowed_for_peer.clone();
@@ -2378,6 +2604,7 @@ fn execute_stateful_dialect_turn(
         let mut run_done = false;
         let mut run_outcome: Option<StatefulStepCompletion> = None;
         let mut usage = AcpUsage::default();
+        let mut saw_call_usage = false;
         let mut stop_reason = "end_turn".to_owned();
         let mut rpc_err: Option<StatefulRpcError> = None;
         let mut assistant_reasoning = String::new();
@@ -2538,6 +2765,10 @@ fn execute_stateful_dialect_turn(
                                 is_custom: raw_is_custom,
                             } => {
                                 any_client_event_emitted.store(true, Ordering::Release);
+                                let wire_name = alias_to_client
+                                    .get(&wire_name)
+                                    .cloned()
+                                    .unwrap_or(wire_name);
                                 let (client_name, client_args, is_custom, patch_repaired) =
                                     if let Some(ref cat) = dynamic_catalog {
                                         let parsed = if raw_is_custom {
@@ -2602,7 +2833,17 @@ fn execute_stateful_dialect_turn(
                                     .await;
                             }
                             StatefulStreamEvent::Usage(u) => {
-                                usage = u;
+                                // Per model call: a turn may span several calls (gateway-local
+                                // 0-RTT tool replies, Grok tool loops), so sum them.
+                                usage = usage.saturating_add(u);
+                                saw_call_usage = true;
+                            }
+                            StatefulStreamEvent::PromptUsageTotals(u) => {
+                                // Whole-prompt totals only stand in when no per-call usage
+                                // arrived; otherwise earlier turns already accounted for it.
+                                if !saw_call_usage {
+                                    usage = u;
+                                }
                             }
                             StatefulStreamEvent::Completed { stop_reason: sr } => {
                                 stop_reason = sr;
@@ -3109,6 +3350,7 @@ where
                 std::mem::replace(&mut session.suspension, DialectTurnOutcome::CompletedIdle);
             match resume_suspended_session_step(
                 &session.peer,
+                &mut session.handle,
                 &session.custom_tool_names,
                 suspended,
                 &tool_outputs,

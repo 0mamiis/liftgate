@@ -20,8 +20,11 @@ lg provider use anthropic        # make it the default for new sessions
 lg provider show anthropic       # capabilities, models, base URLs for SDKs
 ```
 
-The dashboard has the same controls under **Providers** (`#/providers`), and
-`lg top` shows the default provider and optimization mode in its header.
+The dashboard's **Providers** view (`#/providers`) manages everything
+interactively: add, edit, enable/disable, delete or reset providers, store keys
+(write-only), pick models from each endpoint's live catalog, test, and change
+the default or the optimization policy. `lg top` shows the default provider and
+optimization mode in its header.
 
 ## Built-in providers
 
@@ -32,7 +35,7 @@ The dashboard has the same controls under **Providers** (`#/providers`), and
 | `anthropic` | HTTP API | Anthropic `/v1/messages` | `ANTHROPIC_API_KEY` or `lg provider login anthropic` |
 | `gemini` | HTTP API | Gemini `streamGenerateContent` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` or `lg provider login gemini` |
 | `codex-app-server` | local CLI session | `codex app-server` (stdio JSON-RPC) | the Codex CLI's own login, or a stored OpenAI key |
-| `grok-acp` | local CLI session | `grok agent stdio` (ACP) | `XAI_API_KEY` or `lg provider login grok-acp` |
+| `grok-acp` | local CLI session | `grok agent stdio` (ACP) | the `grok` CLI's own login, or a stored / exported `XAI_API_KEY` |
 
 **Readiness.** Each provider is `ready`, `missing_credentials` (its key source
 resolves to nothing), or `disabled`. `lg provider`, `lg top` and the dashboard
@@ -116,6 +119,14 @@ lg provider add my-vllm --driver openai --endpoint http://127.0.0.1:8000/v1 \
 lg provider add corp --driver anthropic --endpoint https://llm.corp.example \
   -m claude-sonnet-5-5 --api-key-env CORP_LLM_KEY --proxy http://127.0.0.1:7890
 ```
+
+Models: HTTP providers list the models their endpoint actually serves (discovered
+at startup, after edits, and on `test`), so harness pickers stay accurate.
+
+Web search: when a harness asks for hosted web search but the provider has
+none (typical for custom endpoints), the gateway offers its own
+`gateway_web_search` tool; turn it off by marking the endpoint as supporting
+native search (dashboard → Edit → capabilities).
 
 Useful `add` options: `--fast-model` / `--title-model` (auxiliary requests
 such as titles and classifiers), `--bin` (executable of a stdio provider),

@@ -102,6 +102,54 @@ export interface ProviderTelemetrySummary {
   spill_enabled: boolean;
 }
 
+/** Credential source of a provider profile (the key itself is never sent to the dashboard). */
+export type ProviderAuth = { kind: "none" } | { kind: "env"; var: string } | { kind: "stored" };
+
+export interface ProviderModelEntry {
+  id: string;
+  display_name: string;
+  context_window_tokens: number;
+  auto_compact_token_limit: number;
+  max_output_tokens?: number;
+}
+
+/** Editable provider profile, as persisted in `providers.json`. */
+export interface ProviderProfile {
+  id: string;
+  driver: ProviderDriverKind;
+  display_name: string;
+  enabled: boolean;
+  endpoint?: string | null;
+  command?: string | null;
+  command_args?: string[];
+  auth: ProviderAuth;
+  proxy?: string | null;
+  force_direct_proxy: boolean;
+  default_model: string;
+  fast_model?: string | null;
+  title_model?: string | null;
+  optimization?: OptimizationPolicy | null;
+  custom_models?: ProviderModelEntry[];
+  [extra: string]: unknown;
+}
+
+/** `GET /api/telemetry/providers/{id}`. */
+export interface ProviderDetail {
+  profile: ProviderProfile;
+  builtin: boolean;
+  has_stored_key: boolean;
+  status: ProviderReadiness | null;
+  catalog: ProviderModelEntry[];
+}
+
+/** `GET /api/telemetry/provider-templates`. */
+export interface ProviderTemplate {
+  driver: ProviderDriverKind;
+  display_name: string;
+  family: ProviderFamily;
+  profile: ProviderProfile;
+}
+
 /** `POST /api/telemetry/providers/test` success body. */
 export interface ProviderProbeReport {
   ok: true;

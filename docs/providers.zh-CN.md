@@ -19,7 +19,7 @@ lg provider use anthropic        # 设为新会话的默认 Provider
 lg provider show anthropic       # 能力、模型列表与 SDK 接入地址
 ```
 
-监控面板的 **Provider**（`#/providers`）页面提供同样的操作；`lg top` 顶栏显示默认 Provider 与优化模式。
+监控面板的 **Provider**（`#/providers`）页面可交互式完成全部管理：添加、编辑、启用/停用、删除或恢复默认、保存密钥（只写）、从端点实时模型目录中选择模型、测试连通，以及切换默认 Provider 与优化策略。`lg top` 顶栏显示默认 Provider 与优化模式。
 
 ## 内置 Provider
 
@@ -30,7 +30,7 @@ lg provider show anthropic       # 能力、模型列表与 SDK 接入地址
 | `anthropic` | HTTP API | Anthropic `/v1/messages` | `ANTHROPIC_API_KEY` 或 `lg provider login anthropic` |
 | `gemini` | HTTP API | Gemini `streamGenerateContent` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` 或 `lg provider login gemini` |
 | `codex-app-server` | 本地 CLI 会话 | `codex app-server`（stdio JSON-RPC） | Codex CLI 自身登录，或保存的 OpenAI Key |
-| `grok-acp` | 本地 CLI 会话 | `grok agent stdio`（ACP） | `XAI_API_KEY` 或 `lg provider login grok-acp` |
+| `grok-acp` | 本地 CLI 会话 | `grok agent stdio`（ACP） | `grok` CLI 自身登录，或保存/导出的 `XAI_API_KEY` |
 
 **就绪状态。** 每个 Provider 处于 `ready`（就绪）、`missing_credentials`（缺少密钥）或
 `disabled`（已停用）。`lg provider`、`lg top` 与面板都会显示；`lg top` 的 `p` 键和面板的
@@ -108,6 +108,10 @@ lg provider add my-vllm --driver openai --endpoint http://127.0.0.1:8000/v1 \
 lg provider add corp --driver anthropic --endpoint https://llm.corp.example \
   -m claude-sonnet-5-5 --api-key-env CORP_LLM_KEY --proxy http://127.0.0.1:7890
 ```
+
+模型：HTTP Provider 会列出端点实际提供的模型（启动时、修改后及每次 `test` 时自动发现），Harness 的模型选择器因此保持准确。
+
+Web 搜索：当 Harness 请求托管 Web 搜索而 Provider 不支持（自定义端点常见）时，网关会提供自有的 `gateway_web_search` 工具；若端点支持原生搜索，可在面板「编辑 → 端点能力」中开启以关闭该兜底。
 
 `add` 的常用选项：`--fast-model` / `--title-model`（标题、分类器等辅助请求使用）、`--bin`
 （本地 CLI Provider 的可执行文件）、`--proxy <url|端口|direct|inherit>`、

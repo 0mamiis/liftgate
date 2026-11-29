@@ -11,7 +11,8 @@ use liftgate_types::canonical::{
 use liftgate_types::config::{ModelId, ProxyUrl};
 use liftgate_types::provider::{
     ApiKeySource, OptimizationMode, OptimizationPolicy, ProviderCapabilities, ProviderDriverKind,
-    ProviderId, ProviderProfileConfig, ProviderRegistryConfig, ProviderRouteSpec,
+    ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
+    ProviderRouteSpec,
 };
 use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use crate::continuation::{
     ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
     restore_thinking_into,
 };
+use crate::conversation::{ConversationTracker, ConversationTurn};
 use crate::error::ProviderRegistryError;
 use crate::files;
 use crate::persist::{read_json_strict, write_json_private};
@@ -114,8 +116,11 @@ pub struct ProviderSnapshot {
 /// Thread-safe provider registry with owner-only credential vault and cross-turn state stores.
 pub struct ProviderRegistry {
     inner: RwLock<RegistryInner>,
+    /// Model lists discovered live from HTTP providers' model endpoints (not persisted).
+    discovered: RwLock<HashMap<ProviderId, Vec<ProviderModelEntry>>>,
     continuations: Mutex<ResponseContinuationStore>,
     session_affinity: Mutex<SessionAffinityStore>,
+    conversations: Mutex<ConversationTracker>,
     thought_signatures: Mutex<ThoughtSignatureCache>,
     anthropic_thinking: Mutex<AnthropicThinkingCache>,
 }
@@ -148,8 +153,10 @@ impl ProviderRegistry {
                 credentials_path: None,
                 default_proxy,
             }),
+            discovered: RwLock::new(HashMap::new()),
             continuations: Mutex::new(ResponseContinuationStore::default()),
             session_affinity: Mutex::new(SessionAffinityStore::default()),
+            conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
         }
@@ -184,12 +191,14 @@ impl ProviderRegistry {
                 credentials_path: Some(credentials_path),
                 default_proxy,
             }),
+            discovered: RwLock::new(HashMap::new()),
             continuations: Mutex::new(ResponseContinuationStore::load_from_path(
                 state_dir.join(files::CONTINUATIONS),
             )),
             session_affinity: Mutex::new(SessionAffinityStore::load_from_path(
                 state_dir.join(files::SESSION_AFFINITY),
             )),
+            conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
         })
@@ -448,6 +457,46 @@ impl ProviderRegistry {
         }
     }
 
+    /// The persisted profile of `id` (never contains secrets).
+    #[must_use]
+    pub fn profile(&self, id: &ProviderId) -> Option<ProviderProfileConfig> {
+        self.read_guard().config.get(id).cloned()
+    }
+
+    /// Whether a key for `id` is stored in the vault (the key itself is never returned).
+    #[must_use]
+    pub fn has_stored_key(&self, id: &ProviderId) -> bool {
+        self.read_guard()
+            .credentials
+            .keys
+            .get(id.as_str())
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// Records the model list an HTTP provider currently serves (replacing any previous list).
+    pub fn set_discovered_models(&self, id: &ProviderId, models: Vec<ProviderModelEntry>) {
+        let mut guard = self
+            .discovered
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if models.is_empty() {
+            guard.remove(id);
+        } else {
+            guard.insert(id.clone(), models);
+        }
+    }
+
+    /// The live-merged catalog of `id` (see [`ProviderProfileConfig::merged_models`]).
+    #[must_use]
+    pub fn catalog_for(&self, id: &ProviderId) -> Option<Vec<ProviderModelEntry>> {
+        let profile = self.read_guard().config.get(id).cloned()?;
+        let discovered = self
+            .discovered
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(profile.merged_models(discovered.get(id).map(Vec::as_slice)))
+    }
+
     /// Returns `(default_model, available_models)` advertised for `target_id`.
     #[must_use]
     pub fn models_for_provider(
@@ -460,9 +509,14 @@ impl ProviderRegistry {
         let Some(profile) = guard.config.get(target_id) else {
             return (fallback_agy_default.clone(), agy_models.to_vec());
         };
+        let discovered = self
+            .discovered
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = discovered.get(target_id).map(Vec::as_slice);
         let catalog = || -> Vec<AvailableModel> {
             profile
-                .effective_models()
+                .merged_models(live)
                 .into_iter()
                 .map(|m| AvailableModel {
                     model_id: m.id,
@@ -610,6 +664,12 @@ impl ProviderRegistry {
             req.detected_harness = prior.detected_harness;
         }
         Ok(())
+    }
+
+    /// Records one turn of a stateless-provider conversation identified by `keys` (session ids,
+    /// `resp:` response ids, first-message anchors; most specific first).
+    pub fn record_conversation_turn(&self, keys: &[String]) -> ConversationTurn {
+        lock(&self.conversations).record_turn(keys)
     }
 
     /// Stores the conversation of a completed response for later `previous_response_id` turns.

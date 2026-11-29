@@ -11,8 +11,11 @@ import type {
   OptimizationMode,
   OptimizationPolicy,
   PricingResponse,
+  ProviderDetail,
   ProviderProbeFailure,
   ProviderProbeReport,
+  ProviderProfile,
+  ProviderTemplate,
   SessionToolCatalog,
   TaskProtocol,
   ToolCallDetail,
@@ -105,6 +108,15 @@ export interface GatewayClient {
   setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult>;
   /** Live connectivity probe; resolves with the failure body instead of throwing on HTTP 502. */
   testProvider(providerId: string): Promise<ProviderProbeReport | ProviderProbeFailure>;
+  /** Editable profile, stored-key presence and live catalog of one provider. */
+  providerDetail(providerId: string): Promise<ProviderDetail>;
+  /** Default profiles per driver, for the "Add provider" form. */
+  providerTemplates(): Promise<{ templates: ProviderTemplate[] }>;
+  /** Creates or replaces a provider. `apiKey`: `undefined` keeps, `""` removes, else stores. */
+  upsertProvider(profile: ProviderProfile, apiKey: string | undefined, create: boolean): Promise<{ ok: boolean }>;
+  /** Removes a custom provider or resets a built-in one. */
+  removeProvider(providerId: string): Promise<{ ok: boolean; removed: boolean; reset: boolean }>;
+  setProviderEnabled(providerId: string, enabled: boolean): Promise<{ ok: boolean }>;
 
   /** Calls changed after `since` (every retained call when omitted). */
   toolCalls(since?: number): Promise<ToolCallsResponse>;
@@ -340,6 +352,31 @@ export class HttpGatewayClient implements GatewayClient {
 
   setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult> {
     return this.request("/api/telemetry/optimization", { method: "POST", body: update });
+  }
+
+  providerDetail(providerId: string): Promise<ProviderDetail> {
+    return this.request(`/api/telemetry/providers/${encodeURIComponent(providerId)}`);
+  }
+
+  providerTemplates(): Promise<{ templates: ProviderTemplate[] }> {
+    return this.request("/api/telemetry/provider-templates");
+  }
+
+  upsertProvider(profile: ProviderProfile, apiKey: string | undefined, create: boolean): Promise<{ ok: boolean }> {
+    const body: Record<string, unknown> = { profile, create };
+    if (apiKey !== undefined) body.api_key = apiKey;
+    return this.request("/api/telemetry/providers/upsert", { method: "POST", body });
+  }
+
+  removeProvider(providerId: string): Promise<{ ok: boolean; removed: boolean; reset: boolean }> {
+    return this.request("/api/telemetry/providers/remove", { method: "POST", body: { provider_id: providerId } });
+  }
+
+  setProviderEnabled(providerId: string, enabled: boolean): Promise<{ ok: boolean }> {
+    return this.request("/api/telemetry/providers/enabled", {
+      method: "POST",
+      body: { provider_id: providerId, enabled },
+    });
   }
 
   async testProvider(providerId: string): Promise<ProviderProbeReport | ProviderProbeFailure> {

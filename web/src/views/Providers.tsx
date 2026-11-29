@@ -1,11 +1,25 @@
 import * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, Play, Star } from "lucide-react";
+import { CircleAlert, CircleCheck, ExternalLink, Pencil, Play, Plus, RotateCcw, Star, Trash2 } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { CopyButton } from "@/components/CopyButton";
-import { Button, Card, EmptyState, Note, Pill, ProviderBadge, Segmented, SwitchRow, type Tone } from "@/components/ui";
+import { type EditorTarget, ProviderEditor } from "@/components/ProviderEditor";
+import {
+  Button,
+  Card,
+  ConfirmButton,
+  EmptyState,
+  Note,
+  Pill,
+  ProviderBadge,
+  Segmented,
+  Switch,
+  SwitchRow,
+  type Tone,
+} from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
+import { formatNumber, formatUsd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isStatefulProvider, providerMeta, providerReadiness, sortProviderIds } from "@/lib/provider";
 import type {
@@ -15,7 +29,11 @@ import type {
   ProviderProbeReport,
   ProviderReadiness,
   ProviderTelemetrySummary,
+  ProviderUsage,
 } from "@/types/telemetry";
+
+const BUILTIN_IDS: ReadonlySet<string> = new Set(["agy", "openai", "anthropic", "gemini", "codex-app-server", "grok-acp"]);
+const ORCHESTRATION_ISSUE = "https://github.com/acking-you/liftgate/issues/38";
 
 type Flash = { tone: "ok" | "err"; text: string; undoTo?: string };
 type SpillChoice = "auto" | "on" | "off";
@@ -48,15 +66,23 @@ function ProviderCard({
   origin,
   busy,
   probe,
+  usage,
   onMakeDefault,
   onTest,
+  onEdit,
+  onToggle,
+  onRemove,
 }: {
   p: ProviderTelemetrySummary;
   origin: string;
   busy: boolean;
   probe: ProviderProbeReport | ProviderProbeFailure | "running" | undefined;
+  usage: ProviderUsage | undefined;
   onMakeDefault: () => void;
   onTest: () => void;
+  onEdit: () => void;
+  onToggle: (enabled: boolean) => void;
+  onRemove: () => void;
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.providers;
@@ -86,6 +112,12 @@ function ProviderCard({
             </Pill>
           )}
           <Pill tone={READINESS_TONE[readiness]}>{t.status[readiness]}</Pill>
+          <Switch
+            checked={p.enabled}
+            disabled={busy || (p.active && p.enabled)}
+            label={t.enabledLabel}
+            onChange={onToggle}
+          />
         </div>
       </header>
 
@@ -104,6 +136,12 @@ function ProviderCard({
           <dd className="lg-num m-0 truncate text-fg-2">{p.auth_source}</dd>
           <dt className="text-fg-3">{t.largeOutput}</dt>
           <dd className="m-0 text-fg-2">{p.spill_enabled ? t.spillGuard : t.nativeWindow}</dd>
+          {usage && usage.calls > 0 && (
+            <>
+              <dt className="text-fg-3">{m.usage.col.cost}</dt>
+              <dd className="lg-num m-0 text-fg-2">{t.usageLine(formatNumber(usage.calls), formatUsd(usage.cost_usd))}</dd>
+            </>
+          )}
         </dl>
 
         {readiness === "missing_credentials" && (
@@ -154,6 +192,19 @@ function ProviderCard({
             <Play />
             {probe === "running" ? t.testing : t.test}
           </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onEdit}>
+            <Pencil />
+            {t.edit}
+          </Button>
+          {!p.active && (
+            <ConfirmButton
+              label={BUILTIN_IDS.has(p.id) ? t.resetBuiltin : t.remove}
+              confirmLabel={BUILTIN_IDS.has(p.id) ? t.confirmReset : t.confirmRemove}
+              icon={BUILTIN_IDS.has(p.id) ? <RotateCcw /> : <Trash2 />}
+              disabled={busy}
+              onConfirm={onRemove}
+            />
+          )}
           <span className="ml-auto inline-flex items-center gap-1">
             <CopyButton value={launch} title={`${t.copyLaunch}: ${launch}`} />
             <CopyButton value={baseUrl} title={`${t.copyBaseUrl}: ${baseUrl}`} />
@@ -171,6 +222,7 @@ export function ProvidersView(): React.JSX.Element {
   const [flash, setFlash] = useState<Flash | null>(null);
   const [busy, setBusy] = useState(false);
   const [probes, setProbes] = useState<Record<string, ProviderProbeReport | ProviderProbeFailure | "running">>({});
+  const [editor, setEditor] = useState<EditorTarget | null>(null);
   const flashTimer = useRef<number | null>(null);
 
   const providers = useMemo(() => {
@@ -227,6 +279,20 @@ export function ProvidersView(): React.JSX.Element {
     const next = { ...policy, ...patch };
     applyOptimization({ policy: next }, t.optModes.custom);
   };
+
+  const mutate = (action: () => Promise<unknown>, success: string): void => {
+    if (busy) return;
+    setBusy(true);
+    action()
+      .then(() => {
+        refresh();
+        showFlash({ tone: "ok", text: success });
+      })
+      .catch((err: unknown) => showFlash({ tone: "err", text: t.failed(errorMessage(err)) }))
+      .finally(() => setBusy(false));
+  };
+
+  const usageByProvider = new Map((snapshot?.usage?.by_provider ?? []).map((u) => [u.provider_id, u]));
 
   const runTest = (id: string): void => {
     setProbes((prev) => ({ ...prev, [id]: "running" }));
@@ -291,17 +357,24 @@ lg oc --provider gemini --opt passthrough`;
       )}
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
-        <Card className="min-w-0" title={t.routingTitle} sub={t.routingSub}>
-          <div className="flex flex-col gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2/40 px-3 py-2.5">
-              <div className="min-w-0">
-                <div className="text-[11.5px] text-fg-3">{t.defaultLabel}</div>
-                <ProviderBadge id={active?.id} className="text-[14px] font-semibold text-fg" />
+        <Card className="min-w-0" title={t.routes.title} sub={t.routes.sub}>
+          <div className="flex flex-col gap-3">
+            <div className="rounded-lg border border-line bg-surface-2/40 px-3 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2">
+                  <code className="lg-num text-[13px] font-semibold text-fg">{t.routes.defaultRoute}</code>
+                  <span className="text-[11.5px] text-fg-3">{t.routes.defaultRouteHint}</span>
+                </span>
+                <span className="lg-num text-[11.5px] text-fg-3">{t.routes.member} · 1</span>
               </div>
               {active && (
-                <div className="min-w-0 text-right">
-                  <div className="text-[11.5px] text-fg-3">{t.defaultModel}</div>
-                  <div className="lg-num truncate text-[13px] text-fg">{active.default_model}</div>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface px-2.5 py-1.5">
+                  <span className="inline-flex items-center gap-2">
+                    <Pill tone="accent">{t.routes.primary}</Pill>
+                    <ProviderBadge id={active.id} className="text-[13px] font-medium text-fg" />
+                    <span className="lg-num text-[12px] text-fg-3">{active.default_model}</span>
+                  </span>
+                  <Pill tone={READINESS_TONE[providerReadiness(active)]}>{t.status[providerReadiness(active)]}</Pill>
                 </div>
               )}
             </div>
@@ -315,6 +388,13 @@ lg oc --provider gemini --opt passthrough`;
                 </li>
               ))}
             </ol>
+            <p className="lg-hint m-0 [overflow-wrap:anywhere]">
+              {t.routes.planned(
+                <a className="inline-flex items-center gap-1 text-accent-fg underline" href={ORCHESTRATION_ISSUE} target="_blank" rel="noreferrer">
+                  #38 <ExternalLink className="size-3" />
+                </a>,
+              )}
+            </p>
           </div>
         </Card>
 
@@ -396,9 +476,15 @@ lg oc --provider gemini --opt passthrough`;
       </div>
 
       <div>
-        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2 px-0.5">
-          <h2 className="m-0 text-[13px] font-semibold text-fg">{t.providersTitle(providers.length)}</h2>
-          <p className="lg-hint m-0">{t.providersSub}</p>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div className="min-w-0">
+            <h2 className="m-0 text-[13px] font-semibold text-fg">{t.providersTitle(providers.length)}</h2>
+            <p className="lg-hint m-0">{t.providersSub}</p>
+          </div>
+          <Button variant="primary" disabled={busy} onClick={() => setEditor({ kind: "new" })}>
+            <Plus />
+            {t.addProvider}
+          </Button>
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 2xl:grid-cols-3">
           {providers.map((p) => (
@@ -408,8 +494,17 @@ lg oc --provider gemini --opt passthrough`;
               origin={origin}
               busy={busy}
               probe={probes[p.id]}
+              usage={usageByProvider.get(p.id)}
               onMakeDefault={() => makeDefault(p.id, active?.id)}
               onTest={() => runTest(p.id)}
+              onEdit={() => setEditor({ kind: "edit", id: p.id })}
+              onToggle={(enabled) => mutate(() => client.setProviderEnabled(p.id, enabled), t.saved(p.id))}
+              onRemove={() =>
+                mutate(
+                  () => client.removeProvider(p.id),
+                  BUILTIN_IDS.has(p.id) ? t.resetDone(p.id) : t.removed(p.id),
+                )
+              }
             />
           ))}
         </div>
@@ -418,6 +513,15 @@ lg oc --provider gemini --opt passthrough`;
       <Card className="min-w-0" title={t.sdkTitle} sub={t.sdkSub}>
         <CodeBlock code={sdkSnippet} language="sh" maxHeight={null} />
       </Card>
+
+      <ProviderEditor
+        target={editor}
+        onClose={() => setEditor(null)}
+        onSaved={(id) => {
+          refresh();
+          showFlash({ tone: "ok", text: t.saved(id) });
+        }}
+      />
     </>
   );
 }

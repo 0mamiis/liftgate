@@ -205,14 +205,14 @@ pub async fn execute_driver_sse_step<T: HttpSseTransport>(
 }
 
 /// Runs a lightweight connectivity & credential probe (GET /models) for lg provider test.
-pub async fn probe_http_provider<T: HttpSseTransport>(
+pub async fn discover_http_models<T: HttpSseTransport>(
     transport: &T,
     driver: ProviderDriverKind,
     endpoint: &str,
     api_key: Option<&str>,
     proxy: Option<ProxyUrl>,
     force_direct_proxy: bool,
-) -> Result<usize, PlatformApiError> {
+) -> Result<Vec<DiscoveredHttpModel>, PlatformApiError> {
     let base = endpoint.trim().trim_end_matches('/');
     let (url, mut headers) = match driver {
         ProviderDriverKind::OpenAiResponses => {
@@ -283,16 +283,135 @@ pub async fn probe_http_provider<T: HttpSseTransport>(
         ));
     }
 
-    let count = serde_json::from_str::<Value>(&resp.body)
-        .ok()
-        .and_then(|v| {
-            v.get("data")
-                .or_else(|| v.get("models"))
-                .and_then(Value::as_array)
-                .map(Vec::len)
-        })
-        .unwrap_or(1);
-    Ok(count)
+    let parsed: Value =
+        serde_json::from_str(&resp.body).map_err(|_| PlatformApiError::Protocol {
+            message: "model list response is not JSON".to_owned(),
+        })?;
+    Ok(parse_model_list(driver, &parsed))
+}
+
+/// Live connectivity probe: lists the endpoint's models and returns how many it serves.
+pub async fn probe_http_provider<T: HttpSseTransport>(
+    transport: &T,
+    driver: ProviderDriverKind,
+    endpoint: &str,
+    api_key: Option<&str>,
+    proxy: Option<ProxyUrl>,
+    force_direct_proxy: bool,
+) -> Result<usize, PlatformApiError> {
+    discover_http_models(
+        transport,
+        driver,
+        endpoint,
+        api_key,
+        proxy,
+        force_direct_proxy,
+    )
+    .await
+    .map(|models| models.len())
+}
+
+/// One model advertised by an HTTP provider's model-list endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredHttpModel {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub context_window_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+/// OpenAI-style `/models` lists mix chat models with audio, image, embedding and moderation
+/// models that `/v1/responses` cannot serve.
+fn is_openai_chat_model(id: &str) -> bool {
+    const NON_CHAT: [&str; 14] = [
+        "audio",
+        "realtime",
+        "transcribe",
+        "tts",
+        "image",
+        "embedding",
+        "moderation",
+        "whisper",
+        "dall-e",
+        "davinci",
+        "babbage",
+        "search-api",
+        "-live",
+        "computer-use",
+    ];
+    let lower = id.to_ascii_lowercase();
+    !NON_CHAT.iter().any(|needle| lower.contains(needle)) && !lower.starts_with("gpt-live")
+}
+
+fn parse_model_list(driver: ProviderDriverKind, body: &Value) -> Vec<DiscoveredHttpModel> {
+    let as_u64 = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n > 0);
+    match driver {
+        ProviderDriverKind::GoogleGemini => body
+            .get("models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|m| {
+                m.get("supportedGenerationMethods")
+                    .and_then(Value::as_array)
+                    .is_none_or(|methods| {
+                        methods.iter().any(|x| {
+                            matches!(
+                                x.as_str(),
+                                Some("generateContent" | "streamGenerateContent")
+                            )
+                        })
+                    })
+            })
+            .filter_map(|m| {
+                let name = m.get("name").and_then(Value::as_str)?;
+                let id = name.strip_prefix("models/").unwrap_or(name);
+                (!id.is_empty()).then(|| DiscoveredHttpModel {
+                    id: id.to_owned(),
+                    display_name: m
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    context_window_tokens: as_u64(m.get("inputTokenLimit")),
+                    max_output_tokens: as_u64(m.get("outputTokenLimit")),
+                })
+            })
+            .collect(),
+        ProviderDriverKind::OpenAiResponses | ProviderDriverKind::AnthropicMessages => body
+            .get("data")
+            .or_else(|| body.get("models"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m.get("id").and_then(Value::as_str)?.trim();
+                if id.is_empty()
+                    || (driver == ProviderDriverKind::OpenAiResponses && !is_openai_chat_model(id))
+                {
+                    return None;
+                }
+                Some(DiscoveredHttpModel {
+                    id: id.to_owned(),
+                    display_name: m
+                        .get("display_name")
+                        .or_else(|| m.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    context_window_tokens: as_u64(
+                        m.get("context_window")
+                            .or_else(|| m.get("context_length"))
+                            .or_else(|| m.get("max_context_length")),
+                    ),
+                    max_output_tokens: as_u64(
+                        m.get("max_tokens").or_else(|| m.get("max_output_tokens")),
+                    ),
+                })
+            })
+            .collect(),
+        ProviderDriverKind::AgyAcp
+        | ProviderDriverKind::CodexAppServer
+        | ProviderDriverKind::GrokAcp => Vec::new(),
+    }
 }
 
 // ============================================================================
@@ -1400,12 +1519,23 @@ async fn decode_anthropic_sse(
                 {
                     stop_reason = sr.to_owned();
                 }
-                if let Some(out_tok) = val
-                    .get("usage")
-                    .and_then(|u| u.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    output_tokens = out_tok;
+                // `message_delta.usage` carries the authoritative cumulative totals: Anthropic and
+                // compatible gateways may only report provisional prompt/cache counts in
+                // `message_start` (e.g. `input_tokens: 9854, cache_read: 0`) and the real split
+                // here (`input_tokens: 3, cache_read: 9851`). Prefer every field present.
+                if let Some(u) = val.get("usage") {
+                    if let Some(out_tok) = u.get("output_tokens").and_then(Value::as_u64) {
+                        output_tokens = out_tok;
+                    }
+                    if let Some(uncached) = u.get("input_tokens").and_then(Value::as_u64) {
+                        prompt_tokens = uncached;
+                    }
+                    if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                        cached_read = cr;
+                    }
+                    if let Some(cw) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                        cached_write = cw;
+                    }
                 }
             }
             "message_stop" => {
