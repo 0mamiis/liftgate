@@ -62,6 +62,18 @@ impl McpOrchestratorContract<'_> {
             Self::OmpPolyglotEval { .. } => "omp_eval",
         }
     }
+
+    /// `true` when the orchestrator script can reach the session's workspace tools (shell,
+    /// reads, searches), so batching inside one script must be the default instead of
+    /// parallel top-level calls (Codex `exec`, OpenCode full Code Mode `execute`, OMP `eval`).
+    #[must_use]
+    pub const fn batches_workspace_calls(&self) -> bool {
+        match self {
+            Self::CodexExec { .. } | Self::OmpPolyglotEval { .. } => true,
+            Self::OpenCodeExecute { full_code_mode, .. } => *full_code_mode,
+            Self::ClaudeBashFirst { .. } => false,
+        }
+    }
 }
 
 pub(super) const MAX_CODE_MODE_TOOL_DESC_BYTES: usize = 36_000;

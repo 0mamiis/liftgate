@@ -1862,13 +1862,11 @@ pub fn build_native_api_bridge_rules(
     }
     let mut out = String::with_capacity(768);
     out.push_str("<api_gateway_bridge_rules>\n");
-    // Codex Code Mode batches independent calls inside one `exec` script; advertising native
-    // parallel calls next to it steers models into fan-outs of direct `exec_command` calls.
-    let codex_exec = matches!(
-        orchestrator,
-        Some(McpOrchestratorContract::CodexExec { .. })
-    );
-    if !codex_exec
+    // Code Mode orchestrators (Codex `exec`, OpenCode full `execute`, OMP `eval`) batch
+    // independent calls inside one script; advertising native parallel calls next to them steers
+    // models into fan-outs of direct shell/read calls.
+    let batches = orchestrator.is_some_and(|c| c.batches_workspace_calls());
+    if !batches
         && matches!(
             capabilities.tool_dispatch,
             ToolDispatchStyle::NativeParallel
@@ -1905,14 +1903,22 @@ pub fn build_native_api_bridge_rules(
                     "- Compound shell work (`{bash_mcp_name}`): chain dependent shell checks with `&&` while issuing independent file `Read`/`Grep`/`Glob` calls in parallel.\n"
                 ));
             }
+            McpOrchestratorContract::OpenCodeExecute {
+                mcp_name,
+                full_code_mode: true,
+            } => {
+                out.push_str(&format!(
+                    "- OpenCode Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ reads, searches, shell commands, or checks as ONE `{mcp_name}` script (independent calls via `await Promise.all([tools.read(...), tools.shell(...), ...])`, dependent calls chained in the same script) and return only what you need (<= 8 KB). Pass raw JavaScript in `code` without markdown fences; call top-level tools directly only for a single step or tools not reachable inside `{mcp_name}`.\n"
+                ));
+            }
             McpOrchestratorContract::OpenCodeExecute { mcp_name, .. } => {
                 out.push_str(&format!(
-                    "- OpenCode Code Mode (`{mcp_name}`): pass raw JavaScript without markdown fences to orchestrate multi-step workspace queries cleanly.\n"
+                    "- OpenCode Code Mode (`{mcp_name}`): pass raw JavaScript without markdown fences and compose multi-step `# Code Mode` catalog calls inside ONE `{mcp_name}` script.\n"
                 ));
             }
             McpOrchestratorContract::OmpPolyglotEval { mcp_name, .. } => {
                 out.push_str(&format!(
-                    "- OMP Polyglot Code Mode (`{mcp_name}`): invoke folded session tools inside `{mcp_name}` via `await tool.<name>(args)`.\n"
+                    "- OMP Polyglot Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{mcp_name}` cell (js: `await Promise.all([tool.read(...), tool.grep(...), sh(...)])`; py: `await tool.<name>(args)` / `sh(...)`), print only what you need (<= 8 KB) and keep raw state in kernel variables. Call top-level tools directly only for a single step, or for `edit`/`write` after reading the target lines via `tool.read` inside `{mcp_name}`.\n"
                 ));
             }
         }
@@ -2003,11 +2009,8 @@ pub fn build_codex_app_server_bridge_rules(
     out.push_str(
         "- You are serving an external coding harness through Liftgate. Execute all workspace reads, edits, and shell commands strictly via the caller's declared tools; never rely on gateway-host tools.\n",
     );
-    // Codex Code Mode batches independent calls inside one `exec` script instead.
-    if !matches!(
-        orchestrator,
-        Some(McpOrchestratorContract::CodexExec { .. })
-    ) {
+    // Code Mode orchestrators batch independent calls inside one script instead.
+    if !orchestrator.is_some_and(|c| c.batches_workspace_calls()) {
         out.push_str(
             "- Emit independent read, search, and verification tool calls in parallel in the same turn whenever safe.\n",
         );
@@ -2049,10 +2052,7 @@ pub fn build_grok_acp_bridge_rules(
     out.push_str(&format!(
         "- You are serving an external coding harness via Liftgate ACP. Caller tools are mounted on MCP server `{mcp_server_name}` as `{prefix}<tool>`: invoke them via `use_tool` with `{{\"tool_name\": \"{prefix}<tool>\", \"tool_input\": {{ ... }}}}` (use `search_tool` with `{{\"query\": \"{mcp_server_name} <keyword>\"}}` when you need an unfamiliar tool's parameter schema). Never invoke internal Grok host tools or `x.ai/*` operations.\n"
     ));
-    if !matches!(
-        orchestrator,
-        Some(McpOrchestratorContract::CodexExec { .. })
-    ) {
+    if !orchestrator.is_some_and(|c| c.batches_workspace_calls()) {
         out.push_str(
             "- Native parallel tool calls are supported: emit independent `use_tool` calls in parallel in the same turn whenever safe.\n",
         );
@@ -2083,14 +2083,22 @@ pub fn build_grok_acp_bridge_rules(
                     "- Compound shell work (`{prefix}Bash` via `use_tool`): chain dependent shell checks with `&&` while issuing independent `{prefix}Read`/`{prefix}Grep`/`{prefix}Glob` calls via `use_tool` in parallel.\n"
                 ));
             }
+            McpOrchestratorContract::OpenCodeExecute {
+                full_code_mode: true,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "- OpenCode Code Mode (`{prefix}execute` via `use_tool`) is the default for workspace work: run any step that needs 2+ reads, searches, shell commands, or checks as ONE `{prefix}execute` script (`await Promise.all([tools.read(...), tools.shell(...), ...])`), returning only what you need; pass raw JavaScript without markdown fences in `tool_input.code`.\n"
+                ));
+            }
             McpOrchestratorContract::OpenCodeExecute { .. } => {
                 out.push_str(&format!(
-                    "- OpenCode Code Mode (`{prefix}execute` via `use_tool`): pass raw JavaScript without markdown fences in `tool_input` to orchestrate multi-step workspace queries cleanly.\n"
+                    "- OpenCode Code Mode (`{prefix}execute` via `use_tool`): pass raw JavaScript without markdown fences in `tool_input` and compose multi-step `# Code Mode` catalog calls inside ONE script.\n"
                 ));
             }
             McpOrchestratorContract::OmpPolyglotEval { .. } => {
                 out.push_str(&format!(
-                    "- OMP Polyglot Code Mode (`{prefix}eval` via `use_tool`): invoke folded session tools inside `{prefix}eval` via `await tool.<name>(args)`.\n"
+                    "- OMP Polyglot Code Mode (`{prefix}eval` via `use_tool`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{prefix}eval` cell (`await Promise.all([tool.read(...), tool.grep(...), sh(...)])`), printing only what you need; call other `{prefix}*` tools directly only for a single step or for edits.\n"
                 ));
             }
         }
@@ -2184,6 +2192,50 @@ mod tests {
         )
         .unwrap_or_default();
         assert!(claude.contains("Native parallel tool calls are supported"));
+    }
+
+    #[test]
+    fn opencode_and_omp_code_mode_rules_make_the_orchestrator_the_default() {
+        let caps = ProviderCapabilities::for_driver(ProviderDriverKind::AnthropicMessages);
+        let omp = Some(McpOrchestratorContract::OmpPolyglotEval {
+            mcp_name: "eval",
+            elided_subordinate_tools: true,
+        });
+        let opencode_full = Some(McpOrchestratorContract::OpenCodeExecute {
+            mcp_name: "execute",
+            full_code_mode: true,
+        });
+        for (contract, needle) in [
+            (omp, "OMP Polyglot Code Mode (`eval`) is the default"),
+            (
+                opencode_full,
+                "OpenCode Code Mode (`execute`) is the default",
+            ),
+        ] {
+            let native = build_native_api_bridge_rules(&caps, contract, &[], false, false)
+                .unwrap_or_default();
+            assert!(native.contains(needle), "{native}");
+            assert!(!native.contains("Native parallel tool calls are supported"));
+            let app_server =
+                build_codex_app_server_bridge_rules(&caps, contract, &[], false, false);
+            assert!(
+                !app_server.contains("tool calls in parallel"),
+                "{app_server}"
+            );
+            let grok = build_grok_acp_bridge_rules("lg", contract, &[], false, false);
+            assert!(grok.contains("is the default for workspace work"), "{grok}");
+            assert!(!grok.contains("Native parallel tool calls are supported"));
+        }
+
+        // Catalog-only OpenCode `execute` cannot reach shell/read tools, so direct parallel
+        // calls stay the batching strategy.
+        let catalog_only = Some(McpOrchestratorContract::OpenCodeExecute {
+            mcp_name: "execute",
+            full_code_mode: false,
+        });
+        let native = build_native_api_bridge_rules(&caps, catalog_only, &[], false, false)
+            .unwrap_or_default();
+        assert!(native.contains("Native parallel tool calls are supported"));
     }
 
     #[test]
