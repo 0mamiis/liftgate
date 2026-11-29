@@ -520,12 +520,8 @@ pub struct ObservedToolResult<'a> {
 /// with the image blocks that follow each result attributed to it.
 #[must_use]
 pub fn trailing_tool_results(messages: &[CanonicalMessage]) -> Vec<ObservedToolResult<'_>> {
-    let start = messages
-        .iter()
-        .rposition(|m| m.role == CanonicalRole::Assistant)
-        .map_or(0, |idx| idx.saturating_add(1));
     let mut out: Vec<ObservedToolResult<'_>> = Vec::new();
-    for msg in messages.get(start..).unwrap_or(&[]) {
+    for msg in trailing_messages(messages) {
         let mut attach_to: Option<usize> = None;
         for part in &msg.parts {
             match part {
@@ -558,6 +554,42 @@ pub fn trailing_tool_results(messages: &[CanonicalMessage]) -> Vec<ObservedToolR
         }
     }
     out
+}
+
+fn trailing_messages(messages: &[CanonicalMessage]) -> &[CanonicalMessage] {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == CanonicalRole::Assistant)
+        .map_or(0, |idx| idx.saturating_add(1));
+    messages.get(start..).unwrap_or_default()
+}
+
+/// One selector shared by the count and detail passes. Matching only needs IDs, not
+/// result text or image dimensions.
+pub(crate) struct TurnCallSelection<'a> {
+    task_key: String,
+    result_keys: HashSet<&'a str>,
+}
+
+impl<'a> TurnCallSelection<'a> {
+    pub(crate) fn new(task_id: &str, messages: &'a [CanonicalMessage]) -> Self {
+        let result_keys = trailing_messages(messages)
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                CanonicalPart::ToolResult { call_id, .. } => Some(call_key(call_id)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            task_key: capped_label(task_id),
+            result_keys,
+        }
+    }
+
+    fn matches(&self, entry: &ToolCallEntry) -> bool {
+        entry.record.task_id == self.task_key || self.result_keys.contains(entry.key.as_str())
+    }
 }
 
 struct ToolCallEntry {
@@ -726,16 +758,14 @@ impl ToolCallStore {
     /// Number of errored or preflight-rejected calls among those emitted by `task_id` plus the
     /// calls answered by `result_call_ids` (no payload copies).
     #[must_use]
-    pub fn error_count_for_task(&self, task_id: &str, result_call_ids: &[&str]) -> usize {
-        let task_key = capped_label(task_id);
-        let result_keys: HashSet<&str> = result_call_ids.iter().map(|id| call_key(id)).collect();
+    pub(crate) fn error_count_for_task(&self, selection: &TurnCallSelection<'_>) -> usize {
         self.entries
             .iter()
             .filter(|e| {
                 matches!(
                     e.record.status,
                     ToolCallStatus::Error | ToolCallStatus::PreflightRejected
-                ) && (e.record.task_id == task_key || result_keys.contains(e.key.as_str()))
+                ) && selection.matches(e)
             })
             .count()
     }
@@ -744,23 +774,16 @@ impl ToolCallStore {
     /// bounded to `max_entries` and `byte_budget` retained bytes. The flag is `true` when calls
     /// were left out to stay within the bounds.
     #[must_use]
-    pub fn details_for_task(
+    pub(crate) fn details_for_task(
         &self,
-        task_id: &str,
-        result_call_ids: &[&str],
+        selection: &TurnCallSelection<'_>,
         max_entries: usize,
         byte_budget: usize,
     ) -> (Vec<ToolCallDetail>, bool) {
-        let task_key = capped_label(task_id);
-        let result_keys: HashSet<&str> = result_call_ids.iter().map(|id| call_key(id)).collect();
         let mut out = Vec::new();
         let mut used = 0_usize;
         let mut truncated = false;
-        for entry in self
-            .entries
-            .iter()
-            .filter(|e| e.record.task_id == task_key || result_keys.contains(e.key.as_str()))
-        {
+        for entry in self.entries.iter().filter(|e| selection.matches(e)) {
             let next = used.saturating_add(entry.retained_bytes);
             if out.len() >= max_entries || next > byte_budget {
                 truncated = true;

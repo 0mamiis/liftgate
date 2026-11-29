@@ -1137,6 +1137,59 @@ async fn agy_passthrough_mode_disables_tool_virtualization_spill_and_billing_noi
 }
 
 #[tokio::test]
+async fn hosted_web_policy_rejections_record_one_failed_task_on_the_requested_provider() {
+    let mut config = ProviderRegistryConfig::default();
+    let mut openai =
+        ProviderProfileConfig::builtin(ProviderId::openai(), ProviderDriverKind::OpenAiResponses);
+    openai
+        .extra
+        .insert("supports_native_web_search".into(), json!(false));
+    config.upsert(openai);
+    let (app, telemetry) =
+        build_test_router(ProviderRuntimeRegistry::in_memory(config, None), None);
+    for (idx, (provider, tool, reason)) in [
+        ("openai", json!({"type":"web_search"}), "disabled"),
+        ("gemini", json!({"type":"web_search"}), "cannot require"),
+        (
+            "agy",
+            json!({"type":"web_search","external_web_access":false}),
+            "restrictions",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({"model":"test-model", "input":"Look up the requested page",
+            "tools":[tool], "tool_choice":{"type":"web_search"}});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/p/{provider}/v1/responses"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (metrics, _, active, recent) = telemetry.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, (idx + 1) as u64);
+        assert!(active.is_empty());
+        let task = recent
+            .iter()
+            .find(|t| t.provider_id == provider)
+            .expect("rejection attributed to requested provider");
+        assert_eq!(task.requested_model, "test-model");
+        let bytes = to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("error response");
+        assert!(String::from_utf8_lossy(&bytes).contains(reason));
+    }
+}
+
+#[tokio::test]
 async fn requests_that_fail_to_parse_or_normalize_keep_their_raw_body() {
     let capture_dir =
         std::env::temp_dir().join(format!("liftgate-unparsed-capture-{}", std::process::id()));

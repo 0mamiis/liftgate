@@ -42,6 +42,7 @@ use liftgate_types::{
         CanonicalToolSpec, NormalizedTurnRequest,
     },
     config::{ModelId, ProxyUrl},
+    error::ProtocolError,
     harness_prompt::detect_harness_by_tools,
     model::resolve_model_id,
     provider::{
@@ -513,18 +514,15 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
         req.allow_prompt_distillation = false;
     }
 
-    if req.enable_native_web_fetch || req.enable_native_web_search {
-        req.hosted_web_policy.validate(resolved.profile.driver)?;
-        if !resolved.capabilities.supports_native_web_search {
-            if req.force_native_web_search || req.force_native_web_fetch {
-                return Err(liftgate_types::error::ProtocolError::UnsupportedWebPolicy {
-                    reason: "hosted web tools are disabled",
-                }
-                .into());
-            }
-            req.enable_native_web_search = false;
-            req.enable_native_web_fetch = false;
-        }
+    if let Err(err) = apply_hosted_web_policy(&mut req, &resolved) {
+        return Err(reject_before_task(
+            telemetry,
+            &resolved,
+            protocol,
+            &req,
+            &response_id,
+            err.into(),
+        ));
     }
     let mut client_keys = collect_all_session_lookup_keys(
         req_headers,
@@ -1165,6 +1163,34 @@ fn map_platform_error_to_gateway(err: PlatformApiError, model: &str) -> GatewayE
     }
 }
 
+/// Enforce the selected provider's policy before recording affinity or starting a driver.
+fn apply_hosted_web_policy(
+    req: &mut NormalizedTurnRequest,
+    resolved: &ResolvedRequestProvider,
+) -> Result<(), ProtocolError> {
+    if !req.enable_native_web_fetch && !req.enable_native_web_search {
+        return Ok(());
+    }
+    let driver = resolved.profile.driver;
+    req.hosted_web_policy.validate(driver)?;
+    if !resolved.capabilities.supports_native_web_search {
+        if req.force_native_web_search || req.force_native_web_fetch {
+            return Err(ProtocolError::UnsupportedWebPolicy {
+                reason: "hosted web tools are disabled",
+            });
+        }
+        req.enable_native_web_search = false;
+        req.enable_native_web_fetch = false;
+    } else if matches!(driver, ProviderDriverKind::GoogleGemini)
+        && (req.force_native_web_fetch || req.force_native_web_search)
+    {
+        return Err(ProtocolError::UnsupportedWebPolicy {
+            reason: "this Gemini dialect cannot require a specific hosted tool",
+        });
+    }
+    Ok(())
+}
+
 /// Records a turn the driver rejects before `begin_task` so failure capture keeps its request,
 /// then hands the error back for the HTTP response.
 fn reject_before_task(
@@ -1186,6 +1212,31 @@ fn reject_before_task(
     err
 }
 
+/// HTTP and CLI drivers use the same auxiliary-tool policy and continuation history.
+fn prepare_driver_request(
+    telemetry: &Arc<TelemetryHub>,
+    resolved: &ResolvedRequestProvider,
+    protocol: TaskProtocol,
+    req: &mut NormalizedTurnRequest,
+    response_id: &str,
+) -> Result<(), GatewayError> {
+    if let Some(aux_kind) = req.auxiliary_task {
+        req.client_tools.clear();
+        if !matches!(aux_kind, AuxiliaryTaskKind::WebSearchSubrequest) {
+            req.enable_native_web_search = false;
+            req.enable_native_web_fetch = false;
+        }
+    }
+    telemetry
+        .provider_registry()
+        .restore_continuation_into_request(req)
+        .map_err(|err| {
+            reject_before_task(telemetry, resolved, protocol, req, response_id, err.into())
+        })?;
+    req.materialize_system_instructions();
+    Ok(())
+}
+
 async fn execute_stateless_http_turn(
     telemetry: &Arc<TelemetryHub>,
     cfg: &GatewayRuntimeConfig,
@@ -1195,29 +1246,7 @@ async fn execute_stateless_http_turn(
     response_id: String,
     conversation_keys: &[String],
 ) -> Result<ActiveTurnStream, GatewayError> {
-    if let Some(aux_kind) = req.auxiliary_task {
-        req.client_tools.clear();
-        if !matches!(aux_kind, AuxiliaryTaskKind::WebSearchSubrequest) {
-            req.enable_native_web_search = false;
-            req.enable_native_web_fetch = false;
-        }
-    }
-    if let Err(err) = telemetry
-        .provider_registry()
-        .restore_continuation_into_request(&mut req)
-    {
-        let err = GatewayError::from(err);
-        return Err(reject_before_task(
-            telemetry,
-            &resolved,
-            protocol,
-            &req,
-            &response_id,
-            err,
-        ));
-    }
-    req.materialize_system_instructions();
-
+    prepare_driver_request(telemetry, &resolved, protocol, &mut req, &response_id)?;
     let Some(endpoint) = resolved.profile.effective_endpoint().map(str::to_owned) else {
         let err = GatewayError::NotFound {
             resource: format!("endpoint:{}", resolved.profile.id),
@@ -1259,14 +1288,6 @@ async fn execute_stateless_http_turn(
     }
 
     let resolved_model = resolve_non_agy_model(&resolved.profile, &req);
-    if matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
-        && (req.force_native_web_fetch || req.force_native_web_search)
-    {
-        return Err(liftgate_types::error::ProtocolError::UnsupportedWebPolicy {
-            reason: "this Gemini dialect cannot require a specific hosted tool",
-        }
-        .into());
-    }
     let requested_label = req
         .requested_model
         .clone()
@@ -2170,28 +2191,7 @@ fn execute_stateful_dialect_turn(
     mut req: NormalizedTurnRequest,
     response_id: String,
 ) -> Result<ActiveTurnStream, GatewayError> {
-    if let Some(aux_kind) = req.auxiliary_task {
-        req.client_tools.clear();
-        if !matches!(aux_kind, AuxiliaryTaskKind::WebSearchSubrequest) {
-            req.enable_native_web_search = false;
-            req.enable_native_web_fetch = false;
-        }
-    }
-    if let Err(err) = telemetry
-        .provider_registry()
-        .restore_continuation_into_request(&mut req)
-    {
-        let err = GatewayError::from(err);
-        return Err(reject_before_task(
-            telemetry,
-            &resolved,
-            protocol,
-            &req,
-            &response_id,
-            err,
-        ));
-    }
-    req.materialize_system_instructions();
+    prepare_driver_request(telemetry, &resolved, protocol, &mut req, &response_id)?;
 
     let dialect = match resolved.profile.driver {
         ProviderDriverKind::CodexAppServer => StatefulDialect::CodexAppServer,

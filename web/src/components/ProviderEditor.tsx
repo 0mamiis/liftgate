@@ -143,10 +143,34 @@ function fromDraft(base: ProviderProfile, d: Draft): ProviderProfile {
     title_model: d.titleModel.trim() || null,
     optimization: d.opt === "inherit" ? null : d.opt === "optimized" ? OPTIMIZED : PASSTHROUGH,
   };
-  if (d.nativeSearch !== undefined) out.supports_native_web_search = d.nativeSearch;
+  if (d.nativeSearch === undefined) delete out.supports_native_web_search;
+  else out.supports_native_web_search = d.nativeSearch;
   delete out.gateway_web_search; // Retire the legacy local-search opt-in when saving.
-  if (d.freeform !== undefined) out.supports_custom_freeform_tools = d.freeform;
+  if (d.freeform === undefined) delete out.supports_custom_freeform_tools;
+  else out.supports_custom_freeform_tools = d.freeform;
   return out;
+}
+
+/** An absent override follows endpoint detection; it is not an explicit “off”. */
+function CapabilityOverride({ title, hint, value, change }: {
+  title: string; hint?: string; value: boolean | undefined; change: (value: boolean | undefined) => void;
+}): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.providers.editor;
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="lg-label">{title}</span>
+      <Segmented<"auto" | "on" | "off">
+        ariaLabel={title}
+        value={value === undefined ? "auto" : value ? "on" : "off"}
+        onChange={(choice) => change(choice === "auto" ? undefined : choice === "on")}
+        options={[
+          { value: "auto", label: t.capAuto }, { value: "on", label: t.capOn }, { value: "off", label: t.capOff },
+        ]}
+      />
+      {hint && <p className="lg-hint m-0">{hint}</p>}
+    </div>
+  );
 }
 
 export function ProviderEditor({
@@ -527,17 +551,17 @@ export function ProviderEditor({
           {isHttp && (
             <div className="flex flex-col gap-2.5">
               <span className="lg-label">{t.capabilities}</span>
-              <SwitchRow
+              <CapabilityOverride
                 title={t.nativeSearch}
                 hint={t.nativeSearchHint}
-                checked={draft.nativeSearch ?? false}
-                onChange={(nativeSearch) => patch({ nativeSearch })}
+                value={draft.nativeSearch}
+                change={(nativeSearch) => patch({ nativeSearch })}
               />
               {draft.driver === "openai_responses" && (
-                <SwitchRow
+                <CapabilityOverride
                   title={t.freeform}
-                  checked={draft.freeform ?? false}
-                  onChange={(freeform) => patch({ freeform })}
+                  value={draft.freeform}
+                  change={(freeform) => patch({ freeform })}
                 />
               )}
             </div>

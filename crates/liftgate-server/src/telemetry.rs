@@ -50,7 +50,7 @@ use crate::context_capture::{
 use crate::provider_runtime::ProviderRuntimeRegistry;
 use crate::tool_calls::{
     ToolCallLimits, ToolCallOutcome, ToolCallStart, ToolCallStore, ToolCallTaskContext,
-    trailing_tool_results,
+    TurnCallSelection,
 };
 use crate::usage_ledger::{PreparedLedger, PriceBook, PriceUpdate, UsageLedger};
 
@@ -2944,10 +2944,7 @@ impl ActiveTaskGuard {
     ) -> Option<PendingContextCapture> {
         let capture = self.text_capture.as_ref()?;
         let diag = diagnostics?;
-        let result_ids: Vec<&str> = trailing_tool_results(diag.messages)
-            .into_iter()
-            .map(|r| r.call_id)
-            .collect();
+        let selection = TurnCallSelection::new(&self.task_id, diag.messages);
         let (
             slot,
             ticket,
@@ -2959,9 +2956,7 @@ impl ActiveTaskGuard {
             // A turn that completes while carrying errored tool calls (results answered with an
             // error, preflight rejections) is kept like a failed turn.
             let tool_errors = if guard.context_store.captures_failures() {
-                guard
-                    .tool_calls
-                    .error_count_for_task(&self.task_id, &result_ids)
+                guard.tool_calls.error_count_for_task(&selection)
             } else {
                 0
             };
@@ -2994,8 +2989,7 @@ impl ActiveTaskGuard {
             };
             let tool_calls = if error.is_some() || tool_errors > 0 {
                 guard.tool_calls.details_for_task(
-                    &self.task_id,
-                    &result_ids,
+                    &selection,
                     MAX_FAILURE_TOOL_CALLS,
                     MAX_FAILURE_TOOL_CALL_BYTES,
                 )
@@ -3291,14 +3285,31 @@ fn capped_error(error: &str, max_bytes: usize) -> String {
     out
 }
 
-/// The first `max_bytes` of a request body as text (invalid UTF-8 replaced) and whether it was
-/// cut.
+/// UTF-8 preview bounded in both input and output bytes. Replacing an invalid input byte
+/// can cost three output bytes; never split a character or allocate for the expanded body.
 fn bounded_body_text(body: &[u8], max_bytes: usize) -> (String, bool) {
     let kept = body.get(..max_bytes).unwrap_or(body);
-    (
-        String::from_utf8_lossy(kept).into_owned(),
-        kept.len() < body.len(),
-    )
+    let mut text = String::with_capacity(kept.len());
+    for chunk in kept.utf8_chunks() {
+        let valid = chunk.valid();
+        let remaining = max_bytes.saturating_sub(text.len());
+        if valid.len() > remaining {
+            text.push_str(
+                valid
+                    .get(..valid.floor_char_boundary(remaining))
+                    .unwrap_or_default(),
+            );
+            return (text, true);
+        }
+        text.push_str(valid);
+        if !chunk.invalid().is_empty() {
+            if max_bytes.saturating_sub(text.len()) < char::REPLACEMENT_CHARACTER.len_utf8() {
+                return (text, true);
+            }
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    (text, kept.len() < body.len())
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
@@ -4528,6 +4539,13 @@ mod tests {
     fn raw_request_bodies_are_bounded_and_lossy() {
         assert_eq!(bounded_body_text(b"abcdef", 4), ("abcd".to_owned(), true));
         assert_eq!(bounded_body_text(b"ab", 4), ("ab".to_owned(), false));
+        assert_eq!(bounded_body_text(b"\xff\xff", 4), ("�".to_owned(), true));
+        assert_eq!(bounded_body_text(b"\xff\xff", 6), ("��".to_owned(), false));
+        assert_eq!(
+            bounded_body_text("a汉".as_bytes(), 2),
+            ("a".to_owned(), true)
+        );
+        assert_eq!(bounded_body_text(b"\xff", 0), (String::new(), true));
         assert_eq!(
             bounded_body_text(b"a\xffb", 8),
             ("a\u{fffd}b".to_owned(), false)
