@@ -1839,11 +1839,41 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
         claude_cat.orchestrator_contract(),
         Some(McpOrchestratorContract::ClaudeBashFirst {
             bash_mcp_name: "Bash",
+            file_tools: liftgate_types::session_key::ClaudeFileTools {
+                grep: true,
+                glob: true,
+                multi_edit: false,
+            },
+        })
+    );
+
+    // Claude Code 2.1.3xx declares no `Grep`/`Glob`/`MultiEdit`; the contract records that so
+    // the bridge rules never name them.
+    let claude_2_1_3: Vec<CanonicalToolSpec> = ["Bash", "Read", "Edit", "Write", "Agent"]
+        .into_iter()
+        .map(|core| {
+            fn_tool(
+                core,
+                &format!("Claude tool {core}."),
+                json!({"type": "object", "properties": {"input": {"type": "string"}}}),
+            )
+        })
+        .collect();
+    let claude_new_cat = partition_tools_for_mcp_with_hint(
+        ProtocolHint::AnthropicMessages,
+        &claude_2_1_3,
+        &mut spill,
+    );
+    assert_eq!(
+        claude_new_cat.orchestrator_contract(),
+        Some(McpOrchestratorContract::ClaudeBashFirst {
+            bash_mcp_name: "Bash",
+            file_tools: liftgate_types::session_key::ClaudeFileTools::default(),
         })
     );
 
     // 3. When Claude Code `REPL` IS present (even after `Bash` in declaration order!),
-    //    `ClaudeBashFirst` is suppressed so `REPL` Code Mode is never shadowed.
+    //    `ClaudeBashFirst` is suppressed and the `REPL` Code Mode contract wins.
     let mut claude_with_repl = claude_std;
     claude_with_repl.push(fn_tool(
         "REPL",
@@ -1855,7 +1885,10 @@ fn calibrated_budget_enables_30_tool_direct_passthrough_and_codex_claude_contrac
         &claude_with_repl,
         &mut spill,
     );
-    assert_eq!(claude_repl_cat.orchestrator_contract(), None);
+    assert_eq!(
+        claude_repl_cat.orchestrator_contract(),
+        Some(McpOrchestratorContract::ClaudeCodeRepl { mcp_name: "REPL" })
+    );
 }
 
 #[test]

@@ -22,7 +22,7 @@ use liftgate_types::{
         AnthropicWebSearchResultItem, estimate_anthropic_tokens,
         extract_anthropic_body_session_keys, normalize_anthropic_request_with_options,
     },
-    canonical::{extract_markdown_links, extract_search_query_hint},
+    canonical::{NormalizedTurnRequest, extract_markdown_links, extract_search_query_hint},
     config::{
         CacheHitThresholdBps, ContextCaptureDiskMib, ContextCaptureRecordLimit, LowCacheRecordLimit,
     },
@@ -888,6 +888,37 @@ struct OpenAiRenderOptions {
     query_hint: Option<String>,
 }
 
+/// Keeps a turn whose provider could not be resolved (unknown or disabled provider, invalid
+/// route, unreadable provider state) for failure capture. `normalized` uses the default
+/// billing-noise policy because no provider policy applies; it is `None` when normalization
+/// fails too, and that turn is only logged.
+fn record_unroutable_turn(
+    telemetry: &Arc<TelemetryHub>,
+    protocol: TaskProtocol,
+    task_id: String,
+    normalized: Option<NormalizedTurnRequest>,
+    err: &GatewayError,
+) {
+    let Some(req) = normalized else {
+        return;
+    };
+    let provider_id = match err {
+        GatewayError::ProviderDisabled { provider_id } => provider_id.as_str(),
+        GatewayError::NotFound { resource } => {
+            resource.strip_prefix("provider:").unwrap_or(resource)
+        }
+        _ => "unresolved",
+    };
+    telemetry.record_rejected_turn(
+        task_id,
+        protocol,
+        Some(provider_id),
+        None,
+        &req,
+        liftgate_types::error::format_error_chain(err),
+    );
+}
+
 async fn handle_create_response<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
@@ -910,7 +941,16 @@ async fn handle_create_response<B: AcpBackend>(
             None,
         ) {
         Ok(r) => r,
-        Err(err) => return err.into_openai_response(),
+        Err(err) => {
+            record_unroutable_turn(
+                &state.telemetry,
+                TaskProtocol::OpenaiResponses,
+                format!("resp_{}", generate_short_nonce()),
+                normalize_responses_request_with_options(&req, true).ok(),
+                &err,
+            );
+            return err.into_openai_response();
+        }
     };
 
     let mut normalized = match normalize_responses_request_with_options(
@@ -2886,7 +2926,16 @@ async fn handle_anthropic_messages<B: AcpBackend>(
         .resolve_for_turn_request(&req_uri_path, &req_headers, &body_session_keys, None, None)
     {
         Ok(r) => r,
-        Err(err) => return err.into_anthropic_response(),
+        Err(err) => {
+            record_unroutable_turn(
+                &state.telemetry,
+                TaskProtocol::AnthropicMessages,
+                format!("msg_{}", generate_short_nonce()),
+                normalize_anthropic_request_with_options(req, true).ok(),
+                &err,
+            );
+            return err.into_anthropic_response();
+        }
     };
 
     let requested_model_echo = req.model.clone();

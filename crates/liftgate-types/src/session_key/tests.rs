@@ -1538,6 +1538,7 @@ fn elastic_io_contracts_for_codex_and_claude_eliminate_serial_mcp_antipatterns()
             has_context_spill_reader: true,
             orchestrator: Some(McpOrchestratorContract::ClaudeBashFirst {
                 bash_mcp_name: "Bash",
+                file_tools: super::ClaudeFileTools::default(),
             }),
         },
         WebToolBridgeConfig::default(),
@@ -1549,6 +1550,15 @@ fn elastic_io_contracts_for_codex_and_claude_eliminate_serial_mcp_antipatterns()
     assert!(claude_append.contains("<= 8 KB"));
     assert!(claude_append.contains("`/rewind`"));
     assert!(!claude_append.contains("parallel `mcp_lg_*` calls"));
+    // Only declared Claude Code file tools are named (no `Grep`/`Glob`/`MultiEdit` here).
+    assert!(claude_append.contains("instead of separate `Read` calls"));
+    assert!(!claude_append.contains("MultiEdit"));
+    assert!(!claude_append.contains("`Grep`"));
+
+    let repl_rules =
+        orchestrator_contract_rules(McpOrchestratorContract::ClaudeCodeRepl { mcp_name: "REPL" });
+    assert!(repl_rules.contains("Claude Code Mode (`mcp_lg_REPL`) is the default"));
+    assert!(repl_rules.contains("<= 8 KB"));
 }
 
 #[test]

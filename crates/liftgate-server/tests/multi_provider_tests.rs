@@ -1148,8 +1148,13 @@ async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_a
     disabled_cfg.upsert(disabled_oai);
     disabled_cfg.active_provider = ProviderId::openai();
 
-    let (disabled_router, _) =
-        build_test_router(ProviderRuntimeRegistry::in_memory(disabled_cfg, None), None);
+    let capture_dir =
+        std::env::temp_dir().join(format!("liftgate-disabled-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let (disabled_router, disabled_telemetry) = build_test_router(
+        ProviderRuntimeRegistry::in_memory(disabled_cfg, None),
+        Some(capture_dir.clone()),
+    );
 
     let explicit_resp = disabled_router
         .clone()
@@ -1194,6 +1199,33 @@ async fn disabled_provider_is_rejected_and_gemini_preserves_thought_signatures_a
         .await
         .unwrap();
     assert_eq!(active_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Both rejected turns keep their request for later inspection.
+    for _ in 0..20 {
+        if disabled_telemetry.context_captures().records.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let rejected = disabled_telemetry.context_captures().records;
+    assert_eq!(rejected.len(), 2);
+    for record in &rejected {
+        assert_eq!(record.provider_id, "openai");
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("disabled")),
+            "{record:?}"
+        );
+        let payload = disabled_telemetry
+            .context_capture_detail(&record.task_id)
+            .expect("capture io")
+            .expect("capture detail present")
+            .payload;
+        assert_eq!(payload.request.messages.len(), 1);
+    }
+    let _ = std::fs::remove_dir_all(&capture_dir);
 
     // 2. Gemini `thoughtSignature` must survive both 0-RTT local continuations AND client continuations
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

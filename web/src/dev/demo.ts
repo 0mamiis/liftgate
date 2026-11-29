@@ -1547,6 +1547,9 @@ export function createDemoClient(): GatewayClient {
       "upstream provider kiro returned HTTP 500: stream ended without a terminal event after tool call `exec`";
     failedDemo.output_tokens = 0;
   }
+  // One completed turn that carried errored tool results.
+  const toolErrorDemo = contextRecords[3];
+  if (toolErrorDemo) toolErrorDemo.tool_error_count = 2;
   const refreshContextSummary = (): void => {
     contextSummary.stored_records = contextRecords.length;
     contextSummary.stored_bytes = contextRecords.reduce((sum, r) => sum + r.payload_bytes, 0);
@@ -2240,12 +2243,15 @@ export function createDemoClient(): GatewayClient {
       const session = sessionOf(record?.session_id ?? null);
       if (!record || !session) return Promise.reject(new ApiError(404, "capture not found"));
       const payload = buildPayload(session, record.session_turn_index, taskId);
-      if (record.error) {
-        payload.error = record.error;
+      const toolErrors = record.tool_error_count ?? 0;
+      if (record.error || toolErrors > 0) {
+        if (record.error) payload.error = record.error;
+        // Failed turns mark their last call errored; tool-error turns mark as many as they report.
+        const errored = record.error ? 1 : toolErrors;
         payload.tool_calls = [...details.values()]
           .filter((d) => d.session_id === record.session_id)
-          .slice(-3)
-          .map((d, idx, arr) => (idx === arr.length - 1 ? { ...d, status: "error" as const } : d));
+          .slice(-Math.max(3, errored))
+          .map((d, idx, arr) => (idx >= arr.length - errored ? { ...d, status: "error" as const } : d));
       }
       return wait({ record, payload }, 200);
     },

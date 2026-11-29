@@ -1165,6 +1165,27 @@ fn map_platform_error_to_gateway(err: PlatformApiError, model: &str) -> GatewayE
     }
 }
 
+/// Records a turn the driver rejects before `begin_task` so failure capture keeps its request,
+/// then hands the error back for the HTTP response.
+fn reject_before_task(
+    telemetry: &Arc<TelemetryHub>,
+    resolved: &ResolvedRequestProvider,
+    protocol: TaskProtocol,
+    req: &NormalizedTurnRequest,
+    response_id: &str,
+    err: GatewayError,
+) -> GatewayError {
+    telemetry.record_rejected_turn(
+        response_id.to_owned(),
+        protocol,
+        Some(resolved.profile.id.as_str()),
+        Some(resolved.optimization.mode()),
+        req,
+        liftgate_types::error::format_error_chain(&err),
+    );
+    err
+}
+
 async fn execute_stateless_http_turn(
     telemetry: &Arc<TelemetryHub>,
     cfg: &GatewayRuntimeConfig,
@@ -1181,18 +1202,35 @@ async fn execute_stateless_http_turn(
             req.enable_native_web_fetch = false;
         }
     }
-    telemetry
+    if let Err(err) = telemetry
         .provider_registry()
-        .restore_continuation_into_request(&mut req)?;
+        .restore_continuation_into_request(&mut req)
+    {
+        let err = GatewayError::from(err);
+        return Err(reject_before_task(
+            telemetry,
+            &resolved,
+            protocol,
+            &req,
+            &response_id,
+            err,
+        ));
+    }
     req.materialize_system_instructions();
 
-    let endpoint = resolved
-        .profile
-        .effective_endpoint()
-        .ok_or_else(|| GatewayError::NotFound {
+    let Some(endpoint) = resolved.profile.effective_endpoint().map(str::to_owned) else {
+        let err = GatewayError::NotFound {
             resource: format!("endpoint:{}", resolved.profile.id),
-        })?
-        .to_owned();
+        };
+        return Err(reject_before_task(
+            telemetry,
+            &resolved,
+            protocol,
+            &req,
+            &response_id,
+            err,
+        ));
+    };
 
     // Fail fast before opening SSE if official HTTPS provider lacks an API key.
     let is_official_https = endpoint.starts_with("https://api.openai.com")
@@ -1200,7 +1238,7 @@ async fn execute_stateless_http_turn(
         || endpoint.starts_with("https://generativelanguage.googleapis.com");
     if is_official_https && resolved.api_key.is_none() {
         let hint = resolved.profile.auth.summary_label();
-        return Err(GatewayError::UpstreamProviderHttp {
+        let err = GatewayError::UpstreamProviderHttp {
             status: StatusCode::UNAUTHORIZED,
             openai_type: "authentication_error",
             openai_code: "missing_api_key",
@@ -1209,7 +1247,15 @@ async fn execute_stateless_http_turn(
                 "missing API key for provider `{}` ({hint}); set environment variable or run `lg provider add {}`",
                 resolved.profile.id, resolved.profile.id
             ),
-        });
+        };
+        return Err(reject_before_task(
+            telemetry,
+            &resolved,
+            protocol,
+            &req,
+            &response_id,
+            err,
+        ));
     }
 
     let resolved_model = resolve_non_agy_model(&resolved.profile, &req);
@@ -2131,18 +2177,37 @@ fn execute_stateful_dialect_turn(
             req.enable_native_web_fetch = false;
         }
     }
-    telemetry
+    if let Err(err) = telemetry
         .provider_registry()
-        .restore_continuation_into_request(&mut req)?;
+        .restore_continuation_into_request(&mut req)
+    {
+        let err = GatewayError::from(err);
+        return Err(reject_before_task(
+            telemetry,
+            &resolved,
+            protocol,
+            &req,
+            &response_id,
+            err,
+        ));
+    }
     req.materialize_system_instructions();
 
     let dialect = match resolved.profile.driver {
         ProviderDriverKind::CodexAppServer => StatefulDialect::CodexAppServer,
         ProviderDriverKind::GrokAcp => StatefulDialect::GrokAcp,
         _ => {
-            return Err(GatewayError::NotFound {
+            let err = GatewayError::NotFound {
                 resource: resolved.profile.id.as_str().to_owned(),
-            });
+            };
+            return Err(reject_before_task(
+                telemetry,
+                &resolved,
+                protocol,
+                &req,
+                &response_id,
+                err,
+            ));
         }
     };
 

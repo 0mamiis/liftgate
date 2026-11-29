@@ -723,6 +723,23 @@ impl ToolCallStore {
         Some(Self::entry_detail(entry))
     }
 
+    /// Number of errored or preflight-rejected calls among those emitted by `task_id` plus the
+    /// calls answered by `result_call_ids` (no payload copies).
+    #[must_use]
+    pub fn error_count_for_task(&self, task_id: &str, result_call_ids: &[&str]) -> usize {
+        let task_key = capped_label(task_id);
+        let result_keys: HashSet<&str> = result_call_ids.iter().map(|id| call_key(id)).collect();
+        self.entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.record.status,
+                    ToolCallStatus::Error | ToolCallStatus::PreflightRejected
+                ) && (e.record.task_id == task_key || result_keys.contains(e.key.as_str()))
+            })
+            .count()
+    }
+
     /// Calls emitted by `task_id` plus the calls answered by `result_call_ids`, oldest first,
     /// bounded to `max_entries` and `byte_budget` retained bytes. The flag is `true` when calls
     /// were left out to stay within the bounds.

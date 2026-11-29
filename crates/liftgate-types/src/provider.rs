@@ -1886,9 +1886,24 @@ pub fn build_native_api_bridge_rules(
                     );
                 }
             }
-            McpOrchestratorContract::ClaudeBashFirst { bash_mcp_name } => {
+            McpOrchestratorContract::ClaudeBashFirst {
+                bash_mcp_name,
+                file_tools,
+            } => {
+                let reads = file_tools.parallel_read_list("");
+                if file_tools.has_search_tools() {
+                    out.push_str(&format!(
+                        "- Compound shell work (`{bash_mcp_name}`): chain dependent shell checks with `&&` while issuing independent file {reads} calls in parallel.\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- Compound shell work (`{bash_mcp_name}`): put searches and dependent shell checks in one `{bash_mcp_name}` command chained with `&&`, while issuing independent file {reads} calls in parallel.\n"
+                    ));
+                }
+            }
+            McpOrchestratorContract::ClaudeCodeRepl { mcp_name } => {
                 out.push_str(&format!(
-                    "- Compound shell work (`{bash_mcp_name}`): chain dependent shell checks with `&&` while issuing independent file `Read`/`Grep`/`Glob` calls in parallel.\n"
+                    "- Claude Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ shell commands, reads, searches, or checks as ONE `{mcp_name}` script (independent calls via `await Promise.all([$`cmd`.text(), view(path), ...])`, dependent calls chained in the same script, `edit(path, old, new)` / `create(path, content)` for mechanical edits) and return only what you need (<= 8 KB). Pass raw JavaScript in `code` without markdown fences; call `Read`/`Edit`/`Write`/`Bash` directly only for a single step, images/PDFs/notebooks, or edits that need checkpoints and UI diffs.\n"
                 ));
             }
             McpOrchestratorContract::OpenCodeExecute {
@@ -2058,9 +2073,24 @@ pub fn build_grok_acp_bridge_rules(
                     ));
                 }
             }
-            McpOrchestratorContract::ClaudeBashFirst { .. } => {
+            McpOrchestratorContract::ClaudeBashFirst {
+                bash_mcp_name,
+                file_tools,
+            } => {
+                let reads = file_tools.parallel_read_list(&prefix);
+                if file_tools.has_search_tools() {
+                    out.push_str(&format!(
+                        "- Compound shell work (`{prefix}{bash_mcp_name}` via `use_tool`): chain dependent shell checks with `&&` while issuing independent {reads} calls via `use_tool` in parallel.\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- Compound shell work (`{prefix}{bash_mcp_name}` via `use_tool`): put searches and dependent shell checks in one `{prefix}{bash_mcp_name}` command chained with `&&`, while issuing independent {reads} calls via `use_tool` in parallel.\n"
+                    ));
+                }
+            }
+            McpOrchestratorContract::ClaudeCodeRepl { mcp_name } => {
                 out.push_str(&format!(
-                    "- Compound shell work (`{prefix}Bash` via `use_tool`): chain dependent shell checks with `&&` while issuing independent `{prefix}Read`/`{prefix}Grep`/`{prefix}Glob` calls via `use_tool` in parallel.\n"
+                    "- Claude Code Mode (`{prefix}{mcp_name}` via `use_tool`) is the default for workspace work: run any step that needs 2+ shell commands, reads, searches, or checks as ONE `{prefix}{mcp_name}` script (`await Promise.all([$`cmd`.text(), view(path), ...])`), returning only what you need; pass raw JavaScript without markdown fences in `tool_input.code`.\n"
                 ));
             }
             McpOrchestratorContract::OpenCodeExecute {
@@ -2159,12 +2189,44 @@ mod tests {
             &caps,
             Some(McpOrchestratorContract::ClaudeBashFirst {
                 bash_mcp_name: "Bash",
+                file_tools: crate::session_key::ClaudeFileTools {
+                    grep: true,
+                    glob: true,
+                    multi_edit: false,
+                },
             }),
             &[],
             false,
         )
         .unwrap_or_default();
         assert!(claude.contains("Native parallel tool calls are supported"));
+        assert!(claude.contains("independent file `Read`/`Grep`/`Glob` calls in parallel"));
+
+        // Claude Code 2.1.3xx declares no `Grep`/`Glob`: the rules must not name them.
+        let bash_only = Some(McpOrchestratorContract::ClaudeBashFirst {
+            bash_mcp_name: "Bash",
+            file_tools: crate::session_key::ClaudeFileTools::default(),
+        });
+        let native =
+            build_native_api_bridge_rules(&caps, bash_only, &[], false).unwrap_or_default();
+        assert!(native.contains("put searches and dependent shell checks in one `Bash` command"));
+        assert!(native.contains("independent file `Read` calls in parallel"));
+        assert!(
+            !native.contains("Grep") && !native.contains("Glob"),
+            "{native}"
+        );
+        let grok = build_grok_acp_bridge_rules("lg", bash_only, &[], false);
+        assert!(grok.contains("one `lg__Bash` command"));
+        assert!(!grok.contains("Grep") && !grok.contains("Glob"), "{grok}");
+
+        // Claude Code Mode `REPL` batches workspace calls like Codex `exec`.
+        let repl = Some(McpOrchestratorContract::ClaudeCodeRepl { mcp_name: "REPL" });
+        let native = build_native_api_bridge_rules(&caps, repl, &[], false).unwrap_or_default();
+        assert!(native.contains("Claude Code Mode (`REPL`) is the default for workspace work"));
+        assert!(!native.contains("Native parallel tool calls are supported"));
+        let grok = build_grok_acp_bridge_rules("lg", repl, &[], false);
+        assert!(grok.contains("Claude Code Mode (`lg__REPL` via `use_tool`) is the default"));
+        assert!(!grok.contains("Native parallel tool calls are supported"));
     }
 
     #[test]

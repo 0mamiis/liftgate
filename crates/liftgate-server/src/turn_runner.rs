@@ -4513,14 +4513,21 @@ fn spawn_resumed_mcp_continuation<B: AcpBackend>(
             .cmd_tx
             .send(McpDriverCommand::ResumeStep(Box::new(resumed)))
         {
-            drop(failed_box.raw_lease);
+            let McpResumedStepInput {
+                raw_lease,
+                task_guard,
+                req,
+                events_tx,
+                ..
+            } = *failed_box;
+            drop(raw_lease);
             backend.abort_session_nonblocking(&sid);
             let err = AcpError::TransportClosed;
-            failed_box.task_guard.fail(format_error_chain(&err));
-            let _ = failed_box
-                .events_tx
-                .send(TurnEvent::Failed(Arc::new(err)))
-                .await;
+            task_guard.fail_with_context(
+                format_error_chain(&err),
+                Some(TurnCompletionDiagnostics::for_failure(&req, None)),
+            );
+            let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
         }
     });
 

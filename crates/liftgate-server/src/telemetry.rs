@@ -972,6 +972,38 @@ impl TelemetryHub {
         let _ = self.shutdown_tx.send_replace(true);
     }
 
+    /// Records a turn rejected before its driver started (unroutable provider, unknown
+    /// continuation, missing endpoint or key, unsupported dialect) as a failed task so failure
+    /// capture keeps its request. `opt_mode` is `None` when no provider was resolved.
+    pub fn record_rejected_turn(
+        self: &Arc<Self>,
+        task_id: String,
+        protocol: TaskProtocol,
+        provider_id: Option<&str>,
+        opt_mode: Option<OptimizationMode>,
+        req: &NormalizedTurnRequest,
+        error_message: String,
+    ) {
+        let guard = self.begin_task(
+            task_id,
+            protocol,
+            req.stream,
+            req.requested_model.clone().unwrap_or_default(),
+            req.auxiliary_task,
+            &req.messages,
+        );
+        if let Some(provider_id) = provider_id {
+            guard.set_provider(provider_id, opt_mode);
+        }
+        if let Some(harness) = req.detected_harness {
+            guard.set_tool_context(harness.id(), None, 0);
+        }
+        guard.fail_with_context(
+            error_message,
+            Some(TurnCompletionDiagnostics::for_failure(req, None)),
+        );
+    }
+
     /// Registers a newly arrived API turn and returns an RAII `ActiveTaskGuard` that guarantees
     /// cleanup into `recent_tasks` even on SSE client disconnect, timeout, or early `?`.
     #[must_use]
@@ -2067,6 +2099,10 @@ impl ActiveTaskGuard {
 
     /// Tags this turn with its resolved upstream provider ID and optimization mode.
     pub fn set_provider_and_optimization(&self, provider_id: &str, opt_mode: OptimizationMode) {
+        self.set_provider(provider_id, Some(opt_mode));
+    }
+
+    fn set_provider(&self, provider_id: &str, opt_mode: Option<OptimizationMode>) {
         {
             let mut ctx = self.lock_tool_ctx();
             provider_id.clone_into(&mut ctx.provider_id);
@@ -2075,7 +2111,7 @@ impl ActiveTaskGuard {
             let mut guard = self.hub.lock_inner();
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
                 provider_id.clone_into(&mut task.provider_id);
-                task.optimization_mode = Some(opt_mode);
+                task.optimization_mode = opt_mode;
             }
         }
         self.hub.notify_change();
@@ -2881,17 +2917,31 @@ impl ActiveTaskGuard {
     ) -> Option<PendingContextCapture> {
         let capture = self.text_capture.as_ref()?;
         let diag = diagnostics?;
+        let result_ids: Vec<&str> = trailing_tool_results(diag.messages)
+            .into_iter()
+            .map(|r| r.call_id)
+            .collect();
         let (
             slot,
             ticket,
             (provider_id, opt_mode, session_id, resolved_model, prompt_preview, output_preview),
             tool_calls,
+            tool_errors,
         ) = {
             let mut guard = self.hub.lock_inner();
+            // A turn that completes while carrying errored tool calls (results answered with an
+            // error, preflight rejections) is kept like a failed turn.
+            let tool_errors = if guard.context_store.captures_failures() {
+                guard
+                    .tool_calls
+                    .error_count_for_task(&self.task_id, &result_ids)
+            } else {
+                0
+            };
             let wanted = if error.is_some() {
                 guard.context_store.captures_failures()
             } else {
-                guard.context_store.is_capturing()
+                guard.context_store.is_capturing() || tool_errors > 0
             };
             if !wanted {
                 return None;
@@ -2915,11 +2965,7 @@ impl ActiveTaskGuard {
                 );
                 return None;
             };
-            let tool_calls = if error.is_some() {
-                let result_ids: Vec<&str> = trailing_tool_results(diag.messages)
-                    .into_iter()
-                    .map(|r| r.call_id)
-                    .collect();
+            let tool_calls = if error.is_some() || tool_errors > 0 {
                 guard.tool_calls.details_for_task(
                     &self.task_id,
                     &result_ids,
@@ -2930,7 +2976,13 @@ impl ActiveTaskGuard {
                 (Vec::new(), false)
             };
             // Reserved now, in completion order; the blocking writer may finish later.
-            (slot, guard.context_store.reserve(), fields, tool_calls)
+            (
+                slot,
+                guard.context_store.reserve(),
+                fields,
+                tool_calls,
+                tool_errors,
+            )
         };
         let (tool_calls, tool_calls_truncated) = tool_calls;
         let TurnTextCapture {
@@ -2976,6 +3028,7 @@ impl ActiveTaskGuard {
             prompt_preview,
             rewrite_count: None,
             error: error.map(|e| truncate_chars(e.trim(), MAX_CAPTURED_ERROR_PREVIEW_CHARS)),
+            tool_error_count: (tool_errors > 0).then_some(tool_errors),
         };
         let (rewrites, rewrites_truncated) = collect_context_rewrites(diag, tool_result_rewrites);
         record.rewrite_count = Some(rewrites.len());
@@ -3008,10 +3061,6 @@ impl ActiveTaskGuard {
             record,
             payload,
         })
-    }
-
-    pub fn fail(self, error_message: String) {
-        self.fail_with_context(error_message, None);
     }
 
     /// Marks the turn failed and, when failure capture is on, persists its request context, the
@@ -4147,6 +4196,145 @@ mod tests {
             .collect();
         assert_eq!(calls, ["exec"]);
         assert_eq!(hub.context_captures().records.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_turns_with_tool_errors_are_captured_while_full_capture_is_off() {
+        use liftgate_types::telemetry::ToolCallRoute;
+
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-toolerr-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let first = vec![CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text("run the tests".to_owned())],
+        }];
+        let emit = hub.begin_task(
+            "task_emit".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &first,
+        );
+        emit.begin_tool_call(ToolCallStart {
+            call_id: "call_exec1".to_owned(),
+            route: ToolCallRoute::ClientRoundtrip,
+            wire_tool_name: "exec".to_owned(),
+            client_tool_name: Some("exec".to_owned()),
+            is_orchestrator: true,
+            code_language: Some("js".to_owned()),
+            wire_arguments: r#"{"code":"text(1)"}"#.to_owned(),
+            client_arguments: None,
+            v4a_auto_repaired: false,
+        });
+        emit.complete_with_diagnostics(
+            "tool_use".to_owned(),
+            AcpUsage::default(),
+            Some(capture_test_diagnostics(&first)),
+        );
+        assert!(
+            hub.context_capture_detail("task_emit")
+                .expect("read capture")
+                .is_none()
+        );
+
+        let mut second = first.clone();
+        second.push(CanonicalMessage {
+            role: CanonicalRole::Assistant,
+            parts: vec![CanonicalPart::Text("calling exec".to_owned())],
+        });
+        second.push(CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::ToolResult {
+                call_id: "call_exec1".to_owned(),
+                output: "ReferenceError: foo is not defined".to_owned(),
+                is_error: true,
+            }],
+        });
+        let answer = hub.begin_task(
+            "task_answer".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            false,
+            "m".to_owned(),
+            None,
+            &second,
+        );
+        answer.complete_with_diagnostics(
+            "end_turn".to_owned(),
+            AcpUsage::default(),
+            Some(capture_test_diagnostics(&second)),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_answer")
+            .expect("read capture")
+            .expect("tool-error turn captured");
+        assert!(detail.record.error.is_none());
+        assert_eq!(detail.record.tool_error_count, Some(1));
+        let calls: Vec<&str> = detail
+            .payload
+            .tool_calls
+            .iter()
+            .map(|c| c.record.wire_tool_name.as_str())
+            .collect();
+        assert_eq!(calls, ["exec"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turns_rejected_before_the_driver_starts_are_captured() {
+        let dir = std::env::temp_dir().join(format!("liftgate-ctx-rejected-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let hub = Arc::new(TelemetryHub::with_telemetry_config(TelemetryConfig {
+            context_capture: ContextCaptureConfig {
+                dir: Some(dir.clone()),
+                ..ContextCaptureConfig::default()
+            },
+            ..TelemetryConfig::default()
+        }));
+        let wire: liftgate_types::openai::CreateResponseRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "input": "continue the refactor",
+                "previous_response_id": "resp_gone"
+            }))
+            .expect("valid request");
+        let req =
+            liftgate_types::openai::normalize_responses_request(&wire).expect("normalized turn");
+        hub.record_rejected_turn(
+            "task_rejected".to_owned(),
+            TaskProtocol::OpenaiResponses,
+            Some("kiro"),
+            Some(OptimizationMode::Optimized),
+            &req,
+            "previous response `resp_gone` not found".to_owned(),
+        );
+
+        let detail = hub
+            .context_capture_detail("task_rejected")
+            .expect("read capture")
+            .expect("rejected turn captured");
+        assert_eq!(detail.record.provider_id, "kiro");
+        assert_eq!(
+            detail.record.error.as_deref(),
+            Some("previous response `resp_gone` not found")
+        );
+        assert_eq!(detail.payload.request.messages.len(), 1);
+        let (metrics, _, active, recent) = hub.snapshot_tasks();
+        assert_eq!(metrics.failed_requests, 1);
+        assert!(active.is_empty());
+        assert_eq!(
+            recent.first().map(|t| (t.provider_id.as_str(), t.phase)),
+            Some(("kiro", TaskPhase::Failed))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

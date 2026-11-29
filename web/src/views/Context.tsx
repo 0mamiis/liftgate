@@ -82,13 +82,18 @@ function captureProvider(rec: ContextCaptureRecord): string {
   return (rec.provider_id ?? "agy").trim().toLowerCase() || "agy";
 }
 
+/** A turn that failed, or completed while carrying errored tool calls. */
+function hasFailure(rec: ContextCaptureRecord): boolean {
+  return Boolean(rec.error) || (rec.tool_error_count ?? 0) > 0;
+}
+
 function matchesCapture(rec: ContextCaptureRecord, filter: CaptureFilter, thresholdBps: number): boolean {
   if (filter.harness !== "all" && captureHarness(rec) !== filter.harness) return false;
   if (filter.provider !== "all" && captureProvider(rec) !== filter.provider) return false;
   if (filter.session !== "all" && rec.session_id !== filter.session) return false;
   if (filter.model !== "all" && rec.resolved_model !== filter.model) return false;
   if (filter.rewrittenOnly && (rec.rewrite_count ?? 0) === 0) return false;
-  if (filter.failedOnly && !rec.error) return false;
+  if (filter.failedOnly && !hasFailure(rec)) return false;
   if (filter.lowCacheOnly && !(typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps)) {
     return false;
   }
@@ -250,6 +255,11 @@ function ContextSheet({
               <pre className="lg-num m-0 mt-1 max-h-[200px] overflow-auto whitespace-pre-wrap text-[12px]">{errorText}</pre>
             </Note>
           )}
+          {!errorText && record.tool_error_count ? (
+            <Note tone="warn" icon={<CircleX />}>
+              <strong>{t.toolErrorTitle(record.tool_error_count)}</strong>
+            </Note>
+          ) : null}
 
           {payload?.upstream_wire && <ThreeStagePipelineBanner wire={payload.upstream_wire} />}
 
@@ -570,7 +580,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
       bySession: tally(without({ session: "all" }), (rec) => rec.session_id),
       byModel: tally(without({ model: "all" }), (rec) => rec.resolved_model),
       rewritten: without({ rewrittenOnly: false }).filter((rec) => (rec.rewrite_count ?? 0) > 0).length,
-      failed: without({ failedOnly: false }).filter((rec) => Boolean(rec.error)).length,
+      failed: without({ failedOnly: false }).filter(hasFailure).length,
       lowCache: without({ lowCacheOnly: false }).filter(
         (rec) => typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps,
       ).length,
@@ -806,6 +816,11 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                           <Pill tone="err">{t.failedPill}</Pill>
                         </span>
                       )}
+                      {!rec.error && rec.tool_error_count ? (
+                        <span className="ml-2">
+                          <Pill tone="warn">{t.toolErrorPill(rec.tool_error_count)}</Pill>
+                        </span>
+                      ) : null}
                     </td>
                     <td className="whitespace-nowrap">
                       <button

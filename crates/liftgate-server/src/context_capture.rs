@@ -381,11 +381,12 @@ impl ContextCaptureStore {
         while self.records.len() > self.max_records.get()
             || (self.stored_bytes > self.max_disk.bytes() && !self.records.is_empty())
         {
-            // Failed turns are the rarer, more valuable captures: evict successes first.
+            // Failed turns (and turns with tool errors) are the rarer, more valuable captures:
+            // evict clean successes first.
             let victim = self
                 .records
                 .iter()
-                .position(|c| c.record.error.is_none())
+                .position(|c| c.record.error.is_none() && c.record.tool_error_count.is_none())
                 .unwrap_or(0);
             let Some(old) = self.records.remove(victim) else {
                 break;
@@ -509,6 +510,7 @@ mod tests {
             prompt_preview: "hi".to_owned(),
             rewrite_count: Some(0),
             error: None,
+            tool_error_count: None,
         }
     }
 
@@ -689,15 +691,18 @@ mod tests {
     fn quota_evicts_successful_captures_before_failures() {
         let mut store = ContextCaptureStore::load(ContextCaptureConfig {
             enabled: true,
-            max_records: ContextCaptureRecordLimit::try_new(2).unwrap_or_default(),
+            max_records: ContextCaptureRecordLimit::try_new(3).unwrap_or_default(),
             ..ContextCaptureConfig::default()
         });
         let mut failed = record("failed", 1);
         failed.error = Some("upstream 500".to_owned());
         assert!(store_now(&mut store, failed).is_empty());
+        let mut tool_error = record("tool-error", 1);
+        tool_error.tool_error_count = Some(2);
+        assert!(store_now(&mut store, tool_error).is_empty());
         assert!(store_now(&mut store, record("ok-a", 1)).is_empty());
         assert_eq!(store_now(&mut store, record("ok-b", 1)), ["ok-a"]);
-        assert_eq!(listed_ids(&store), ["ok-b", "failed"]);
+        assert_eq!(listed_ids(&store), ["ok-b", "tool-error", "failed"]);
     }
 
     #[test]

@@ -454,11 +454,17 @@ local check; with `--api-key <key>`, set it to `<key>`.
 > **Note on Claude Code Mode (`REPL`)**: Liftgate's `/v1/messages` adapter
 > supports `REPL` sandbox schemas, `claude-fable-*` family resolution,
 > `container` / `allowed_callers` / `caller` fields, and Auto Mode code-review
-> classifiers. However, upstream Claude Code (`v2.1.323+`) currently disables
-> client-side Code Mode whenever `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`
-> is set ([official docs](https://code.claude.com/docs/en/code-mode)). Once
-> Anthropic lifts that client-side restriction for custom gateways, Code Mode
-> works over Liftgate automatically.
+> classifiers, and when a turn declares `REPL` its bridge rules make one `REPL`
+> script the default for multi-step workspace work (`claude_repl` in the
+> dashboard). Upstream Claude Code Mode is experimental and off by default
+> (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, `v2.1.323+`), runs only in an
+> interactive terminal `claude` session with Opus 5.5, Sonnet 5.5, Haiku 5.5 or
+> Fable 5.2, and "can't be used through a gateway": with `ANTHROPIC_BASE_URL`
+> set, Claude Code starts with "it isn't offered yet through a gateway or proxy"
+> ([official docs](https://code.claude.com/docs/en/code-mode)). `lg cc`
+> sessions therefore send `Bash`/`Read`/`Edit` and get the Bash-first contract
+> (`claude_bash_first`); the `REPL` contract applies once Claude Code offers
+> Code Mode through gateways.
 
 ## OpenCode
 

@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use liftgate_types::{
     canonical::{CanonicalToolKind, CanonicalToolSpec},
-    session_key::{McpOrchestratorContract, TruncationSpillSink, compact_mcp_tool_description},
+    session_key::{
+        ClaudeFileTools, McpOrchestratorContract, TruncationSpillSink, compact_mcp_tool_description,
+    },
     telemetry::SessionMcpSummary,
 };
 use serde_json::{Value, json};
@@ -59,6 +61,10 @@ enum OwnedOrchestratorContract {
     },
     ClaudeBashFirst {
         bash_mcp_name: String,
+        file_tools: ClaudeFileTools,
+    },
+    ClaudeCodeRepl {
+        mcp_name: String,
     },
     OpenCodeExecute {
         mcp_name: String,
@@ -82,8 +88,15 @@ impl OwnedOrchestratorContract {
                 has_apply_patch,
                 has_update_plan,
             },
-            McpOrchestratorContract::ClaudeBashFirst { bash_mcp_name } => Self::ClaudeBashFirst {
+            McpOrchestratorContract::ClaudeBashFirst {
+                bash_mcp_name,
+                file_tools,
+            } => Self::ClaudeBashFirst {
                 bash_mcp_name: bash_mcp_name.to_owned(),
+                file_tools,
+            },
+            McpOrchestratorContract::ClaudeCodeRepl { mcp_name } => Self::ClaudeCodeRepl {
+                mcp_name: mcp_name.to_owned(),
             },
             McpOrchestratorContract::OpenCodeExecute {
                 mcp_name,
@@ -113,8 +126,15 @@ impl OwnedOrchestratorContract {
                 has_apply_patch: *has_apply_patch,
                 has_update_plan: *has_update_plan,
             },
-            Self::ClaudeBashFirst { bash_mcp_name } => {
-                McpOrchestratorContract::ClaudeBashFirst { bash_mcp_name }
+            Self::ClaudeBashFirst {
+                bash_mcp_name,
+                file_tools,
+            } => McpOrchestratorContract::ClaudeBashFirst {
+                bash_mcp_name,
+                file_tools: *file_tools,
+            },
+            Self::ClaudeCodeRepl { mcp_name } => {
+                McpOrchestratorContract::ClaudeCodeRepl { mcp_name }
             }
             Self::OpenCodeExecute {
                 mcp_name,

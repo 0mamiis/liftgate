@@ -121,7 +121,8 @@ pub struct SessionMcpSummary {
     /// Detected harness tool profile (`"codex"`, `"claude-code"`, `"opencode"`, `"omp"`, `"generic"`).
     #[serde(default)]
     pub harness_profile: String,
-    /// Active orchestration mode (`"codex_exec"`, `"claude_bash_first"`, `"opencode_execute_full"`, `"omp_eval"`, `"direct"`).
+    /// Active orchestration mode (`"codex_exec"`, `"claude_repl"`, `"claude_bash_first"`,
+    /// `"opencode_execute_full"`, `"opencode_execute"`, `"omp_eval"`, `"direct"`).
     #[serde(default)]
     pub orchestrator_mode: String,
     /// `true` when all eligible caller tools fit in 1:1 Direct Eager passthrough (`0` namespace hubs).
@@ -1399,6 +1400,10 @@ pub struct ContextCaptureRecord {
     /// Bounded error preview; present only when the turn failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Errored or preflight-rejected tool calls kept with a turn that otherwise completed;
+    /// such turns are saved like failures while full capture is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_error_count: Option<usize>,
 }
 
 /// Why the gateway changed a piece of harness context before forwarding it upstream.

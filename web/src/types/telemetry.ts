@@ -831,6 +831,8 @@ export interface ContextCaptureRecord {
   rewrite_count?: number;
   /** Bounded error preview; present only when the turn failed. */
   error?: string | null;
+  /** Errored or preflight-rejected tool calls a completed turn carried; absent when none. */
+  tool_error_count?: number | null;
 }
 
 export type ContextRewriteKind =
