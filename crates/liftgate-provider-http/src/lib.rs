@@ -722,6 +722,7 @@ mod tests {
                     "level": {"type": "integer", "enum": [1, 2]},
                     "mode": {"const": "fast"},
                     "kind": {"type": ["string", "null"], "enum": ["a", "b", null]},
+                    "count": {"type": ["integer", "null"], "enum": ["1", "2"]},
                     "untyped": {"enum": [true, "x"]}
                 }
             }),
@@ -740,6 +741,7 @@ mod tests {
         assert_eq!(props["kind"]["enum"], json!(["a", "b"]));
         assert_eq!(props["kind"]["type"], "string");
         assert_eq!(props["kind"]["nullable"], true);
+        assert_eq!(props["count"], json!({"type": "integer", "nullable": true}));
         assert!(props["untyped"].get("enum").is_none());
     }
 

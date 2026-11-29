@@ -712,6 +712,13 @@ fn first_message_anchor(
     Some(format!("first:{}", format_conversation_hash_hex(&digest)))
 }
 
+/// Whether the driver can send its hosted web search tool alongside function declarations.
+/// The Gemini codec only sends `googleSearch` when the turn has no function tools, because
+/// mixing them needs server-side tool invocation parts replayed with their thought signatures.
+const fn native_search_coexists_with_function_tools(driver: ProviderDriverKind) -> bool {
+    !matches!(driver, ProviderDriverKind::GoogleGemini)
+}
+
 /// Tells the model about web tools the gateway switched on for a harness that declares none
 /// (Oh My Pi, OpenCode): without it, Code Mode harnesses fetch through `eval`/shell or answer
 /// from memory. Only advertises tools actually mounted on the session wire.
@@ -1315,9 +1322,12 @@ async fn execute_stateless_http_turn(
     };
 
     // The harness asked for hosted web search but this provider has none (e.g. a custom
-    // Anthropic- or OpenAI-compatible endpoint): offer a gateway-hosted search tool instead.
-    let gateway_search =
-        req.enable_native_web_search && !resolved.capabilities.supports_native_web_search;
+    // Anthropic- or OpenAI-compatible endpoint), or cannot combine it with this turn's function
+    // tools: offer a gateway-hosted search tool instead.
+    let native_search_usable = resolved.capabilities.supports_native_web_search
+        && (wire_tools.is_empty()
+            || native_search_coexists_with_function_tools(resolved.profile.driver));
+    let gateway_search = req.enable_native_web_search && !native_search_usable;
     let mut wire_tools = wire_tools;
     if gateway_search {
         wire_tools.push(NativeWireTool {
@@ -1474,8 +1484,7 @@ async fn execute_stateless_http_turn(
                 system_blocks: sys_blocks.clone(),
                 messages: working_messages.clone(),
                 tools: wire_tools.clone(),
-                enable_native_web_search: req.enable_native_web_search
-                    && resolved.capabilities.supports_native_web_search,
+                enable_native_web_search: req.enable_native_web_search && native_search_usable,
                 thought_signatures: step_thought_signatures,
                 prompt_cache_key: prompt_cache_key.clone(),
                 align_cache_breakpoints: matches!(

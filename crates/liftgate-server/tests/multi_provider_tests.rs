@@ -1420,6 +1420,88 @@ async fn gemini_anthropic_ingress_preserves_thought_signature_across_toolu_id_re
 }
 
 #[tokio::test]
+async fn gemini_web_search_with_function_tools_uses_gateway_search_tool() {
+    let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gem_addr = gem_listener.local_addr().unwrap();
+    let seen_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_reqs);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = gem_listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let req_json = read_raw_http_body(&mut sock).await;
+                seen.lock().unwrap().push(req_json);
+                let sse = concat!(
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
+                    "{\"text\":\"ok\"}",
+                    "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1,\"totalTokenCount\":11}}\n\n"
+                );
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(sse.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = ProviderRegistryConfig::default();
+    let mut gem =
+        ProviderProfileConfig::builtin(ProviderId::gemini(), ProviderDriverKind::GoogleGemini);
+    gem.endpoint = Some(format!("http://{gem_addr}"));
+    gem.auth = ApiKeySource::None;
+    gem.force_direct_proxy = true;
+    cfg.upsert(gem);
+    let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
+    let (router, _) = build_test_router(registry, None);
+
+    let send = |tools: Value| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/p/gemini/v1/responses")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": "gemini-3-flash-preview",
+                                "stream": false,
+                                "input": "Search the web for the latest release",
+                                "tools": tools,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    };
+
+    // Function tools + hosted web search: Gemini cannot take `googleSearch` next to function
+    // declarations here, so the gateway search tool is declared instead.
+    send(json!([
+        {"type": "function", "name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        {"type": "web_search"}
+    ]))
+    .await;
+    // Hosted web search alone keeps Gemini's native `googleSearch`.
+    send(json!([{"type": "web_search"}])).await;
+
+    let reqs = seen_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let with_fns = reqs[0]["tools"].to_string();
+    assert!(with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+    assert!(with_fns.contains("\"read_file\""), "{with_fns}");
+    assert!(!with_fns.contains("googleSearch"), "{with_fns}");
+    assert_eq!(reqs[1]["tools"], json!([{"googleSearch": {}}]));
+}
+
+#[tokio::test]
 async fn anthropic_extended_thinking_preserves_signed_blocks_across_continuations() {
     let anth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let anth_addr = anth_listener.local_addr().unwrap();

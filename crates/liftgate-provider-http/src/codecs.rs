@@ -1630,10 +1630,17 @@ async fn decode_anthropic_sse(
 /// members as `nullable`), turn a string `const` into a one-member enum, and drop the rest
 /// (`enum: [true]`, numeric enums) so the declaration is not rejected with `400`.
 fn gemini_enum_values(v: &Value, declared_type: Option<&Value>) -> Option<(Vec<Value>, bool)> {
-    if declared_type
-        .and_then(Value::as_str)
-        .is_some_and(|t| t != "string")
-    {
+    // `type` may be a JSON Schema union such as `["integer", "null"]`; Gemini keeps its first
+    // non-null member (see the `type` arm of `sanitize_gemini_schema`).
+    let primary_type = match declared_type {
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null"),
+        Some(t) => t.as_str(),
+        None => None,
+    };
+    if primary_type.is_some_and(|t| t != "string") {
         return None;
     }
     let members: Vec<&Value> = match v {
