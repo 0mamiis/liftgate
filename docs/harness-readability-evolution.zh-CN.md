@@ -318,14 +318,14 @@ text(authSrc.output + "\n---\n" + retryRefs.output.slice(0, 1200));
 
 ![Liftgate 网关四步协议优化动画：流式相位切分、V8 预检自愈、终态封包与双前缀哈希命中](assets/harness-readability/07-gateway-optimizations.gif)
 
-### 6.1 语法感知的 `90ms` 空闲窗口流式相位合成（`turn_runner.rs` & `routes.rs`）
+### 6.1 只在真实边界合成流式相位（`turn_runner.rs` & `routes.rs`）
 
-上游 ACP 协议中的普通文本块没有任何 `commentary` 或 `final_answer` 标记。如果等工具调用到达时才把前序文本一次性发给 CLI，用户在模型思考和生成句子期间看到的将是空白卡顿；如果一收到标点就盲目切分，又会把 Markdown 代码块里的 `.` 切碎。
+上游 ACP 协议中的普通文本块没有任何 `commentary` 或 `final_answer` 标记，网关必须自己判断一段文本是工具调用前的进展说明，还是最终回答。
 
-`crates/liftgate-server/src/turn_runner.rs:1469` 与 `crates/liftgate-server/src/routes.rs:975` 实现了一个语法感知的流式状态机：
+`crates/liftgate-server/src/turn_runner.rs` 与 `crates/liftgate-server/src/routes.rs` 实现了一个流式状态机：
 
-1. **代码块围栏保护（Fence Tracking）**：`ends_at_sentence_boundary` 实时扫描未闭合的 ```` ``` ```` 围栏，处于代码块内部时一律禁止切分；
-2. **句末标点 + `90ms` 空闲死线（`COMMENTARY_IDLE_FLUSH`）**：当缓冲区末尾命中句末标点（`.`、`!`、`?`、`。`、`！`、`？`、`:`、`：`）且后续 `90ms` 内无新文本块到达（或立即遇到了 `tool_call` 事件），状态机立刻闭合当前 `msg_<turn>_c<n>`（标记 `phase: "commentary"`），让终端即时渲染出干净的单句进展；
+1. **文本照常逐块下发**：`output_text.delta` 实时流向 CLI，用户不会看到空白卡顿；
+2. **只在真实边界闭合 `commentary`**：只有当后面确实跟着工具调用、网页搜索/抓取或新的推理步骤时，状态机才闭合当前 `msg_<turn>_c<n>`（标记 `phase: "commentary"`）。早期版本还会在句末标点后空闲 `90ms`（后来是 `450ms`）就提前闭合，但模型在普通回答中途或结尾停顿时，这会把回答误标成 `commentary`，导致 `codex exec` 只打印最后一段、Hermes 重复输出并自动续写（#41），v0.3.4 起已移除这条空闲死线；
 3. **终态自动归位**：当全部工具循环结束、模型输出最终总结时，网关将其封装为 `msg_<turn>`（`phase: "final_answer"`），精准触发 `Codex CLI` 的 `─ Worked for Xs ─` 折叠收束。
 
 ### 6.2 Code Mode V8 沙箱 `0-RTT` 预检自愈（`liftgate-codemode-js`）
@@ -365,4 +365,4 @@ text(authSrc.output + "\n---\n" + retryRefs.output.slice(0, 1200));
 | **`pi` / `omp`（Stage 2 同代路线）** | 零废话主提示词 + 工具参数 `intent` 字段 + **严禁 `todo` 独占回合** | 输入框上方树状脊柱 `TODO` HUD | 内嵌于工具参数 / 卡片头 | **圆角卡片完整展示源码行、输出尾行与毫秒耗时** | 同回合并行搭载 **`~0` 独立 RTT**（单独调用则 `+1 RTT`） | 保留高密度透明工具卡片流 |
 | **新版 `Codex CLI`（Stage 3 & 4，`>= v0.152.0`）** | `## Intermediary updates` 路由至 `commentary` 通道（每 ~30s / 编辑前播报） | **默认禁用 `update_plan`**（由 `encrypted_content` 维持内部记忆） | Responses API `phase: "commentary"` | 聚合为 `Explored` / `Edited` 摘要 | **`0`**（默认不挂载计划工具） | `phase: "final_answer"` 触发 `─ Worked for Xs ─` 分隔 / 折叠 |
 | **`Claude Code`** | 精简前导说明 + 3 步以上强制 `TodoWrite` 状态流转 | `TodoWrite` / `Update Todos` 动态清单 | 同回合 `text` 块 `●` 单句说明 | `⎿` 缩进摘要与内联 Diff 片段 | 并行打包可摊薄；跨结果更新仍需 **`+1 RTT`** | 保留滚动轨迹与最终结论 |
-| **Code Mode 编排（`exec` / `eval` / `lg cx`）** | 单句句末标点 `commentary` + V8 沙箱异步模块编排契约 | 沙箱内 `await tools.update_plan(...)` 本地 IPC 刷新 | 原生或网关 `90ms` 合成 `phase: "commentary"` | 单一 `Ran JS` / `Eval` 聚合编排 + `store()` 隔离大输出 | **`~0 RTT`（沙箱进程内异步调用，支持先读结果再原地打勾）** | `─ Worked for Xs ─` 分隔收束 + `SessionPool` 双哈希热复用 |
+| **Code Mode 编排（`exec` / `eval` / `lg cx`）** | 单句句末标点 `commentary` + V8 沙箱异步模块编排契约 | 沙箱内 `await tools.update_plan(...)` 本地 IPC 刷新 | 原生或网关在工具调用前合成 `phase: "commentary"` | 单一 `Ran JS` / `Eval` 聚合编排 + `store()` 隔离大输出 | **`~0 RTT`（沙箱进程内异步调用，支持先读结果再原地打勾）** | `─ Worked for Xs ─` 分隔收束 + `SessionPool` 双哈希热复用 |
