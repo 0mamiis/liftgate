@@ -89,6 +89,9 @@ pub enum TurnEvent {
         call_id: String,
         status: String,
         query: Option<String>,
+        /// The provider reported the search after the answer text, so it must not close the
+        /// answer as commentary.
+        retrospective: bool,
     },
     WebFetchStart {
         call_id: String,
@@ -2777,6 +2780,7 @@ async fn forward_acp_update(
                         call_id: tool_call_id,
                         status: normalized_status,
                         query,
+                        retrospective: false,
                     },
                     cancel,
                 )
@@ -2902,6 +2906,7 @@ async fn forward_acp_update(
                         call_id: tool_call_id,
                         status: normalized_status,
                         query: merged_query,
+                        retrospective: false,
                     },
                     cancel,
                 )

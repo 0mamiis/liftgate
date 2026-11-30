@@ -1193,6 +1193,7 @@ async fn collect_openai_response(
                 call_id,
                 status,
                 query,
+                ..
             } => {
                 if opts.emit_web_search_items {
                     let item_status = match status.as_str() {
@@ -1570,7 +1571,39 @@ fn stream_openai_responses(
                     call_id,
                     status,
                     query,
+                    retrospective,
                 } => {
+                    if retrospective {
+                        // Reported after the answer text: the answer is the turn's last
+                        // message, so close it with the terminal phase (and its citations)
+                        // before the search item instead of as commentary.
+                        if !opts.emit_web_search_items {
+                            continue;
+                        }
+                        used_web_grounding = true;
+                        let phase = if emitted_client_tool_item {
+                            "commentary"
+                        } else {
+                            "final_answer"
+                        };
+                        close_active_reasoning(
+                            &sse_tx,
+                            &mut seq,
+                            &mut active_reasoning,
+                            opts.include_encrypted_reasoning,
+                            &mut finalized_items,
+                        )
+                        .await;
+                        close_active_message(
+                            &sse_tx,
+                            &mut seq,
+                            &mut active_message,
+                            used_web_grounding,
+                            Some(phase),
+                            &mut finalized_items,
+                        )
+                        .await;
+                    }
                     close_active_reasoning(
                         &sse_tx,
                         &mut seq,
@@ -3180,6 +3213,7 @@ async fn collect_anthropic_messages(
                 call_id,
                 status,
                 query,
+                ..
             } => {
                 if opts.emit_web_search {
                     match seen_searches.entry(call_id.clone()) {
@@ -3562,6 +3596,7 @@ fn stream_anthropic_messages(
                     call_id,
                     status,
                     query,
+                    ..
                 } => {
                     if opts.emit_web_search {
                         let srv_id = ensure_srvtoolu_id(&call_id);

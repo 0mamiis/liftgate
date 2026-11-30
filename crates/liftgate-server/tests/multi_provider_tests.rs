@@ -1867,6 +1867,53 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
         reqs[1]["tools"],
         json!([{"googleSearch": {}}, {"urlContext":{}}])
     );
+    drop(reqs);
+
+    // Streaming: Gemini reports the grounding search after the answer text, which must stay
+    // the turn's single `final_answer` (#41) with the search item after it.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/gemini/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "codex-tui")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-3-flash-preview",
+                        "stream": true,
+                        "input": "Search the web for the latest release",
+                        "tools": [{"type": "web_search"}],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let sse = String::from_utf8_lossy(&raw);
+    assert!(!sse.contains("\"phase\":\"commentary\""), "{sse}");
+    let completed: Value = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|v| v["type"] == "response.completed")
+        .unwrap_or(Value::Null);
+    let output = completed["response"]["output"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let kinds: Vec<&str> = output.iter().filter_map(|i| i["type"].as_str()).collect();
+    assert_eq!(kinds, ["message", "web_search_call"], "{completed}");
+    assert_eq!(output[0]["phase"], "final_answer", "{completed}");
+    assert_eq!(output[0]["content"][0]["text"], "ok", "{completed}");
+    assert_eq!(
+        output[1]["action"]["query"], "latest release",
+        "{completed}"
+    );
 }
 
 #[tokio::test]

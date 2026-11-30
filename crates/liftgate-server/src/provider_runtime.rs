@@ -1765,15 +1765,15 @@ async fn execute_stateless_http_turn(
                                 NativeStreamEvent::HostedFetchResult { url, content } => {
                                     let fetch = HostedWebActivity::Fetch { id: String::new(), url, pattern: None };
                                     record_hosted_web_activity(
-                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, fetch, Some(content),
+                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, fetch, Some(content), false,
                                     ).await;
                                 }
                                 NativeStreamEvent::HostedWeb(action) => {
                                     record_hosted_web_activity(
-                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, action, None,
+                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, action, None, false,
                                     ).await;
                                 }
-                                NativeStreamEvent::WebSearch { query } => {
+                                NativeStreamEvent::WebSearch { query, retrospective } => {
                                     record_hosted_web_activity(
                                         &task_guard,
                                         &events_tx,
@@ -1784,6 +1784,7 @@ async fn execute_stateless_http_turn(
                                             query: (!query.is_empty()).then_some(query),
                                         },
                                         None,
+                                        retrospective,
                                     )
                                     .await;
                                 }
@@ -3003,6 +3004,7 @@ fn execute_stateful_dialect_turn(
                                         &mut hosted_web_seq,
                                         activity,
                                         None,
+                                        false,
                                     )
                                     .await;
                                 }
@@ -3257,6 +3259,7 @@ async fn record_hosted_web_activity(
     hosted_web_seq: &mut u64,
     activity: HostedWebActivity,
     provider_result: Option<Value>,
+    retrospective: bool,
 ) {
     *hosted_web_seq = hosted_web_seq.saturating_add(1);
     let seq = *hosted_web_seq;
@@ -3273,6 +3276,7 @@ async fn record_hosted_web_activity(
                     call_id: call_id.clone(),
                     status: "completed".to_owned(),
                     query: query.clone(),
+                    retrospective,
                 })
                 .await;
             let q = query.unwrap_or_default();

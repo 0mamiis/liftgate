@@ -95,6 +95,9 @@ pub enum NativeStreamEvent {
     },
     WebSearch {
         query: String,
+        /// Reported after the answer text (Gemini `groundingMetadata`), so the answer stays
+        /// the turn's final message instead of closing as commentary before the search.
+        retrospective: bool,
     },
     Usage(AcpUsage),
     Completed {
@@ -1579,7 +1582,12 @@ async fn decode_anthropic_sse(
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+                            let _ = tx
+                                .send(Ok(NativeStreamEvent::WebSearch {
+                                    query,
+                                    retrospective: false,
+                                }))
+                                .await;
                         } else if let Some(url) = input.get("url").and_then(Value::as_str) {
                             if fetch_urls.len() >= MAX_PENDING {
                                 return Err(PlatformApiError::Protocol {
@@ -2213,7 +2221,10 @@ async fn decode_gemini_sse(
                             })
                             .unwrap_or_default();
                         let _ = tx
-                            .send(Ok(NativeStreamEvent::WebSearch { query: queries }))
+                            .send(Ok(NativeStreamEvent::WebSearch {
+                                query: queries,
+                                retrospective: false,
+                            }))
                             .await;
                     }
                     if let Some(fc) = part.get("functionCall") {
@@ -2309,7 +2320,12 @@ async fn decode_gemini_sse(
         });
     };
     if !saw_search_invocation && let Some(query) = grounding_queries {
-        let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+        let _ = tx
+            .send(Ok(NativeStreamEvent::WebSearch {
+                query,
+                retrospective: true,
+            }))
+            .await;
     }
 
     if let Some(u) = latest_usage {
