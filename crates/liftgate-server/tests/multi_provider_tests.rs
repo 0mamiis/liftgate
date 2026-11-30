@@ -1777,7 +1777,7 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
                 if summarize {
                     // Answer text first; grounding and URL Context metadata arrive afterwards
                     // in a final chunk without text.
-                    let text = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"The page says hello."}]}}]});
+                    let text = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"The page says [hello](https://example.com/)."}]}}]});
                     let meta = json!({"candidates":[{"content":{"role":"model","parts":[]},
                         "groundingMetadata":{"webSearchQueries":["example page"]},
                         "urlContextMetadata":{"urlMetadata":[{"retrievedUrl":"https://example.com/","urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"}]},
@@ -1912,6 +1912,11 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
             let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let sse = String::from_utf8_lossy(&raw).into_owned();
             assert!(!sse.contains("\"phase\":\"commentary\""), "{sse}");
+            assert_eq!(
+                sse.contains("response.output_text.annotation.added"),
+                input.starts_with("Summarize"),
+                "{sse}"
+            );
             sse.lines()
                 .filter_map(|line| line.strip_prefix("data: "))
                 .filter_map(|data| serde_json::from_str::<Value>(data).ok())
@@ -1926,7 +1931,7 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
         (&searched, "ok", vec!["search"]),
         (
             &summarized,
-            "The page says hello.",
+            "The page says [hello](https://example.com/).",
             vec!["search", "open_page"],
         ),
     ] {
@@ -1943,6 +1948,9 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
         assert_eq!(kinds, actions, "{output}");
     }
     assert_eq!(summarized[2]["action"]["url"], "https://example.com/");
+    let citation = &summarized[0]["content"][0]["annotations"][0];
+    assert_eq!(citation["type"], "url_citation", "{summarized}");
+    assert_eq!(citation["url"], "https://example.com/", "{summarized}");
 }
 
 #[tokio::test]

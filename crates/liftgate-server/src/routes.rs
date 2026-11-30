@@ -1548,6 +1548,9 @@ fn stream_openai_responses(
                 }
                 TurnEvent::ThoughtSignature(_) | TurnEvent::RedactedThinking(_) => {}
                 TurnEvent::AnswerComplete => {
+                    // Web items about this answer follow, so cite its links as the
+                    // non-streaming response does.
+                    used_web_grounding |= opts.emit_web_search_items || opts.emit_web_fetch_items;
                     close_active_reasoning(
                         &sse_tx,
                         &mut seq,
