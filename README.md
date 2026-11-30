@@ -50,6 +50,9 @@ everything else plays in real time.
   <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="Running lg opens the command center menu; lg m -i filters and picks the default model, lg provider lists providers and their readiness, and lg st shows gateway health, the session pool and token metrics.">
 </p>
 
+<details>
+<summary>More clips: Codex CLI, Claude Code, OpenCode and Oh My Pi sessions, and <code>lg top</code></summary>
+
 One command starts each harness on the gateway. Credentials, the provider
 route and the live model catalog exist only inside the launched session, and
 your global configs stay untouched when it exits.
@@ -72,6 +75,8 @@ turns with their cache hit rate, a per-turn inspector, and the model catalog.
   <img src="assets/readme/demo/lg-top.gif" width="100%" alt="lg top lists turns from Codex, Claude Code, OpenCode and Oh My Pi with hit rate, tokens and latency, opens a turn inspector, and switches to the models tab.">
 </p>
 
+</details>
+
 ### Web dashboard: context and traces
 
 The dashboard at `http://127.0.0.1:8787/` (`lg ui`) shows what each harness
@@ -85,6 +90,9 @@ mix and tool calls.
 <p align="center">
   <img src="assets/readme/demo/web-overview.gif" width="100%" alt="The Overview view shows running turns from four harnesses, the per-turn cache hit-rate chart and tool pulse, harness filter chips, and a turn detail sheet.">
 </p>
+
+<details>
+<summary>More clips: Full context trace, Tool calls, Cache and usage</summary>
 
 **Full context.** Each captured turn traces the context through three stages:
 the raw harness input, Liftgate's provider-specific optimization, and the
@@ -113,6 +121,8 @@ Usage and cost break down by day, model and provider.
 <p align="center">
   <img src="assets/readme/demo/web-cache-usage.gif" width="100%" alt="The Cache view filters low-hit records by cause and opens one with its routing and context composition; the Usage view shows daily cost, tokens and cache hits, the token mix, and per-provider and per-model totals.">
 </p>
+
+</details>
 
 ## Works with
 

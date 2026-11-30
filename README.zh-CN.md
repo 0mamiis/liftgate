@@ -36,6 +36,9 @@ Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智�
   <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="运行 lg 打开快捷控制中心；lg m -i 筛选并选择默认模型，lg provider 列出各 Provider 及其就绪状态，lg st 显示网关健康状态、会话池与 Token 统计。">
 </p>
 
+<details>
+<summary>更多片段：Codex CLI、Claude Code、OpenCode 与 Oh My Pi 会话，以及 <code>lg top</code></summary>
+
 一条命令即可让 Harness 经网关启动。网关凭据、Provider 路由与实时模型目录只作用于本次启动的会话，退出后全局配置保持原样。
 
 <table>
@@ -55,6 +58,8 @@ Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智�
   <img src="assets/readme/demo/lg-top.gif" width="100%" alt="lg top 列出来自 Codex、Claude Code、OpenCode 与 Oh My Pi 的轮次，显示命中率、Token 与延迟，打开单轮详情，并切换到模型页。">
 </p>
 
+</details>
+
 ### Web 监控面板：上下文与链路追踪
 
 监控面板位于 `http://127.0.0.1:8787/`（`lg ui`），展示每个 Harness 发送了什么、Liftgate 改了什么、最终发给 Provider 的又是什么。
@@ -64,6 +69,9 @@ Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智�
 <p align="center">
   <img src="assets/readme/demo/web-overview.zh-CN.gif" width="100%" alt="总览页：四个 Harness 的执行中轮次、逐轮缓存命中率图与工具脉搏、Harness 筛选，以及单轮详情面板。">
 </p>
+
+<details>
+<summary>更多片段：完整上下文追踪、工具调用、缓存与用量</summary>
 
 **完整上下文**：每条捕获的轮次都按三段展示上下文的流转：Harness 原始输入、Liftgate 面向 Provider 的优化、最终发往上游的请求。时间线列出每条消息与工具往返，请求结构显示 Token 花在哪里，**lg 改写**则把 Liftgate 做的每处改动（例如精简后的系统提示词）与原文逐项对比。
 
@@ -82,6 +90,8 @@ Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智�
 <p align="center">
   <img src="assets/readme/demo/web-cache-usage.zh-CN.gif" width="100%" alt="缓存页按原因筛选低命中记录，并打开一条查看其路由与上下文构成；用量页展示每日费用、Token 与缓存命中、Token 构成，以及按 Provider 和模型的汇总。">
 </p>
+
+</details>
 
 ## 支持的客户端
 
