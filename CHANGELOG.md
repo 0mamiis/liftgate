@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-01
+
+### Added
+- **Media retention** (on by default): harnesses resend every screenshot of a conversation on each turn, so long sessions with images kept growing until the gateway answered `413 Payload Too Large` or the model's context overflowed. The gateway now forwards only the 10 most recent images of a conversation and replaces each older one with a one-line note. Only the outbound copy changes: messages, roles, tool calls and tool-result ids keep their order, and session prefix hashes and stored `previous_response_id` history use the full request, so warm sessions keep matching. It applies to every provider (`agy`, native HTTP APIs, `codex app-server`, `grok`). Turn it off with the new **Media retention** switch in the dashboard's context optimization panel, `lg provider opt --media-retention false`, or `passthrough`. The new `liftgate-media-retention` crate classifies media parts with an exhaustive match, so future media kinds (audio, documents) are covered once they are added. Saved policies keep their mode: a saved `passthrough` policy keeps retention off.
+
+### Changed
+- The default HTTP request body limit is now `64 MiB` (was `32 MiB`), and the ACP line limit `96 MiB` (was `48 MiB`). A daemon running the old defaults picks up the new ones on restart or upgrade; limits set explicitly with `--max-body-bytes` / `--max-line-bytes` are kept. Reverse proxies in front of a remote gateway should allow `64m` bodies.
+
 ## [0.3.5] - 2026-11-30
 
 ### Fixed

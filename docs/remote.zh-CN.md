@@ -390,6 +390,6 @@ opencode
 - **`lg remote` / `--remote` 目前仅支持明文 `http://<host>:<port>`**：`lg` 内置的控制面客户端使用无 TLS 依赖的裸 TCP HTTP/1.1（支持 IPv4、带方括号的 IPv6 如 `[fd00::1]:8787` 以及 Tailscale/DNS 域名，不支持 `https://` 或自定义 URL 子路径），适合在 Tailscale、WireGuard、SSH 本地端口转发（`ssh -L 8787:127.0.0.1:8787 user@host`）或受信任内网中使用。
 - **挂公网 HTTPS 反向代理（Nginx / Caddy / Cloudflare Tunnel）**：若在远端网关前加了 TLS 反向代理，请直接采用上方**方案 B（纯手动配置）**，将各客户端的 `base_url` / `baseUrl` / `baseURL` 指向 `https://你的域名/v1`（Claude Code 的 `ANTHROPIC_BASE_URL` 指向 `https://你的域名`），并在反代侧确保：
   - 关闭流式响应缓冲（如 Nginx `proxy_buffering off;`）
-  - 放宽请求体大小上限至 `>= 32 MiB`（`client_max_body_size 32m;`）
+  - 放宽请求体大小上限至 `>= 64 MiB`（`client_max_body_size 64m;`）
   - 将上游读写超时调至 `>= 1800s`（`proxy_read_timeout 1800s;`）
 - **手动配置的模型目录刷新**：`lg cx` / `lg omp` / `lg cc` / `lg oc` 每次启动都会向远端拉取最新模型列表，而手动导出的 `agy-models.json`、`models.yml`、`opencode.json` 是静态快照；当远端 `agy` 更新增加新模型后，重新执行一次 `curl /v1/codex-models`（或 `lg config --global`）即可同步。

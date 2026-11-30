@@ -11,6 +11,7 @@ default = []
 test-support = ["liftgate-types/test-support", "liftgate-tool-virtualizer/test-support"]
 
 [dependencies]
+liftgate-media-retention = { workspace = true }
 liftgate-provider-http = { workspace = true }
 liftgate-provider-quota = { workspace = true }
 liftgate-provider-registry = { workspace = true }

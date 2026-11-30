@@ -477,6 +477,15 @@ pub async fn stop_daemon(state_paths: &StatePaths) -> Result<StopOutcome, CliErr
 
 pub fn serve_args_from_daemon_state(old: &DaemonState) -> ServeArgs {
     let defaults = ServeArgs::default();
+    // A daemon started with the previous built-in limits picks up the new defaults on restart
+    // or upgrade; limits a user chose explicitly are kept.
+    let legacy_limits = old.max_body_bytes == liftgate_types::config::LEGACY_DEFAULT_MAX_BODY_BYTES
+        && old.max_line_bytes == liftgate_types::config::LEGACY_DEFAULT_MAX_LINE_BYTES;
+    let (max_line_bytes, max_body_bytes) = if legacy_limits {
+        (defaults.max_line_bytes, defaults.max_body_bytes)
+    } else {
+        (old.max_line_bytes, old.max_body_bytes)
+    };
     ServeArgs {
         listen: old.listen,
         ui_listen: old.ui_listen,
@@ -504,8 +513,8 @@ pub fn serve_args_from_daemon_state(old: &DaemonState) -> ServeArgs {
         capture_full_context: Some(old.capture_full_context),
         max_context_captures: Some(old.max_context_captures.get()),
         max_context_capture_mib: Some(old.max_context_capture_mib.get()),
-        max_line_bytes: old.max_line_bytes,
-        max_body_bytes: old.max_body_bytes,
+        max_line_bytes,
+        max_body_bytes,
         channel_capacity: old.channel_capacity,
         max_idle_sessions: old.max_idle_sessions,
         max_stored_responses: old.max_stored_responses,
@@ -2695,6 +2704,23 @@ mod tests {
         assert_eq!(restored.max_context_captures, Some(40));
         assert_eq!(restored.max_context_capture_mib, Some(2048));
         assert_eq!(restored.max_line_bytes, 67_108_864);
+        assert_eq!(
+            restored.max_body_bytes, 33_554_432,
+            "explicit limits are kept"
+        );
+
+        let mut legacy = daemon.clone();
+        legacy.max_line_bytes = liftgate_types::config::LEGACY_DEFAULT_MAX_LINE_BYTES;
+        legacy.max_body_bytes = liftgate_types::config::LEGACY_DEFAULT_MAX_BODY_BYTES;
+        let upgraded = serve_args_from_daemon_state(&legacy);
+        assert_eq!(
+            upgraded.max_body_bytes,
+            liftgate_types::config::DEFAULT_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            upgraded.max_line_bytes,
+            liftgate_types::config::DEFAULT_MAX_LINE_BYTES
+        );
         assert_eq!(restored.max_idle_sessions, 32);
         assert_eq!(restored.turn_timeout_secs, 3600);
     }

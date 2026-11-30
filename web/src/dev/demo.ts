@@ -1443,6 +1443,7 @@ export function createDemoClient(): GatewayClient {
     code_mode_enhancements: true,
     strip_billing_noise: true,
     spill_truncation: null as boolean | null,
+    media_retention: true as boolean,
   };
   let optMode: "optimized" | "passthrough" | "custom" = "optimized";
   let closed = new Set<string>();
@@ -2224,10 +2225,16 @@ export function createDemoClient(): GatewayClient {
     },
     setOptimizationPolicy(update) {
       if ("policy" in update) {
-        optPolicy = { ...update.policy, spill_truncation: update.policy.spill_truncation ?? null };
+        optPolicy = {
+          ...update.policy,
+          spill_truncation: update.policy.spill_truncation ?? null,
+          media_retention: update.policy.media_retention ?? true,
+        };
         const p = optPolicy;
-        const all = p.prompt_distillation && p.tool_virtualization && p.code_mode_enhancements && p.strip_billing_noise;
-        const none = !p.prompt_distillation && !p.tool_virtualization && !p.code_mode_enhancements && !p.strip_billing_noise;
+        const all =
+          p.prompt_distillation && p.tool_virtualization && p.code_mode_enhancements && p.strip_billing_noise && p.media_retention !== false;
+        const none =
+          !p.prompt_distillation && !p.tool_virtualization && !p.code_mode_enhancements && !p.strip_billing_noise && !p.media_retention;
         optMode =
           all && (p.spill_truncation ?? null) === null
             ? "optimized"
@@ -2242,6 +2249,7 @@ export function createDemoClient(): GatewayClient {
           code_mode_enhancements: false,
           strip_billing_noise: false,
           spill_truncation: false,
+          media_retention: false,
         };
       } else {
         optMode = "optimized";
@@ -2251,6 +2259,7 @@ export function createDemoClient(): GatewayClient {
           code_mode_enhancements: true,
           strip_billing_noise: true,
           spill_truncation: null,
+          media_retention: true,
         };
       }
       return wait({ ok: true, optimization_mode: optMode, optimization_policy: { ...optPolicy } });

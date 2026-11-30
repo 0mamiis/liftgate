@@ -1032,7 +1032,8 @@ async fn set_optimization(
         || args.tool_virtualization.is_some()
         || args.code_mode.is_some()
         || args.strip_billing.is_some()
-        || args.spill.is_some();
+        || args.spill.is_some()
+        || args.media_retention.is_some();
     if args.mode.is_none() && !has_granular {
         return Ok(ProviderOptReport {
             updated: false,
@@ -1064,6 +1065,9 @@ async fn set_optimization(
     }
     if let Some(v) = args.spill {
         policy.spill_truncation = Some(v);
+    }
+    if let Some(v) = args.media_retention {
+        policy.media_retention = v;
     }
 
     let sync = if let GatewayLink::Remote(client) = link {

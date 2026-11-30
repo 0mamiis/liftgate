@@ -624,18 +624,62 @@ const fn default_true() -> bool {
 
 /// Fine-grained optimization switches governing prompt distillation, tool virtualization, and Code Mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawOptimizationPolicy")]
 pub struct OptimizationPolicy {
-    #[serde(default = "default_true")]
     pub prompt_distillation: bool,
-    #[serde(default = "default_true")]
     pub tool_virtualization: bool,
-    #[serde(default = "default_true")]
     pub code_mode_enhancements: bool,
-    #[serde(default = "default_true")]
     pub strip_billing_noise: bool,
     /// `None` = follow `ProviderCapabilities` (`Some` on `agy acp`, `None` on native Platform APIs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub spill_truncation: Option<bool>,
+    /// Forward only the most recent images (and other media) of a conversation; older ones are
+    /// replaced by a short text note in the outbound copy.
+    pub media_retention: bool,
+}
+
+/// Wire form of [`OptimizationPolicy`]: every switch is optional so older files and clients load.
+#[derive(Deserialize)]
+struct RawOptimizationPolicy {
+    #[serde(default = "default_true")]
+    prompt_distillation: bool,
+    #[serde(default = "default_true")]
+    tool_virtualization: bool,
+    #[serde(default = "default_true")]
+    code_mode_enhancements: bool,
+    #[serde(default = "default_true")]
+    strip_billing_noise: bool,
+    #[serde(default)]
+    spill_truncation: Option<bool>,
+    #[serde(default)]
+    media_retention: Option<bool>,
+}
+
+impl From<RawOptimizationPolicy> for OptimizationPolicy {
+    fn from(raw: RawOptimizationPolicy) -> Self {
+        let RawOptimizationPolicy {
+            prompt_distillation,
+            tool_virtualization,
+            code_mode_enhancements,
+            strip_billing_noise,
+            spill_truncation,
+            media_retention,
+        } = raw;
+        // A policy saved before `media_retention` existed keeps its mode: a passthrough policy
+        // stays passthrough, every other one gets the new default (on).
+        let legacy_passthrough = !prompt_distillation
+            && !tool_virtualization
+            && !code_mode_enhancements
+            && !strip_billing_noise;
+        Self {
+            prompt_distillation,
+            tool_virtualization,
+            code_mode_enhancements,
+            strip_billing_noise,
+            spill_truncation,
+            media_retention: media_retention.unwrap_or(!legacy_passthrough),
+        }
+    }
 }
 
 impl Default for OptimizationPolicy {
@@ -653,6 +697,7 @@ impl OptimizationPolicy {
             code_mode_enhancements: true,
             strip_billing_noise: true,
             spill_truncation: None,
+            media_retention: true,
         }
     }
 
@@ -664,6 +709,7 @@ impl OptimizationPolicy {
             code_mode_enhancements: false,
             strip_billing_noise: false,
             spill_truncation: Some(false),
+            media_retention: false,
         }
     }
 
@@ -691,6 +737,7 @@ impl OptimizationPolicy {
             && self.code_mode_enhancements
             && self.strip_billing_noise
             && self.spill_truncation.is_none()
+            && self.media_retention
         {
             OptimizationMode::Optimized
         } else if !self.prompt_distillation
@@ -698,6 +745,7 @@ impl OptimizationPolicy {
             && !self.code_mode_enhancements
             && !self.strip_billing_noise
             && matches!(self.spill_truncation, Some(false) | None)
+            && !self.media_retention
         {
             OptimizationMode::Passthrough
         } else {
@@ -2156,6 +2204,24 @@ fn collapse_underscore_runs(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_retention_defaults_keep_the_saved_mode() {
+        let legacy_opt: OptimizationPolicy = serde_json::from_str("{}").unwrap();
+        assert!(legacy_opt.media_retention);
+        assert_eq!(legacy_opt.mode(), OptimizationMode::Optimized);
+        let legacy_pass: OptimizationPolicy = serde_json::from_str(
+            r#"{"prompt_distillation":false,"tool_virtualization":false,"code_mode_enhancements":false,"strip_billing_noise":false,"spill_truncation":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy_pass.media_retention);
+        assert_eq!(legacy_pass.mode(), OptimizationMode::Passthrough);
+        let off: OptimizationPolicy = serde_json::from_str(r#"{"media_retention":false}"#).unwrap();
+        assert_eq!(off.mode(), OptimizationMode::Custom);
+        let round: OptimizationPolicy =
+            serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+        assert_eq!(round, off);
+    }
 
     #[test]
     fn codex_exec_bridge_rules_make_code_mode_the_default() {

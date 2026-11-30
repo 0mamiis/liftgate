@@ -2334,6 +2334,14 @@ pub async fn run_provider(state_paths: &StatePaths, args: ProviderArgs) -> Resul
                 on_off(report.policy.strip_billing_noise, "stripped", "kept"),
             );
             ui::kv(
+                "Media",
+                on_off(
+                    report.policy.media_retention,
+                    "only the 10 most recent attachments forwarded",
+                    "every attachment forwarded",
+                ),
+            );
+            ui::kv(
                 "Spill",
                 match report.policy.spill_truncation {
                     None => "per provider limits",

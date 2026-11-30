@@ -427,8 +427,8 @@ Liftgate 直接在 `http://127.0.0.1:8787/` 提供实时监控面板（Release �
 | `--max-idle-sessions` | | `64` |
 | `--max-stored-responses` | | `256` |
 | `--turn-timeout-secs` | 网关单轮请求的总时限，单位为秒 | `1800` |
-| `--max-body-bytes` | | 32 MiB |
-| `--max-line-bytes`（单行 ACP JSON-RPC） | | 48 MiB |
+| `--max-body-bytes` | | 64 MiB |
+| `--max-line-bytes`（单行 ACP JSON-RPC） | | 96 MiB |
 | `--channel-capacity`（每个流） | | `256` |
 
 日志级别由 `RUST_LOG` 控制（默认 `info`）。`liftgate --help` 输出同样的列表。

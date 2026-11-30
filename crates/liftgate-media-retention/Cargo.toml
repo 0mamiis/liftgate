@@ -1,0 +1,14 @@
+[package]
+name = "liftgate-media-retention"
+description = "Outbound multimodal retention for Liftgate: forwards only the most recent images (and future media kinds) of a conversation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-types = { workspace = true }

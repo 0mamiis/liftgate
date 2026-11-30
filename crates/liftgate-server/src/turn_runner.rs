@@ -653,7 +653,10 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     let outbound_harness =
                         detect_harness_by_tools(&checkout.entry().declared_tools)
                             .or(req.detected_harness);
-                    let outbound_delta = req.render_messages_for_outbound(0, outbound_harness);
+                    let outbound_delta = crate::provider_runtime::retain_outbound_media(
+                        req.render_messages_for_outbound(0, outbound_harness),
+                        &optimization,
+                    );
                     let prompt_blocks = build_acp_prompt_plan_with_options(
                         &outbound_delta,
                         &checkout.entry().tool_nonce,
@@ -782,8 +785,10 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     let outbound_harness =
                         detect_harness_by_tools(&checkout.entry().declared_tools)
                             .or(req.detected_harness);
-                    let outbound_delta =
-                        req.render_messages_for_outbound(delta_start, outbound_harness);
+                    let outbound_delta = crate::provider_runtime::retain_outbound_media(
+                        req.render_messages_for_outbound(delta_start, outbound_harness),
+                        &optimization,
+                    );
                     let prompt_blocks = build_acp_prompt_plan_with_options(
                         &outbound_delta,
                         &checkout.entry().tool_nonce,
@@ -864,8 +869,12 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     tools_delta.as_deref(),
                     &mut spill_store,
                 );
+                let retained_delta = crate::provider_runtime::retain_outbound_media(
+                    std::borrow::Cow::Borrowed(delta_slice),
+                    &optimization,
+                );
                 let prompt_blocks = build_acp_prompt_plan_with_options(
-                    delta_slice,
+                    &retained_delta,
                     &checkout.entry().tool_nonce,
                     false,
                     directive.as_deref(),
@@ -1015,7 +1024,10 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
         )
         .with_mcp_handle(mcp_session_handle);
 
-        let outbound_messages = req.render_messages_for_outbound(0, req.detected_harness);
+        let outbound_messages = crate::provider_runtime::retain_outbound_media(
+            req.render_messages_for_outbound(0, req.detected_harness),
+            &optimization,
+        );
         let prompt_blocks = build_acp_prompt_plan_with_options(
             &outbound_messages,
             guard.tool_nonce(),

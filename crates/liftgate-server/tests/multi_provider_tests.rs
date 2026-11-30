@@ -4114,3 +4114,99 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         );
     }
 }
+
+#[tokio::test]
+async fn media_retention_forwards_only_the_latest_ten_images_unless_passthrough() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_bodies);
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_body(&mut s).await;
+            captured_srv.lock().unwrap().push(req);
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"seen\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{sse}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s);
+        }
+    });
+
+    let mut reg_cfg = ProviderRegistryConfig::default();
+    let mut oai =
+        ProviderProfileConfig::builtin(ProviderId::openai(), ProviderDriverKind::OpenAiResponses);
+    oai.endpoint = Some(format!("http://{addr}/v1"));
+    oai.auth = ApiKeySource::None;
+    reg_cfg.upsert(oai);
+    let (router, _) = build_test_router(ProviderRuntimeRegistry::in_memory(reg_cfg, None), None);
+
+    let mut content = Vec::new();
+    for id in 0..13 {
+        content.push(json!({
+            "type": "input_image",
+            "image_url": format!("data:image/png;base64,aW1hZ2Ut{id:02}"),
+        }));
+    }
+    content.push(json!({ "type": "input_text", "text": "Describe the screenshots." }));
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": false,
+        "input": [{ "type": "message", "role": "user", "content": content }],
+    })
+    .to_string();
+
+    for uri in [
+        "/p/openai/v1/responses",
+        "/p/openai@passthrough/v1/responses",
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    }
+
+    let seen = captured_bodies.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let images = |req: &Value| -> Vec<String> {
+        let mut out = Vec::new();
+        for item in req["input"].as_array().into_iter().flatten() {
+            for part in item["content"].as_array().into_iter().flatten() {
+                if part["type"] == "input_image" {
+                    out.push(part["image_url"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        }
+        out
+    };
+    let optimized = images(&seen[0]);
+    assert_eq!(optimized.len(), 10);
+    assert!(
+        optimized[0].ends_with("aW1hZ2Ut03"),
+        "the 3 oldest images are dropped"
+    );
+    assert!(seen[0].to_string().contains("10 most recent attachments"));
+    assert!(seen[0].to_string().contains("Describe the screenshots."));
+    assert_eq!(
+        images(&seen[1]).len(),
+        13,
+        "passthrough forwards every image"
+    );
+}
