@@ -5,7 +5,7 @@
 <h1 align="center">Liftgate</h1>
 
 <p align="center">
-  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>Lift any model into every agent.</em>
+  <strong>Lift</strong>&nbsp;+&nbsp;<strong>gate</strong>way · <em>Turn subscriptions into a safe API, run every model at its best in every harness, and keep improving from full traces.</em>
 </p>
 
 <p align="center">
@@ -23,26 +23,53 @@
 > Liftgate is pre-1.0: flags, endpoints and defaults can change without
 > notice. Bug reports and feedback are welcome.
 
-Liftgate is a local, harness-aware gateway between your coding agents and the
-models behind them. Keep using Codex CLI, Codex App, Claude Code, Claude
-Desktop, OpenCode, Oh My Pi (`omp`), or your own SDK code unchanged: they talk
-standard OpenAI Responses or Anthropic Messages to Liftgate, and Liftgate runs
-each turn on the provider you pick — Google Antigravity through the official
-`agy acp` interface, the OpenAI, Anthropic and Gemini platform APIs, local
-`codex app-server` / `grok` agents, or any compatible endpoint — while
-reshaping the harness's context for that provider and showing you exactly what
-went over the wire.
+Liftgate is a local gateway between coding agents (harnesses) and the models
+behind them. Codex CLI and App, Claude Code and Desktop, OpenCode, Oh My Pi
+(`omp`) and SDK code keep speaking OpenAI Responses or Anthropic Messages, and
+Liftgate runs each turn on the provider you choose. You drive it with `lg`
+(the same program as `liftgate`), which bundles a CLI, a terminal dashboard
+and a web dashboard.
 
-Run it from the terminal with **`lg`** / **`liftgate`** (CLI + full-screen TUI +
-embedded Web observability dashboard).
+## Why Liftgate
+
+1. **Your subscription becomes a safe API.** Liftgate drives the official
+   agent CLI of your Antigravity, Codex or Grok Build plan the way an editor
+   does (`agy acp`, `codex app-server`, `grok agent stdio`) and injects your
+   harness's tools into the session through a local MCP bridge (Codex
+   receives them as dynamic tools). Your harness sees a standard API. The
+   plan's credentials stay inside the CLI, the CLI runs in an empty directory
+   instead of your project, and tool calls run in your harness under its own
+   permissions. Nothing is reverse-engineered
+   ([why ACP](docs/architecture.md#why-acp)).
+2. **Every model at its best in every harness.** The context work first built
+   for ACP now applies to every provider. Liftgate distills bulky harness
+   system prompts, folds oversized tool catalogs into namespace hubs with
+   gateway-side search, steers each harness's Code Mode (Codex `exec`,
+   OpenCode `execute`, Oh My Pi `eval`), and repairs broken Code Mode scripts
+   and patches before the harness runs them. It also covers each provider's
+   specifics: Anthropic cache breakpoints, Gemini thought signatures and
+   schemas, `previous_response_id` history. `passthrough` forwards the harness
+   context verbatim so you can compare
+   ([optimization modes](docs/providers.md#optimization-modes)).
+3. **Full traces keep it improving.** Every tool call is recorded with its
+   input, output and errors. Failed turns and turns with failed tool calls are
+   saved with their full request, and full-context capture can save every
+   turn as the harness sent it, as Liftgate rewrote it and as the provider
+   received it. These records, especially the failures, are what point 2 is
+   refined from. Each refinement makes models work better in their harnesses,
+   and the next records show what to refine next: a continuous recursive
+   self-improvement (RSI) loop ([dashboard](docs/usage.md#dashboard)).
+
+Sessions stay on the provider they started on, and a `429` comes back on the
+model you asked for instead of being retried on another model or provider
+([providers](docs/providers.md)).
 
 ## See it in action
 
-Every clip below is a real recording, not a mock-up: each harness was launched
-with `lg` in a small demo repository, given one task, and routed to Grok 4.7
-(`-P grok-acp`) through a local gateway. Sped-up stretches, mostly time spent
-waiting on the model, are marked with a speed badge in the top-right corner;
-everything else plays in real time.
+These are real recordings: each harness was started with `lg` in a small demo
+repository, given one task, and routed to Grok 4.7 (`-P grok-acp`). Sped-up
+stretches, mostly waiting on the model, carry a speed badge in the top-right
+corner.
 
 ### `lg` in the terminal
 
@@ -53,9 +80,8 @@ everything else plays in real time.
 <details>
 <summary>More clips: Codex CLI, Claude Code, OpenCode and Oh My Pi sessions, and <code>lg top</code></summary>
 
-One command starts each harness on the gateway. Credentials, the provider
-route and the live model catalog exist only inside the launched session, and
-your global configs stay untouched when it exits.
+Each launcher scopes the gateway, the provider route and the model catalog to
+the session it starts and leaves your global configs untouched.
 
 <table>
   <tr>
@@ -68,8 +94,8 @@ your global configs stay untouched when it exits.
   </tr>
 </table>
 
-`lg top` follows the same traffic live in the terminal: running and recent
-turns with their cache hit rate, a per-turn inspector, and the model catalog.
+`lg top` follows the same traffic in the terminal: running and recent turns
+with their cache hit rate, a per-turn inspector and the model catalog.
 
 <p align="center">
   <img src="assets/readme/demo/lg-top.gif" width="100%" alt="lg top lists turns from Codex, Claude Code, OpenCode and Oh My Pi with hit rate, tokens and latency, opens a turn inspector, and switches to the models tab.">
@@ -79,13 +105,10 @@ turns with their cache hit rate, a per-turn inspector, and the model catalog.
 
 ### Web dashboard: context and traces
 
-The dashboard at `http://127.0.0.1:8787/` (`lg ui`) shows what each harness
-sent, what Liftgate changed, and what reached the provider.
-
-**Overview.** Turns from every harness stream in while they run. Cache hit
-rate per turn and tool activity are charted, recent requests filter by
-harness, provider or session, and each row opens the turn's latency, token
-mix and tool calls.
+The dashboard (`lg ui`, `http://127.0.0.1:8787/`) shows what each harness
+sent, what Liftgate changed and what reached the provider. **Overview**
+streams turns from every harness as they run, charts cache hit rate and tool
+activity, and opens any turn's latency, token mix and tool calls.
 
 <p align="center">
   <img src="assets/readme/demo/web-overview.gif" width="100%" alt="The Overview view shows running turns from four harnesses, the per-turn cache hit-rate chart and tool pulse, harness filter chips, and a turn detail sheet.">
@@ -94,29 +117,24 @@ mix and tool calls.
 <details>
 <summary>More clips: Full context trace, Tool calls, Cache and usage</summary>
 
-**Full context.** Each captured turn traces the context through three stages:
-the raw harness input, Liftgate's provider-specific optimization, and the
-final upstream request. The timeline lists every message and tool round trip,
-the request structure shows where the tokens go, and **lg rewrites** diffs each
-change Liftgate made (for example a distilled system prompt) against the
-original.
+**Full context** traces a turn through three stages: the raw harness input,
+Liftgate's optimization and the final upstream request. It shows the message
+timeline, where the tokens go, and a diff of every rewrite (**lg rewrites**).
 
 <p align="center">
   <img src="assets/readme/demo/web-context.gif" width="100%" alt="A captured Oh My Pi turn: the three-stage pipeline shows the system prompt shrinking from 13.0 KB to 772 B and the tools from 11 to 7; the timeline, request structure with diff, lg rewrites and model output tabs follow.">
 </p>
 
-**Tool calls.** Every tool call from every harness, with its route (client
-round trip or answered by the gateway), duration, and full input and output.
-Patches render as diffs and Code Mode scripts with syntax highlighting. The I/O
-skyline plots one column per call.
+**Tool calls** lists every call from every harness with its route (client
+round trip or answered by the gateway), duration, input and output. Patches
+render as diffs and Code Mode scripts with syntax highlighting.
 
 <p align="center">
   <img src="assets/readme/demo/web-tools.gif" width="100%" alt="The Tool calls view: per-harness scorecards, the I/O skyline, the call stream filtered to patches and then CodeMode, and an inspector showing a patch diff and a Python eval script with its output.">
 </p>
 
-**Cache and usage.** Low-hit turns are kept with the reason the cache missed
-(cold start, partial hit, lost warm session) and the context composition.
-Usage and cost break down by day, model and provider.
+**Cache and usage** keeps low-hit turns with the reason the cache missed and
+breaks usage and cost down by day, model and provider.
 
 <p align="center">
   <img src="assets/readme/demo/web-cache-usage.gif" width="100%" alt="The Cache view filters low-hit records by cause and opens one with its routing and context composition; the Usage view shows daily cost, tokens and cache hits, the token mix, and per-provider and per-model totals.">
@@ -144,20 +162,19 @@ Any other harness that speaks either API connects the same way
 
 | Provider | How Liftgate reaches it | Pick it with |
 | --- | --- | --- |
-| **Google Antigravity** (default) | official `agy acp` (stdio ACP), warm session pool | `lg agy login` |
-| **OpenAI Platform** | `/v1/responses` | `lg cx -P openai` |
-| **Anthropic Platform** | `/v1/messages`, cache breakpoints aligned | `lg cc -P anthropic` |
-| **Google Gemini API** | `streamGenerateContent` | `lg oc -P gemini` |
-| **Codex App-Server** / **Grok** | official `codex app-server` / `grok agent stdio` | `-P codex-app-server`, `-P grok-acp` |
-| **Anything compatible** (vLLM, LM Studio, proxies) | your endpoint, your key | `lg provider add my-llm --driver openai --endpoint …` |
+| **Google Antigravity** (default) | your plan, through the official `agy acp` | `lg agy login` |
+| **Codex** | your ChatGPT plan, through the official `codex app-server` | `-P codex-app-server` |
+| **Grok Build** | your Grok plan, through the official `grok agent stdio` | `-P grok-acp` |
+| **OpenAI**, **Anthropic**, **Gemini** APIs | your API key | `-P openai`, `-P anthropic`, `-P gemini` |
+| **Anything compatible** (vLLM, LM Studio, proxies) | your endpoint and key | `lg provider add my-llm --driver openai --endpoint …` |
 
-Any harness runs on any provider, one session at a time, without touching
-global configs ([providers guide](docs/providers.md)).
+`-P` applies to one session and changes nothing global; `lg provider use <id>`
+sets the default for new sessions ([providers guide](docs/providers.md)).
 
 ## Install
 
-Install prebuilt `lg` and `liftgate` binaries (with the Web dashboard embedded
-and `SHA256SUMS` verified fail-closed) in one command:
+The install scripts download prebuilt `lg` and `liftgate` binaries (web
+dashboard included) and verify them against `SHA256SUMS`:
 
 **macOS / Linux / FreeBSD**
 
@@ -172,8 +189,8 @@ irm https://raw.githubusercontent.com/acking-you/liftgate/main/scripts/install.p
 ```
 
 `LIFTGATE_VERSION=v0.2.5` pins a tag, `LIFTGATE_BIN_DIR` sets the install
-directory, and `LIFTGATE_NO_MODIFY_PATH=1` skips updating `PATH`. Once
-installed, run `lg upgrade` anytime to update in place.
+directory and `LIFTGATE_NO_MODIFY_PATH=1` leaves `PATH` alone. `lg upgrade`
+updates in place.
 
 <details>
 <summary>Other CLI install methods (<code>cargo binstall</code>, GitHub Releases, source build)</summary>
@@ -194,104 +211,42 @@ ARM64/Intel, Windows x64/ARM64/x86, FreeBSD) are also available directly on the
 
 ## Quick start
 
-Once **`lg`** (identical to `liftgate`) is installed, install the official
-`agy` CLI if needed, sign in, and launch your agent:
-
 ```bash
-# 1. One-time Antigravity CLI setup & sign-in
-lg agy install                          # download & SHA-512-verify official `agy` CLI
-lg proxy 7890                           # optional: force proxy into `agy` (`lg proxy off` restores direct default)
-lg agy login                            # sign in to Google Antigravity interactively via `agy acp --login`
+lg agy install                   # once: the official Antigravity CLI, SHA-512 verified
+lg agy login                     # once: sign in to Antigravity
+lg proxy 7890                    # optional: route agy through a proxy (lg proxy off: direct, the default)
 
-# 2. Launch agents with zero config pollution (auto-starts background gateway)
-lg                                      # interactive command center in your terminal
-lg cx                                   # launch Codex CLI in current dir (0 side effects on exit)
-lg cx resume                            # browse & resume Codex sessions (`--last`, `--all`, `fork`, `agents`)
-lg cxa                                  # launch Codex App across Win/macOS/Linux (isolated profile)
-lg cc                                   # launch Claude Code in current dir (0 side effects on exit)
-lg cc -r                                # browse & resume Claude sessions (`lg cc resume`, `-c`, `fork`, `agents`)
-lg cd                                   # launch Claude Desktop across Win/macOS/Linux (auto-restores on exit)
-lg oc                                   # launch OpenCode in current dir (0 side effects on exit)
-lg oc -c                                # continue latest OpenCode session (`-s <ID>`, `--full-code-mode`, `run`)
-lg omp                                  # launch Oh My Pi (`omp`) in current dir (0 side effects on exit)
-lg omp -c                               # continue latest `omp` session (`-r`, `--full-code-mode`, `models`)
+lg                               # command center
+lg cx                            # Codex CLI in this directory (lg cxa: Codex App)
+lg cc                            # Claude Code (lg cd: Claude Desktop)
+lg oc                            # OpenCode
+lg omp                           # Oh My Pi
+lg cx resume                     # resume a session (also lg cc -r, lg oc -c, lg omp -c)
 ```
 
-Bring other providers (optional) — keys go to an owner-only vault, never argv:
+Launchers start the background gateway if needed and leave your configs as
+they were when the session ends. Other providers and everyday commands:
 
 ```bash
-lg provider                             # providers, readiness, the default (★)
-lg provider login openai                # store a key (hidden prompt) and test it
-lg cx -P openai                         # this Codex session on OpenAI; nothing global changes
-lg cc -P anthropic@passthrough          # Claude Code on Anthropic, context forwarded verbatim
-lg provider use anthropic               # default for new sessions (running ones stay put)
+lg provider                      # providers, readiness and the default (★)
+lg cc -P grok-acp                # this Claude Code session on your Grok plan
+lg provider login openai         # store an API key (hidden prompt) and test it
+lg cx -P openai@passthrough      # Codex on OpenAI, context forwarded verbatim
+lg provider use anthropic        # default for new sessions; running ones stay put
+
+lg top                           # terminal dashboard: turns, sessions, models, logs
+lg ui                            # web dashboard
+lg st                            # gateway health, session pool, token totals
+lg m -i                          # pick the default Antigravity model
+lg agy                           # agy version, sign-in, proxy, idle auto-update
+lg remote 10.0.0.8:8787          # use a remote gateway (lg remote local to undo)
+lg cfg -g                        # write persistent harness configs (--uninstall removes them)
+lg upgrade                       # update lg and liftgate
+lg down                          # stop the background gateway
 ```
 
-Monitor live traffic, hot-switch models, or sync persistent configs from anywhere:
-
-```bash
-lg agy                   # inspect `agy` version, login status, forced proxy & idle auto-update
-lg remote 10.0.0.8:8787  # route `lg cx`/`cc`/`oc`/`omp`/`top` to a remote Liftgate host (`lg remote local` resets)
-lg top                   # full-screen real-time terminal dashboard (turns, pool, models, logs)
-lg m -i                  # interactively filter & hot-switch default Antigravity model
-lg up --open             # start background gateway + open embedded Web dashboard
-lg st                    # health, PID, session pool, token metrics & active turns
-lg cfg -g                # losslessly merge ~/.claude, ~/.codex, ~/.config/opencode & ~/.omp (--uninstall to remove)
-lg upgrade               # check GitHub Releases (--check) & self-upgrade `lg` + `liftgate`
-lg down                  # gracefully stop the background gateway
-```
-
-Running straight from a source checkout via `./run-gateway.{sh,cmd}` works as
-well. Full command reference and SDK examples:
-[usage guide](docs/usage.md).
-
-## What it does
-
-- **Official interfaces only** — talks to Antigravity only through `agy acp`,
-  the Agent Client Protocol the CLI ships for editors, so login, tokens, quota
-  and TLS stay inside `agy` ([why ACP](docs/architecture.md#why-acp)); other
-  providers are reached through their public APIs with your own keys or their
-  official CLIs.
-- **Any harness on any provider** — pick a provider per session (`-P`), per
-  SDK base URL (`/p/<id>`), or as the default; running sessions stay pinned to
-  the provider they started on, and `429`s are never "fixed" by silently
-  switching providers or models ([providers](docs/providers.md)).
-- **Optimized or verbatim** — by default Liftgate distills bulky harness system
-  prompts, folds oversized tool catalogs behind 0-RTT search and heals Code Mode
-  scripts for the target provider; `passthrough` forwards the harness context
-  untouched so you can compare, and every capture shows raw input → gateway
-  optimization → final upstream wire.
-- **Built-in `agy` setup, proxy & idle auto-update** — install `agy` with
-  `lg agy install` (SHA-512 verified), sign in with `lg agy login`, optionally
-  force an outbound proxy into `agy` with `lg proxy <port|url>` (default:
-  direct, no proxy), and keep `agy` automatically updated while the gateway is
-  idle (`lg agy auto-update`).
-- **Two standard APIs** — OpenAI Responses and Anthropic Messages, streamed,
-  with tool calls, thinking, images and token counting, on any upstream
-  ([API](docs/api.md)).
-- **Your agent keeps the tools** — ACP sessions run in an empty directory with
-  no host workspace access, so file edits and shell commands stay in Codex,
-  Claude Code, OpenCode, or Oh My Pi (`omp`); web search and an SSRF-safe web
-  fetch run in the gateway
-  ([inference-only sessions](docs/architecture.md#inference-only-sessions)).
-- **Warm sessions** — each request's history is matched to a pooled ACP
-  session and only the new turn is sent ([session reuse](docs/architecture.md#session-reuse)).
-- **Verified context windows** — Codex, Claude Code, OpenCode, and Oh My Pi compact cleanly within
-  empirically verified ACP session windows (`500k / 425k` for Gemini, safely
-  below Antigravity's `524,288`-token internal compaction threshold) with
-  single-turn prompts and zero synthetic replay turns ([context policy](docs/usage.md#context-windows)).
-- **Live model catalog** — `/v1/models` and a Codex catalog list every model
-  your account can use, so `/model` pickers show Antigravity models
-  ([Codex setup](docs/usage.md#codex-cli)).
-- **No silent downgrade & Flash fast lanes** — upstream `429` rate limits surface
-  immediately on the exact model you asked for without silent fallback, while
-  titles, recaps and Auto Mode classifiers use the fastest
-  Flash model without touching your main session ([model routing](docs/architecture.md#model-routing)).
-- **Web & terminal dashboards** — inspect live turns, evict pooled sessions,
-  switch models, providers and optimization, and tail `agy` logs either in the
-  browser (`http://127.0.0.1:8787/`, in Chinese or English, with per-model,
-  per-provider and per-day usage and USD cost) or right inside your terminal
-  with `lg top` ([dashboard](docs/usage.md#dashboard)).
+Full command reference and SDK examples: [usage guide](docs/usage.md). In a
+source checkout, `./run-gateway.{sh,cmd}` builds and starts the gateway.
 
 ## How it works
 
@@ -301,13 +256,12 @@ well. Full command reference and SDK examples:
 </picture>
 
 Standard LLM APIs are stateless: every request carries the whole
-conversation. Liftgate normalizes each request once, picks the provider
-(explicit route → session pin → default), reshapes the context for that
-provider, and then either keeps a warm stateful session (`agy acp`,
-`codex app-server`, `grok`) and forwards only what is new, or calls the
-provider's HTTP API and replays the state it needs (response history, thought
-signatures). Every upstream event streams back as OpenAI or Anthropic events.
-See [architecture](docs/architecture.md).
+conversation. Liftgate picks the provider for each request (explicit route,
+then session pin, then default) and adapts the context to it. On a CLI
+provider (`agy acp`, `codex app-server`, `grok`) it reuses a warm session and
+sends only the new turn; on an HTTP API it replays the state the API needs,
+such as response history and thought signatures. Upstream events stream back
+as OpenAI or Anthropic events. See [architecture](docs/architecture.md).
 
 ## Documentation
 

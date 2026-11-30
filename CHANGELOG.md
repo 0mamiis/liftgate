@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 - **README demo GIFs**: `README.md` and `README.zh-CN.md` have a new "See it in action" (实际效果) section with recordings of real sessions: the `lg` command center, `lg cx` / `lg cc` / `lg oc` / `lg omp` each completing a task through the gateway, `lg top`, and the dashboard's Overview, Full context (three-stage trace and lg rewrites), Tool calls and Cache & Usage views. The dashboard clips come in English and Chinese. The files are in `assets/readme/demo/`.
 
+### Changed
+- **README rewritten around three goals**: `README.md` and `README.zh-CN.md` are shorter and open with a new tagline and a "Why Liftgate" (为什么用 Liftgate) section: subscriptions (Antigravity, Codex, Grok Build) as a safe API, every model at its best in every harness, and full traces that keep the optimizations improving. The provider table lists the three subscription CLIs first, and the quick start keeps the everyday commands (the full reference stays in the usage guide). The READMEs no longer say the gateway runs web search and `web_fetch` itself; web tools have run on the provider since 0.3.2.
+
 ## [0.3.6] - 2026-12-01
 
 ### Added
