@@ -101,6 +101,9 @@ pub enum TurnEvent {
         outcome: WebFetchOutcome,
     },
     CommentaryBoundary,
+    /// The answer text is complete; web activity that follows was reported about it after the
+    /// fact (Gemini grounding metadata), so it must not turn the answer into commentary.
+    AnswerComplete,
     TextDelta(String),
     ClientToolCallStart {
         call_id: String,
@@ -1540,6 +1543,14 @@ const TRANSCRIPT_RUNAWAY_MARKERS: [&str; 8] = [
 
 const MAX_POST_TOOL_BRIDGE_NON_WS_CHARS: usize = 120;
 const COMMENTARY_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(450);
+
+/// Whether text that pauses after a sentence may be closed as `commentary` before the next
+/// event arrives. Only interactive Codex UIs get this: their working indicator returns only
+/// after a commentary message completes, which covers a slowly generated tool call. Anyone
+/// else would see a plain answer split or mislabeled (#41), so they wait for a real boundary.
+fn allows_idle_commentary(req: &NormalizedTurnRequest) -> bool {
+    req.interactive_codex_ui && (!req.client_tools.is_empty() || req.enable_native_web_search)
+}
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
@@ -3205,8 +3216,7 @@ async fn emit_parsed_items_inner(
                     if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
                         && !clean_prefix.is_empty()
                     {
-                        let allow_idle_flush =
-                            !req.client_tools.is_empty() || req.enable_native_web_search;
+                        let allow_idle_flush = allows_idle_commentary(req);
                         task_guard.record_text(clean_prefix);
                         state.push_visible_text(clean_prefix, allow_idle_flush);
                         if !send_cancel_safe(
@@ -3227,7 +3237,7 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
-                let allow_idle_flush = !req.client_tools.is_empty() || req.enable_native_web_search;
+                let allow_idle_flush = allows_idle_commentary(req);
                 task_guard.record_text(&delta);
                 state.push_visible_text(&delta, allow_idle_flush);
                 if !send_cancel_safe(events_tx, TurnEvent::TextDelta(delta), cancel).await {

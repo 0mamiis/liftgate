@@ -12575,6 +12575,112 @@ async fn failed_native_acp_fetch_emits_error_outcome_on_openai_and_anthropic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn codex_sse_paused_plain_answer_stays_single_final_answer() {
+    let paced = |chunks: &[&str]| MockScript::PacedChunks {
+        chunk_delay: Duration::from_secs(2),
+        chunks_template: chunks.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        paced(&["第一句话已经结束。", "第二句话也结束了。"]),
+        paced(&["回答到此为止。", ""]),
+        paced(&["Checking nothing.", " Done without tools."]),
+        paced(&["第一句话已经结束。", "第二句话也结束了。"]),
+        paced(&["回答到此为止。", ""]),
+    ]));
+    let app = test_app(Arc::clone(&backend), 60);
+    let exec_tool = json!({ "type": "custom", "name": "exec", "description": "Run code" });
+    // `codex exec`, SDKs and sub-agents only read the final answer, so a paused answer with
+    // tools declared must never be split into commentary for them.
+    let cases = [
+        (
+            json!([]),
+            "第一句话已经结束。第二句话也结束了。",
+            None,
+            false,
+        ),
+        (json!([]), "回答到此为止。", Some("codex-tui"), false),
+        (
+            json!([exec_tool.clone()]),
+            "Checking nothing. Done without tools.",
+            None,
+            false,
+        ),
+        (
+            json!([exec_tool.clone()]),
+            "第一句话已经结束。第二句话也结束了。",
+            Some("codex_exec"),
+            false,
+        ),
+        (
+            json!([exec_tool]),
+            "回答到此为止。",
+            Some("codex-tui"),
+            true,
+        ),
+    ];
+    for (tools, expected, originator, subagent) in cases {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json");
+        if let Some(originator) = originator {
+            builder = builder.header("originator", originator);
+        }
+        if subagent {
+            builder = builder.header("x-openai-subagent", "review");
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                builder
+                    .body(Body::from(
+                        json!({
+                            "model": "gemini-4-carbon-high",
+                            "stream": true,
+                            "store": false,
+                            "tools": tools,
+                            "input": "hi"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let events = parse_sse_events(&raw);
+        let sse = String::from_utf8_lossy(&raw);
+        assert!(
+            !sse.contains("\"phase\":\"commentary\""),
+            "a paused plain answer must never be labeled commentary: {sse}"
+        );
+        let done_messages: Vec<&Value> = events
+            .iter()
+            .filter(|(ev, v)| ev == "response.output_item.done" && v["item"]["type"] == "message")
+            .map(|(_, v)| &v["item"])
+            .collect();
+        assert_eq!(done_messages.len(), 1, "exactly one message item: {sse}");
+        assert_eq!(done_messages[0]["phase"], "final_answer", "{sse}");
+        assert_eq!(done_messages[0]["content"][0]["text"], expected, "{sse}");
+        let completed = events
+            .iter()
+            .find(|(ev, _)| ev == "response.completed")
+            .map(|(_, v)| &v["response"]["output"])
+            .expect("response.completed");
+        let messages: Vec<&Value> = completed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .collect();
+        assert_eq!(messages.len(), 1, "{completed}");
+        assert_eq!(messages[0]["phase"], "final_answer");
+        assert_eq!(messages[0]["content"][0]["text"], expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn codex_sse_flushes_commentary_to_restore_working_indicator_and_preserves_multi_message_cache()
  {
     let backend = Arc::new(MockAcpBackend::new(vec![
@@ -12651,6 +12757,7 @@ async fn codex_sse_flushes_commentary_to_restore_working_indicator_and_preserves
                         .method("POST")
                         .uri("/v1/responses")
                         .header("content-type", "application/json")
+                        .header("originator", "codex-tui")
                         .body(Body::from(
                             json!({
                                 "model": "gemini-4-carbon-high",

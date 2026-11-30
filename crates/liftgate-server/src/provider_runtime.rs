@@ -709,6 +709,7 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
                     | TurnEvent::WebFetchStart { .. }
                     | TurnEvent::WebFetchComplete { .. }
                     | TurnEvent::CommentaryBoundary
+                    | TurnEvent::AnswerComplete
                     | TurnEvent::ClientToolCallStart { .. }
                     | TurnEvent::ClientToolCallDelta { .. }
                     | TurnEvent::Failed(_) => {}
@@ -1811,6 +1812,9 @@ async fn execute_stateless_http_turn(
                                     total_usage.cached_read_tokens = total_usage.cached_read_tokens.saturating_add(u.cached_read_tokens);
                                     total_usage.cached_write_tokens = total_usage.cached_write_tokens.saturating_add(u.cached_write_tokens);
                                     total_usage.total_tokens = total_usage.total_tokens.saturating_add(u.total_tokens);
+                                }
+                                NativeStreamEvent::AnswerComplete => {
+                                    let _ = events_tx.send(TurnEvent::AnswerComplete).await;
                                 }
                                 NativeStreamEvent::Completed { stop_reason } => {
                                     final_stop_reason = stop_reason;

@@ -1095,6 +1095,7 @@ async fn handle_create_response<B: AcpBackend>(
     drop((model, input, reasoning, include));
 
     let is_stream = normalized.stream;
+    normalized.interactive_codex_ui = is_interactive_codex_ui(&req_headers);
     if matches!(
         resolved_provider.optimization.mode(),
         liftgate_types::provider::OptimizationMode::Passthrough
@@ -1280,6 +1281,7 @@ async fn collect_openai_response(
             }
             TurnEvent::TextDelta(delta) => msg_text.push_str(&delta),
             TurnEvent::CommentaryBoundary
+            | TurnEvent::AnswerComplete
             | TurnEvent::ThoughtSignature(_)
             | TurnEvent::RedactedThinking(_)
             | TurnEvent::ClientToolCallStart { .. }
@@ -1545,6 +1547,33 @@ fn stream_openai_responses(
                     }
                 }
                 TurnEvent::ThoughtSignature(_) | TurnEvent::RedactedThinking(_) => {}
+                TurnEvent::AnswerComplete => {
+                    // Web items about this answer follow, so cite its links as the
+                    // non-streaming response does.
+                    used_web_grounding |= opts.emit_web_search_items || opts.emit_web_fetch_items;
+                    close_active_reasoning(
+                        &sse_tx,
+                        &mut seq,
+                        &mut active_reasoning,
+                        opts.include_encrypted_reasoning,
+                        &mut finalized_items,
+                    )
+                    .await;
+                    let phase = if emitted_client_tool_item {
+                        "commentary"
+                    } else {
+                        "final_answer"
+                    };
+                    close_active_message(
+                        &sse_tx,
+                        &mut seq,
+                        &mut active_message,
+                        used_web_grounding,
+                        Some(phase),
+                        &mut finalized_items,
+                    )
+                    .await;
+                }
                 TurnEvent::CommentaryBoundary => {
                     leading_ws_buf.clear();
                     close_active_reasoning(
@@ -3256,6 +3285,7 @@ async fn collect_anthropic_messages(
             }
             TurnEvent::TextDelta(delta) => current_text.push_str(&delta),
             TurnEvent::CommentaryBoundary
+            | TurnEvent::AnswerComplete
             | TurnEvent::ClientToolCallStart { .. }
             | TurnEvent::ClientToolCallDelta { .. } => {}
             TurnEvent::ClientToolCall {
@@ -3850,7 +3880,9 @@ fn stream_anthropic_messages(
                     }
                     open_tool_blocks.insert(call_id, idx);
                 }
-                TurnEvent::CommentaryBoundary | TurnEvent::ClientToolCallDelta { .. } => {}
+                TurnEvent::CommentaryBoundary
+                | TurnEvent::AnswerComplete
+                | TurnEvent::ClientToolCallDelta { .. } => {}
                 TurnEvent::ClientToolCall {
                     call_id,
                     name,
@@ -4396,6 +4428,23 @@ async fn close_anthropic_text(
 // ============================================================================
 // Shared Auth, Time & SSE Framing Helpers
 // ============================================================================
+
+/// Codex names the client in an `originator` header on every model request: `codex-tui`,
+/// `codex_vscode` and `Codex Desktop` are interactive UIs, while `codex exec` (`codex_exec`)
+/// and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
+/// (`x-openai-subagent`) hand their final answer to the parent agent, so they count as
+/// non-interactive too.
+fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-openai-subagent") {
+        return false;
+    }
+    headers
+        .get("originator")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|originator| {
+            matches!(originator, "codex-tui" | "codex_vscode") || originator.starts_with("Codex ")
+        })
+}
 
 fn check_auth(headers: &HeaderMap, expected_key: Option<&str>) -> Result<(), GatewayError> {
     let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {
