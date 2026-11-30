@@ -1763,6 +1763,7 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
                         .iter()
                         .any(|tool| tool.get("functionDeclarations").is_some())
                 });
+                let summarize = req_json.to_string().contains("Summarize");
                 seen.lock().unwrap().push(req_json);
                 let mut parts = Vec::new();
                 if has_functions {
@@ -1772,7 +1773,18 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
                 let frame = json!({"candidates":[{"content":{"role":"model","parts":parts},
                     "groundingMetadata":{"webSearchQueries":["latest release"]},"finishReason":"STOP"}],
                     "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}});
-                let sse = format!("data: {frame}\n\n");
+                let mut sse = format!("data: {frame}\n\n");
+                if summarize {
+                    // Answer text first; grounding and URL Context metadata arrive afterwards
+                    // in a final chunk without text.
+                    let text = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"The page says hello."}]}}]});
+                    let meta = json!({"candidates":[{"content":{"role":"model","parts":[]},
+                        "groundingMetadata":{"webSearchQueries":["example page"]},
+                        "urlContextMetadata":{"urlMetadata":[{"retrievedUrl":"https://example.com/","urlRetrievalStatus":"URL_RETRIEVAL_STATUS_SUCCESS"}]},
+                        "finishReason":"STOP"}],
+                        "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}});
+                    sse = format!("data: {text}\n\ndata: {meta}\n\n");
+                }
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(hdr.as_bytes()).await;
                 let _ = sock.write_all(sse.as_bytes()).await;
@@ -1870,51 +1882,67 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
         );
     }
 
-    // Streaming: Gemini reports the grounding search after the answer text, which must stay
-    // the turn's single `final_answer` (#41) with the search item after it.
-    let resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/p/gemini/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "codex-tui")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-3-flash-preview",
-                        "stream": true,
-                        "input": "Search the web for the latest release",
-                        "tools": [{"type": "web_search"}],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    let sse = String::from_utf8_lossy(&raw);
-    assert!(!sse.contains("\"phase\":\"commentary\""), "{sse}");
-    let completed: Value = sse
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .find(|v| v["type"] == "response.completed")
-        .unwrap_or(Value::Null);
-    let output = completed["response"]["output"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let kinds: Vec<&str> = output.iter().filter_map(|i| i["type"].as_str()).collect();
-    assert_eq!(kinds, ["message", "web_search_call"], "{completed}");
-    assert_eq!(output[0]["phase"], "final_answer", "{completed}");
-    assert_eq!(output[0]["content"][0]["text"], "ok", "{completed}");
-    assert_eq!(
-        output[1]["action"]["query"], "latest release",
-        "{completed}"
-    );
+    // Streaming: Gemini reports grounding search and URL Context reads as metadata after the
+    // answer text (here in a final chunk without text). The answer must stay the turn's one
+    // `final_answer` (#41), followed by the web items.
+    let stream = |input: &'static str, originator: &'static str| {
+        let router = router.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/p/gemini/v1/responses")
+                        .header("content-type", "application/json")
+                        .header("originator", originator)
+                        .body(Body::from(
+                            json!({
+                                "model": "gemini-3-flash-preview",
+                                "stream": true,
+                                "input": input,
+                                "tools": [{"type": "web_search"}],
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let sse = String::from_utf8_lossy(&raw).into_owned();
+            assert!(!sse.contains("\"phase\":\"commentary\""), "{sse}");
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .find(|v| v["type"] == "response.completed")
+                .map(|v| v["response"]["output"].clone())
+                .unwrap_or(Value::Null)
+        }
+    };
+    let searched = stream("Search the web for the latest release", "codex_exec").await;
+    let summarized = stream("Summarize https://example.com/", "codex-tui").await;
+    for (output, text, actions) in [
+        (&searched, "ok", vec!["search"]),
+        (
+            &summarized,
+            "The page says hello.",
+            vec!["search", "open_page"],
+        ),
+    ] {
+        let items = output.as_array().cloned().unwrap_or_default();
+        assert_eq!(items.len(), 1 + actions.len(), "{output}");
+        assert_eq!(items[0]["type"], "message", "{output}");
+        assert_eq!(items[0]["phase"], "final_answer", "{output}");
+        assert_eq!(items[0]["content"][0]["text"], text, "{output}");
+        let kinds: Vec<&str> = items[1..]
+            .iter()
+            .filter(|i| i["type"] == "web_search_call")
+            .filter_map(|i| i["action"]["type"].as_str())
+            .collect();
+        assert_eq!(kinds, actions, "{output}");
+    }
+    assert_eq!(summarized[2]["action"]["url"], "https://example.com/");
 }
 
 #[tokio::test]

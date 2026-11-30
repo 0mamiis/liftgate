@@ -95,10 +95,10 @@ pub enum NativeStreamEvent {
     },
     WebSearch {
         query: String,
-        /// Reported after the answer text (Gemini `groundingMetadata`), so the answer stays
-        /// the turn's final message instead of closing as commentary before the search.
-        retrospective: bool,
     },
+    /// The answer text is complete; the web activity that follows was reported as metadata
+    /// about it (Gemini grounding and URL context), not run between its sentences.
+    AnswerComplete,
     Usage(AcpUsage),
     Completed {
         stop_reason: String,
@@ -1582,12 +1582,7 @@ async fn decode_anthropic_sse(
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            let _ = tx
-                                .send(Ok(NativeStreamEvent::WebSearch {
-                                    query,
-                                    retrospective: false,
-                                }))
-                                .await;
+                            let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
                         } else if let Some(url) = input.get("url").and_then(Value::as_str) {
                             if fetch_urls.len() >= MAX_PENDING {
                                 return Err(PlatformApiError::Protocol {
@@ -2086,6 +2081,9 @@ async fn decode_gemini_sse(
     // Hold its latest summary until completion so a streamed toolCall is never counted twice.
     let mut grounding_queries = None;
     let mut saw_search_invocation = false;
+    // URL Context metadata likewise describes the whole answer: `(url, retrieved)`.
+    let mut url_reads: Vec<(String, bool)> = Vec::new();
+    const MAX_URL_READS: usize = 64;
 
     while let Some(frame_res) = rx.recv().await {
         let frame = frame_res?;
@@ -2158,20 +2156,19 @@ async fn decode_gemini_sse(
                     let Some(url) = entry.get("retrievedUrl").and_then(Value::as_str) else {
                         continue;
                     };
-                    match entry.get("urlRetrievalStatus").and_then(Value::as_str) {
-                        Some("URL_RETRIEVAL_STATUS_SUCCESS") => {
-                            let _ = tx.send(Ok(NativeStreamEvent::HostedWeb(liftgate_provider_stateful::adapters::HostedWebActivity::Fetch {
-                                id:String::new(), url:url.to_owned(), pattern:None
-                            }))).await;
-                        }
+                    let retrieved = match entry.get("urlRetrievalStatus").and_then(Value::as_str) {
+                        Some("URL_RETRIEVAL_STATUS_SUCCESS") => true,
                         Some(
                             "URL_RETRIEVAL_STATUS_ERROR"
                             | "URL_RETRIEVAL_STATUS_UNSAFE"
                             | "URL_RETRIEVAL_STATUS_PAYWALL",
-                        ) => {
-                            let _ = tx.send(Ok(NativeStreamEvent::HostedFetchResult {url:url.to_owned(), content:json!({"type":"web_fetch_tool_result_error","error_code":"url_not_accessible"})})).await;
-                        }
-                        _ => {}
+                        ) => false,
+                        _ => continue,
+                    };
+                    if let Some(read) = url_reads.iter_mut().find(|(u, _)| u == url) {
+                        read.1 = retrieved;
+                    } else if url_reads.len() < MAX_URL_READS {
+                        url_reads.push((url.to_owned(), retrieved));
                     }
                 }
             }
@@ -2221,10 +2218,7 @@ async fn decode_gemini_sse(
                             })
                             .unwrap_or_default();
                         let _ = tx
-                            .send(Ok(NativeStreamEvent::WebSearch {
-                                query: queries,
-                                retrospective: false,
-                            }))
+                            .send(Ok(NativeStreamEvent::WebSearch { query: queries }))
                             .await;
                     }
                     if let Some(fc) = part.get("functionCall") {
@@ -2319,13 +2313,29 @@ async fn decode_gemini_sse(
             message: "Gemini SSE stream ended before terminal finishReason".to_owned(),
         });
     };
-    if !saw_search_invocation && let Some(query) = grounding_queries {
-        let _ = tx
-            .send(Ok(NativeStreamEvent::WebSearch {
-                query,
-                retrospective: true,
-            }))
-            .await;
+    let grounding_query = grounding_queries.filter(|_| !saw_search_invocation);
+    if !saw_tool_call && (grounding_query.is_some() || !url_reads.is_empty()) {
+        let _ = tx.send(Ok(NativeStreamEvent::AnswerComplete)).await;
+    }
+    if let Some(query) = grounding_query {
+        let _ = tx.send(Ok(NativeStreamEvent::WebSearch { query })).await;
+    }
+    for (url, retrieved) in url_reads {
+        let event = if retrieved {
+            NativeStreamEvent::HostedWeb(
+                liftgate_provider_stateful::adapters::HostedWebActivity::Fetch {
+                    id: String::new(),
+                    url,
+                    pattern: None,
+                },
+            )
+        } else {
+            NativeStreamEvent::HostedFetchResult {
+                url,
+                content: json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}),
+            }
+        };
+        let _ = tx.send(Ok(event)).await;
     }
 
     if let Some(u) = latest_usage {

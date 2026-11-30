@@ -325,7 +325,7 @@ text(authSrc.output + "\n---\n" + retryRefs.output.slice(0, 1200));
 `crates/liftgate-server/src/turn_runner.rs` 与 `crates/liftgate-server/src/routes.rs` 实现了一个流式状态机：
 
 1. **文本照常逐块下发**：`output_text.delta` 实时流向 CLI，用户不会看到空白卡顿；
-2. **只在真实边界闭合 `commentary`**：只有当后面确实跟着工具调用、网页搜索/抓取或新的推理步骤时，状态机才闭合当前 `msg_<turn>_c<n>`（标记 `phase: "commentary"`）。句末标点后空闲 `450ms` 提前闭合的死线（让 Codex TUI 在慢速生成工具调用期间恢复 `Working` 指示）自 v0.3.4 起只对交互式 Codex 界面生效（`originator` 为 `codex-tui` / `codex_vscode` / `Codex …` 且非子代理）。其他客户端（`codex exec`、SDK、Hermes 等）在模型停顿时若也提前闭合，会把普通回答误标成 `commentary`，导致 `codex exec` 只打印最后一段、Hermes 重复输出并自动续写（#41），因此它们只在真实边界闭合；Gemini 在回答之后才上报的 grounding 搜索也不再把回答闭合为 `commentary`；
+2. **只在真实边界闭合 `commentary`**：只有当后面确实跟着工具调用、网页搜索/抓取或新的推理步骤时，状态机才闭合当前 `msg_<turn>_c<n>`（标记 `phase: "commentary"`）。句末标点后空闲 `450ms` 提前闭合的死线（让 Codex TUI 在慢速生成工具调用期间恢复 `Working` 指示）自 v0.3.4 起只对交互式 Codex 界面生效（`originator` 为 `codex-tui` / `codex_vscode` / `Codex …` 且非子代理）。其他客户端（`codex exec`、SDK、Hermes 等）在模型停顿时若也提前闭合，会把普通回答误标成 `commentary`，导致 `codex exec` 只打印最后一段、Hermes 重复输出并自动续写（#41），因此它们只在真实边界闭合；Gemini 在回答之后才以元数据上报的 grounding 搜索与 URL Context 页面读取也不再把回答闭合为 `commentary`；
 3. **终态自动归位**：当全部工具循环结束、模型输出最终总结时，网关将其封装为 `msg_<turn>`（`phase: "final_answer"`），精准触发 `Codex CLI` 的 `─ Worked for Xs ─` 折叠收束。
 
 ### 6.2 Code Mode V8 沙箱 `0-RTT` 预检自愈（`liftgate-codemode-js`）
