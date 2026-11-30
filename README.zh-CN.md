@@ -26,6 +26,63 @@ Liftgate 是运行在本机、懂 Harness 的智能体网关，位于编码智�
 
 在终端使用 **`lg`** / **`liftgate`**（CLI、全屏实时 TUI 与内嵌 Web 监控面板）即可一键完成安装、网关守护与零污染拉起智能体。
 
+## 实际效果
+
+以下片段都是真实录制，并非示意动画：在一个小型演示仓库中用 `lg` 启动各个 Harness，交给它一个任务，经本机网关路由到 Grok 4.7（`-P grok-acp`）。加速播放的片段（主要是等待模型的时间）会在画面右上角标出倍速，其余部分均按实际速度播放。
+
+### 终端里的 `lg`
+
+<p align="center">
+  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="运行 lg 打开快捷控制中心；lg m -i 筛选并选择默认模型，lg provider 列出各 Provider 及其就绪状态，lg st 显示网关健康状态、会话池与 Token 统计。">
+</p>
+
+一条命令即可让 Harness 经网关启动。网关凭据、Provider 路由与实时模型目录只作用于本次启动的会话，退出后全局配置保持原样。
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/readme/demo/lg-cx.gif" width="100%" alt="lg cx -P grok-acp 启动 Codex CLI：Codex 制定计划，用 functools.lru_cache 修改 fib.py 并运行。"><br><sub><b>Codex CLI</b> · <code>lg cx -P grok-acp</code></sub></td>
+    <td width="50%"><img src="assets/readme/demo/lg-cc.gif" width="100%" alt="lg cc -P grok-acp 启动 Claude Code：为 fib() 编写 unittest 测试并运行。"><br><sub><b>Claude Code</b> · <code>lg cc -P grok-acp</code></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/readme/demo/lg-oc.gif" width="100%" alt="lg oc -P grok-acp 启动 OpenCode：为 fib.py 增加命令行参数，并以 15 运行。"><br><sub><b>OpenCode</b> · <code>lg oc -P grok-acp</code></sub></td>
+    <td width="50%"><img src="assets/readme/demo/lg-omp.gif" width="100%" alt="lg omp -P grok-acp 启动 Oh My Pi：为 fib() 添加类型标注与文档字符串，并展示 git diff。"><br><sub><b>Oh My Pi</b> · <code>lg omp -P grok-acp</code></sub></td>
+  </tr>
+</table>
+
+`lg top` 在终端里实时跟踪同一批流量：进行中与最近的轮次及其缓存命中率、单轮详情，以及模型目录。
+
+<p align="center">
+  <img src="assets/readme/demo/lg-top.gif" width="100%" alt="lg top 列出来自 Codex、Claude Code、OpenCode 与 Oh My Pi 的轮次，显示命中率、Token 与延迟，打开单轮详情，并切换到模型页。">
+</p>
+
+### Web 监控面板：上下文与链路追踪
+
+监控面板位于 `http://127.0.0.1:8787/`（`lg ui`），展示每个 Harness 发送了什么、Liftgate 改了什么、最终发给 Provider 的又是什么。
+
+**总览**：各 Harness 的轮次在执行过程中实时出现。图表展示逐轮缓存命中率与工具调用活动；最近请求可按 Harness、Provider 或会话筛选，点开任一行即可查看该轮的延迟、Token 构成与工具调用。
+
+<p align="center">
+  <img src="assets/readme/demo/web-overview.zh-CN.gif" width="100%" alt="总览页：四个 Harness 的执行中轮次、逐轮缓存命中率图与工具脉搏、Harness 筛选，以及单轮详情面板。">
+</p>
+
+**完整上下文**：每条捕获的轮次都按三段展示上下文的流转：Harness 原始输入、Liftgate 面向 Provider 的优化、最终发往上游的请求。时间线列出每条消息与工具往返，请求结构显示 Token 花在哪里，**lg 改写**则把 Liftgate 做的每处改动（例如精简后的系统提示词）与原文逐项对比。
+
+<p align="center">
+  <img src="assets/readme/demo/web-context.zh-CN.gif" width="100%" alt="一条 Oh My Pi 轮次的完整上下文：三段式流转显示系统提示词从 13.0 KB 精简到 772 B、工具从 11 个减到 7 个；随后依次是时间线、带差异对比的请求结构、lg 改写与模型输出。">
+</p>
+
+**工具调用**：汇集所有 Harness 的每一次工具调用，包括路由（客户端往返或由网关直接应答）、耗时以及完整的输入与输出。补丁以差异形式展示，Code Mode 脚本带语法高亮；I/O 天际线中一根柱子代表一次调用。
+
+<p align="center">
+  <img src="assets/readme/demo/web-tools.zh-CN.gif" width="100%" alt="工具调用页：各 Harness 的统计卡片、I/O 天际线、先后筛选补丁与 CodeMode 的调用流，以及展示补丁差异和 Python eval 脚本输出的详情面板。">
+</p>
+
+**缓存与用量**：低命中轮次会连同缓存未命中的原因（冷启动、部分命中、热会话丢失）与上下文构成一起保留；用量与费用可按天、模型和 Provider 查看。
+
+<p align="center">
+  <img src="assets/readme/demo/web-cache-usage.zh-CN.gif" width="100%" alt="缓存页按原因筛选低命中记录，并打开一条查看其路由与上下文构成；用量页展示每日费用、Token 与缓存命中、Token 构成，以及按 Provider 和模型的汇总。">
+</p>
+
 ## 支持的客户端
 
 <table>

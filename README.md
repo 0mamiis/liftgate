@@ -36,6 +36,84 @@ went over the wire.
 Run it from the terminal with **`lg`** / **`liftgate`** (CLI + full-screen TUI +
 embedded Web observability dashboard).
 
+## See it in action
+
+Every clip below is a real recording, not a mock-up: each harness was launched
+with `lg` in a small demo repository, given one task, and routed to Grok 4.7
+(`-P grok-acp`) through a local gateway. Sped-up stretches, mostly time spent
+waiting on the model, are marked with a speed badge in the top-right corner;
+everything else plays in real time.
+
+### `lg` in the terminal
+
+<p align="center">
+  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="Running lg opens the command center menu; lg m -i filters and picks the default model, lg provider lists providers and their readiness, and lg st shows gateway health, the session pool and token metrics.">
+</p>
+
+One command starts each harness on the gateway. Credentials, the provider
+route and the live model catalog exist only inside the launched session, and
+your global configs stay untouched when it exits.
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/readme/demo/lg-cx.gif" width="100%" alt="lg cx -P grok-acp starts Codex CLI; Codex plans, edits fib.py with functools.lru_cache and runs it."><br><sub><b>Codex CLI</b> · <code>lg cx -P grok-acp</code></sub></td>
+    <td width="50%"><img src="assets/readme/demo/lg-cc.gif" width="100%" alt="lg cc -P grok-acp starts Claude Code, which writes unittest tests for fib() and runs them."><br><sub><b>Claude Code</b> · <code>lg cc -P grok-acp</code></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/readme/demo/lg-oc.gif" width="100%" alt="lg oc -P grok-acp starts OpenCode, which adds a command-line argument to fib.py and runs it with 15."><br><sub><b>OpenCode</b> · <code>lg oc -P grok-acp</code></sub></td>
+    <td width="50%"><img src="assets/readme/demo/lg-omp.gif" width="100%" alt="lg omp -P grok-acp starts Oh My Pi, which adds type hints and a docstring to fib() and shows git diff."><br><sub><b>Oh My Pi</b> · <code>lg omp -P grok-acp</code></sub></td>
+  </tr>
+</table>
+
+`lg top` follows the same traffic live in the terminal: running and recent
+turns with their cache hit rate, a per-turn inspector, and the model catalog.
+
+<p align="center">
+  <img src="assets/readme/demo/lg-top.gif" width="100%" alt="lg top lists turns from Codex, Claude Code, OpenCode and Oh My Pi with hit rate, tokens and latency, opens a turn inspector, and switches to the models tab.">
+</p>
+
+### Web dashboard: context and traces
+
+The dashboard at `http://127.0.0.1:8787/` (`lg ui`) shows what each harness
+sent, what Liftgate changed, and what reached the provider.
+
+**Overview.** Turns from every harness stream in while they run. Cache hit
+rate per turn and tool activity are charted, recent requests filter by
+harness, provider or session, and each row opens the turn's latency, token
+mix and tool calls.
+
+<p align="center">
+  <img src="assets/readme/demo/web-overview.gif" width="100%" alt="The Overview view shows running turns from four harnesses, the per-turn cache hit-rate chart and tool pulse, harness filter chips, and a turn detail sheet.">
+</p>
+
+**Full context.** Each captured turn traces the context through three stages:
+the raw harness input, Liftgate's provider-specific optimization, and the
+final upstream request. The timeline lists every message and tool round trip,
+the request structure shows where the tokens go, and **lg rewrites** diffs each
+change Liftgate made (for example a distilled system prompt) against the
+original.
+
+<p align="center">
+  <img src="assets/readme/demo/web-context.gif" width="100%" alt="A captured Oh My Pi turn: the three-stage pipeline shows the system prompt shrinking from 13.0 KB to 772 B and the tools from 11 to 7; the timeline, request structure with diff, lg rewrites and model output tabs follow.">
+</p>
+
+**Tool calls.** Every tool call from every harness, with its route (client
+round trip or answered by the gateway), duration, and full input and output.
+Patches render as diffs and Code Mode scripts with syntax highlighting. The I/O
+skyline plots one column per call.
+
+<p align="center">
+  <img src="assets/readme/demo/web-tools.gif" width="100%" alt="The Tool calls view: per-harness scorecards, the I/O skyline, the call stream filtered to patches and then CodeMode, and an inspector showing a patch diff and a Python eval script with its output.">
+</p>
+
+**Cache and usage.** Low-hit turns are kept with the reason the cache missed
+(cold start, partial hit, lost warm session) and the context composition.
+Usage and cost break down by day, model and provider.
+
+<p align="center">
+  <img src="assets/readme/demo/web-cache-usage.gif" width="100%" alt="The Cache view filters low-hit records by cause and opens one with its routing and context composition; the Usage view shows daily cost, tokens and cache hits, the token mix, and per-provider and per-model totals.">
+</p>
+
 ## Works with
 
 <table>

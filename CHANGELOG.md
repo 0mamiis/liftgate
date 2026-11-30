@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **README demo GIFs**: `README.md` and `README.zh-CN.md` have a new "See it in action" (实际效果) section with recordings of real sessions: the `lg` command center, `lg cx` / `lg cc` / `lg oc` / `lg omp` each completing a task through the gateway, `lg top`, and the dashboard's Overview, Full context (three-stage trace and lg rewrites), Tool calls and Cache & Usage views. The dashboard clips come in English and Chinese. The files are in `assets/readme/demo/`.
+
 ## [0.3.6] - 2026-12-01
 
 ### Added
