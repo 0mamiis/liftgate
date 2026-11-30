@@ -360,6 +360,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_set_context_capture::<B>),
         )
         .route("/api/telemetry/usage", get(handle_get_usage::<B>))
+        .route(QUOTA_PATH, get(handle_get_quota::<B>))
         .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
@@ -413,6 +414,7 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
     control_routes
         .merge(turn_routes)
         .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn(no_store_for_quota))
         .with_state(state)
 }
 
@@ -5099,6 +5101,92 @@ async fn handle_set_cache_config<B: AcpBackend>(
     Json(summary).into_response()
 }
 
+/// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
+/// stateful provider, read through its official CLI. Per-provider failures are reported inside
+/// the body, so the endpoint answers `200` whenever the request itself is valid.
+async fn handle_get_quota<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    // Every read may start provider CLIs and returns account data, so a cross-origin page must
+    // not trigger one. Browsers send `GET`s without `Origin` (and to a plain-HTTP host without
+    // `Sec-Fetch-*`), so a keyless gateway also requires a host DNS rebinding cannot reach,
+    // whoever asks.
+    let keyed = state.config.api_key.is_some();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .unwrap_or_default();
+    if !(keyed || rebinding_safe_host(host))
+        || !dashboard_origin_ok(&headers, keyed)
+        || !quota_client_ok(&headers, host, keyed)
+    {
+        return forbidden_origin_response();
+    }
+    // `?provider=` names no provider: rejected, never read as "every provider".
+    let only = match raw_query_param(&uri, "provider") {
+        None => None,
+        Some(raw) => match liftgate_types::provider::ProviderId::try_new(raw) {
+            Ok(id) => Some(id),
+            Err(_) => return invalid_provider_id_response(),
+        },
+    };
+    let force =
+        query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ctx = crate::quota::QuotaContext {
+        agy: state.backend.agy_launch(),
+        cwd: state
+            .config
+            .isolated_session_cwd
+            .clone()
+            .unwrap_or_else(std::env::temp_dir),
+        limits: liftgate_provider_quota::QuotaLimits::default(),
+    };
+    let report =
+        crate::quota::read_quota_report(state.telemetry.provider_registry(), ctx, only, force)
+            .await;
+    Json(report).into_response()
+}
+
+/// The trimmed value of `key` in the query string, empty included.
+fn raw_query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == key).then_some(v.trim())
+    })
+}
+
+/// Header the dashboard sends with quota reads, and that direct clients of a keyless gateway
+/// on a non-loopback address must send too (any value).
+const QUOTA_CLIENT_HEADER: &str = "x-liftgate-client";
+
+/// Over plain HTTP to a non-loopback address, a browser sends neither `Origin` nor
+/// `Sec-Fetch-Site` on a cross-site no-CORS `GET` (`<img src>`), so any page could start the
+/// CLIs of a keyless gateway there; and a page on another port of the same address is
+/// `same-site`. Without `Origin`, such a request must be `same-origin` (or user-initiated,
+/// `none`) or carry [`QUOTA_CLIENT_HEADER`], which a no-CORS request cannot send: a page can
+/// only add it after a CORS preflight, and then its `Origin` shows. Loopback hosts are exempt:
+/// browsers always send `Sec-Fetch-Site` to them, and loopback pages may use the gateway.
+fn quota_client_ok(headers: &HeaderMap, host: &str, api_key_configured: bool) -> bool {
+    let site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    api_key_configured
+        || headers.contains_key(header::ORIGIN)
+        || site.eq_ignore_ascii_case("same-origin")
+        || site.eq_ignore_ascii_case("none")
+        || is_loopback_host(&authority_host(host))
+        || headers
+            .get(QUOTA_CLIENT_HEADER)
+            .is_some_and(|v| !v.is_empty())
+}
+
 fn telemetry_error(status: StatusCode, kind: &'static str, message: String) -> Response {
     (
         status,
@@ -5587,13 +5675,7 @@ async fn handle_ui_static<B: AcpBackend>(
             return StatusCode::NOT_FOUND.into_response();
         };
 
-        let mime = guess_mime_type(&target_file);
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime)],
-            Bytes::from(bytes),
-        )
-            .into_response();
+        return ui_file(guess_mime_type(&target_file), Bytes::from(bytes));
     }
 
     if !state.embedded_ui.is_empty() {
@@ -5610,13 +5692,10 @@ async fn handle_ui_static<B: AcpBackend>(
                 })?
             });
         if let Some((matched_path, bytes)) = found {
-            let mime = guess_mime_type(StdPath::new(matched_path));
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
+            return ui_file(
+                guess_mime_type(StdPath::new(matched_path)),
                 Bytes::from_static(bytes),
-            )
-                .into_response();
+            );
         }
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -5646,6 +5725,38 @@ fn guess_mime_type(path: &StdPath) -> &'static str {
         Some("woff") => "font/woff",
         _ => "application/octet-stream",
     }
+}
+
+/// A dashboard file. Only the dashboard's own origin may frame it: a framed dashboard would
+/// make its (legitimate) requests on behalf of the framing page, starting quota CLIs or
+/// clicking provider changes.
+fn ui_file(mime: &'static str, body: Bytes) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'self'"),
+            (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Path of the plan-quota endpoint.
+const QUOTA_PATH: &str = "/api/telemetry/quota";
+
+/// Every response on the quota path (answers, refusals, `405`s and CORS preflights alike) is
+/// `Cache-Control: no-store`: account data and the guards' verdicts must never come from an
+/// HTTP cache. Outermost, so nothing answers around it.
+async fn no_store_for_quota(req: Request, next: Next) -> Response {
+    let quota = req.uri().path() == QUOTA_PATH;
+    let mut resp = next.run(req).await;
+    if quota {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
 async fn cors_middleware(req: Request, next: Next) -> Response {
@@ -5715,7 +5826,7 @@ async fn handle_set_active_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetActiveProviderPayload =
@@ -5737,7 +5848,7 @@ async fn handle_set_optimization_policy<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetOptimizationPayload = match read_authenticated_json_body(&state, http_req).await
@@ -5815,6 +5926,7 @@ async fn handle_reload_providers<B: AcpBackend>(
     match state.telemetry.provider_registry().reload_from_disk() {
         Ok(reloaded) => {
             let registry = state.telemetry.provider_registry();
+            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
             tokio::spawn(async move { registry.refresh_http_catalogs(None).await });
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "reloaded": reloaded })).into_response()
@@ -5823,46 +5935,78 @@ async fn handle_reload_providers<B: AcpBackend>(
     }
 }
 
-/// Browser requests that change provider state must be same-origin, and without a gateway API
-/// key the host must be loopback or an IP literal (defeats cross-site forms and DNS rebinding that
-/// could re-point an endpoint at an attacker while keeping a stored key). Non-browser clients
-/// send no `Origin` and are unaffected.
-fn provider_mutation_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
-    let Some(origin) = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return true;
-    };
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let origin_authority = origin.split_once("://").map_or("", |(_, rest)| rest);
-    let hostname = |authority: &str| -> String {
-        let without_port = match authority.rsplit_once(':') {
-            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
-            _ => authority,
+/// Browser requests to provider endpoints (state changes, and quota reads that start provider
+/// CLIs) must come from the dashboard: loopback pages may talk to a loopback gateway on any port
+/// (the dashboard can run on its own `--ui-listen` port or the Vite dev server), other pages
+/// only to their own authority. Without a gateway API key the host must also be loopback or an
+/// IP literal, which defeats DNS rebinding. Browsers omit `Origin` on same-origin `GET`s,
+/// navigations and no-CORS subresources; then `Sec-Fetch-Site` tells them apart, `cross-site`
+/// is rejected and the host rule still applies. Clients that send neither header (`curl`,
+/// `lg`) are not browsers and pass.
+fn dashboard_origin_ok(headers: &HeaderMap, api_key_configured: bool) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = header("host").unwrap_or_default();
+    let host_name = authority_host(host);
+    let host_trusted = api_key_configured || rebinding_safe_host(host);
+    let Some(origin) = header("origin") else {
+        return match header("sec-fetch-site") {
+            None => true,
+            Some(site) if site.eq_ignore_ascii_case("cross-site") => false,
+            Some(_) => host_trusted,
         };
-        without_port.trim_matches(['[', ']']).to_ascii_lowercase()
     };
-    let is_loopback = |h: &str| {
-        h == "localhost"
-            || h.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    };
-    let (origin_host, host_name) = (hostname(origin_authority), hostname(host));
-    if is_loopback(&origin_host) && is_loopback(&host_name) {
+    let (scheme, origin_authority) = origin.split_once("://").unwrap_or(("", ""));
+    // Loopback pages may use a loopback gateway on any port and scheme.
+    if is_loopback_host(&authority_host(origin_authority)) && is_loopback_host(&host_name) {
         return true;
     }
-    origin_authority.eq_ignore_ascii_case(host)
-        && (api_key_configured || host_name.parse::<std::net::IpAddr>().is_ok())
+    if !origin_authority.eq_ignore_ascii_case(host) {
+        return false;
+    }
+    if api_key_configured {
+        return true;
+    }
+    // Keyless, only the gateway's own origin is the dashboard. The gateway serves plain HTTP,
+    // and an explicit port pins the listener: without one, `http://ip` (port 80) and
+    // `https://ip` (port 443, a TLS proxy in front) share an authority but are two origins.
+    scheme.eq_ignore_ascii_case("http") && has_explicit_port(host) && host_trusted
+}
+
+/// Whether `authority` (`host:port`, `[v6]:port`) names its port.
+fn has_explicit_port(authority: &str) -> bool {
+    authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && (!host.starts_with('[') || host.ends_with(']'))
+    })
+}
+
+/// The lowercase host of an `authority` (`host[:port]`, IPv6 without brackets).
+fn authority_host(authority: &str) -> String {
+    let without_port = match authority.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    without_port.trim_matches(['[', ']']).to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A loopback or IP-literal `authority`: a page served under another name cannot rebind to it.
+fn rebinding_safe_host(authority: &str) -> bool {
+    let host = authority_host(authority);
+    is_loopback_host(&host) || host.parse::<std::net::IpAddr>().is_ok()
 }
 
 fn forbidden_origin_response() -> Response {
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "provider changes must come from the dashboard origin" } })),
+        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "this request must come from the dashboard origin" } })),
     )
         .into_response()
 }
@@ -5942,7 +6086,7 @@ async fn handle_upsert_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: UpsertProviderPayload = match read_authenticated_json_body(&state, http_req).await
@@ -5974,7 +6118,7 @@ async fn handle_remove_provider<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: TestProviderPayload = match read_authenticated_json_body(&state, http_req).await {
@@ -5988,6 +6132,7 @@ async fn handle_remove_provider<B: AcpBackend>(
     match registry.remove_provider(&id) {
         Ok(removed) => {
             registry.set_discovered_models(&id, Vec::new());
+            registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
             state.telemetry.notify_change();
             Json(json!({
                 "ok": true,
@@ -6005,7 +6150,7 @@ async fn handle_set_provider_enabled<B: AcpBackend>(
     State(state): State<AppState<B>>,
     http_req: Request,
 ) -> Response {
-    if !provider_mutation_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
+    if !dashboard_origin_ok(http_req.headers(), state.config.api_key.is_some()) {
         return forbidden_origin_response();
     }
     let payload: SetProviderEnabledPayload =

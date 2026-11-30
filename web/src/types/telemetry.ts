@@ -100,6 +100,8 @@ export interface ProviderTelemetrySummary {
   fast_model?: string | null;
   title_model?: string | null;
   spill_enabled: boolean;
+  /** Opaque; changes whenever a setting deciding the provider's account changes (0.3.3+). */
+  launch_revision?: string | null;
 }
 
 /** Credential source of a provider profile (the key itself is never sent to the dashboard). */
@@ -1064,4 +1066,75 @@ export interface PricingResponse {
   currency: string;
   defaults_as_of: string;
   entries: ModelPricingEntry[];
+}
+
+/* ---------- Plan quota (`GET /api/telemetry/quota`) ---------- */
+
+export type QuotaMeterStatus = "active" | "exhausted" | "paused" | "unknown" | (string & {});
+
+/** One rolling allowance window (5-hour, weekly, billing period, spend cap). */
+export interface QuotaMeter {
+  id: string;
+  /** Provider wording, used when the window length alone does not name the meter. */
+  label?: string | null;
+  /** Window length in minutes (300 = 5 hours, 10080 = weekly). */
+  window_mins?: number | null;
+  /** Share still available, 0..1; absent when the provider reports only the window. */
+  remaining?: number | null;
+  resets_at_unix_ms?: number | null;
+  status: QuotaMeterStatus;
+  /** Provider explanation of this meter. */
+  note?: string | null;
+}
+
+/** Meters that share one pool (a model family, a metered limit). */
+export interface QuotaGroup {
+  id: string;
+  label: string;
+  models?: string | null;
+  meters: QuotaMeter[];
+}
+
+export interface QuotaCredits {
+  balance?: string | null;
+  unlimited: boolean;
+  /** One-off full resets the account can redeem. */
+  reset_credits?: number | null;
+}
+
+export interface QuotaSnapshot {
+  plan?: string | null;
+  note?: string | null;
+  groups: QuotaGroup[];
+  credits?: QuotaCredits | null;
+  /** The provider says plan usage is blocked right now, whatever the meters show. */
+  blocked?: boolean;
+}
+
+export type QuotaFailureKind =
+  | "not_installed"
+  | "signed_out"
+  | "unsupported"
+  | "timeout"
+  | "upstream"
+  | "malformed"
+  | "unknown"
+  | (string & {});
+
+export interface ProviderQuota {
+  provider_id: string;
+  display_name: string;
+  driver: ProviderDriverKind;
+  /** `launch_revision` of the profile the answer was read with (absent before 0.3.3). */
+  launch_revision?: string | null;
+  /** When `snapshot` (or, without one, the failure) was read. */
+  fetched_at_unix_ms: number;
+  cached: boolean;
+  /** With `error` too: the newest read failed for a passing reason and this is the last good answer. */
+  snapshot?: QuotaSnapshot | null;
+  error?: { kind: QuotaFailureKind; message: string } | null;
+}
+
+export interface QuotaReport {
+  providers: ProviderQuota[];
 }

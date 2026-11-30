@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-11-30
+
+### Added
+- **Plan quota for every subscription provider** (#36): the **Usage** view has a 套餐额度 (Plan quota) tab of its own (`#/usage/quota`), separate from usage and cost, showing what is left of each plan window of `agy`, `codex app-server` and `grok`, when it resets, and the plan's credits. Each meter is one aligned line (window, bar, share left, reset); used-up meters turn red, a plan the provider blocks is marked 已受限, and providers without a plan quota (CLI not installed, API-key login) are left out. Providers are read independently, again in the background after turns on them (at most once a minute) and after a window resets; a failed refresh keeps the last answer, marked 刷新失败.
+- **`GET /api/telemetry/quota[?provider=<id>][&refresh=1]`** reads quota only through each CLI's official interface and login (`agy -p /usage --output-format json`, `codex app-server` `account/read` + `account/rateLimits/read`, `grok agent stdio` `_x.ai/billing`), starting the CLI exactly as a turn would. Reads are bounded (30 s, 1 MiB stdout, process group killed on drop) and single-flight cached (60 s, transient failures 15 s, forced refreshes at most every 5 s per provider). A transient failure answers with the same login's last good snapshot next to the `error`; failures carry a stable `kind` and never CLI output. API-key logins answer `unsupported` without starting anything.
+- `GET /api/telemetry/providers` reports an opaque `launch_revision` per provider, so the dashboard never shows one login's quota under another.
+- New `liftgate-provider-quota` crate: zero-sized `QuotaSource` drivers behind a one-byte `QuotaDriver` enum, pure parsers and the cache. Quota wire types live in `liftgate_types::quota`.
+
+Thanks to @Lacia1803 for the idea and the first implementation, reading Antigravity's `/usage` through its official CLI (#35).
+
+### Fixed
+- On Windows, a `codex` or `grok` installed with npm starts through its `.cmd` shim instead of the extensionless shell script npm puts next to it.
+
+### Security
+- The provider endpoints' same-origin guard, now shared by the quota endpoint, also covers browser requests without `Origin` (`Sec-Fetch-Site: cross-site` is rejected) and DNS rebinding (a keyless gateway refuses browser requests addressed to a DNS name). A keyless gateway accepts a browser `Origin` only when it is exactly `http://<host>:<port>`; put a gateway key on one served through a TLS proxy before writing to it from the dashboard. On a non-loopback keyless gateway, a quota request without `Origin` must be same-origin or send `X-Liftgate-Client`, and quota responses are `Cache-Control: no-store`.
+- Dashboard files are served with `Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`, so another site cannot frame the dashboard.
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

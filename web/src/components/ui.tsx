@@ -487,26 +487,73 @@ export interface TabOption<T extends string> {
   count?: number;
 }
 
+/** Props of the panel a tab of `<Tabs idPrefix>` controls. */
+export function tabPanelProps(idPrefix: string, value: string): {
+  id: string;
+  role: "tabpanel";
+  "aria-labelledby": string;
+  tabIndex: 0;
+} {
+  return {
+    id: `${idPrefix}-panel-${value}`,
+    role: "tabpanel",
+    "aria-labelledby": `${idPrefix}-tab-${value}`,
+    tabIndex: 0,
+  };
+}
+
+/**
+ * A row of tabs. One tab stop: arrow keys, Home and End move between tabs and select them.
+ * With `idPrefix`, each tab names the panel it controls (see [`tabPanelProps`]).
+ */
 export function Tabs<T extends string>({
   value,
   onChange,
   tabs,
   ariaLabel,
+  idPrefix,
 }: {
   value: T;
   onChange: (value: T) => void;
   tabs: ReadonlyArray<TabOption<T>>;
   ariaLabel: string;
+  idPrefix?: string;
 }): React.JSX.Element {
+  const buttons = React.useRef<Array<HTMLButtonElement | null>>([]);
+  const current = Math.max(
+    0,
+    tabs.findIndex((tab) => tab.value === value),
+  );
+  const onKeyDown = (event: React.KeyboardEvent): void => {
+    const count = tabs.length;
+    const moves: Partial<Record<string, number>> = {
+      ArrowRight: (current + 1) % count,
+      ArrowLeft: (current - 1 + count) % count,
+      Home: 0,
+      End: count - 1,
+    };
+    const next = moves[event.key];
+    const tab = next === undefined ? undefined : tabs[next];
+    if (next === undefined || !tab) return;
+    event.preventDefault();
+    buttons.current[next]?.focus();
+    if (tab.value !== value) onChange(tab.value);
+  };
   return (
-    <div className="lg-tabs" role="tablist" aria-label={ariaLabel}>
-      {tabs.map((tab) => (
+    <div className="lg-tabs" role="tablist" aria-label={ariaLabel} onKeyDown={onKeyDown}>
+      {tabs.map((tab, index) => (
         <button
           key={tab.value}
+          ref={(el) => {
+            buttons.current[index] = el;
+          }}
           type="button"
           role="tab"
           className="lg-tab"
+          id={idPrefix ? `${idPrefix}-tab-${tab.value}` : undefined}
+          aria-controls={idPrefix ? `${idPrefix}-panel-${tab.value}` : undefined}
           aria-selected={tab.value === value}
+          tabIndex={index === current ? 0 : -1}
           onClick={() => onChange(tab.value)}
         >
           {tab.label}

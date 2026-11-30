@@ -47,10 +47,23 @@ use crate::{
 
 const MAX_STDERR_LINES: usize = 100;
 
+/// How a backend launches `agy`, so `agy /usage` quota reads run the same program behind the
+/// same proxy as its turns.
+#[derive(Clone, Debug)]
+pub struct AgyLaunch {
+    pub binary: PathBuf,
+    pub proxy: Option<ProxyUrl>,
+}
+
 /// Static-dispatch trait abstracting ACP agent operations so HTTP handlers & session pooling
 /// run with zero `dyn` overhead and deterministic mockability in tests.
 pub trait AcpBackend: Send + Sync + 'static {
     fn available_models(&self) -> Vec<AvailableModel>;
+
+    /// How this backend starts `agy acp`, reused for `agy /usage` quota reads.
+    fn agy_launch(&self) -> Option<AgyLaunch> {
+        None
+    }
 
     /// Returns cached models or triggers a one-shot warm-up probe when empty (e.g. right after sign-in).
     fn refresh_models_if_empty(&self) -> impl Future<Output = Vec<AvailableModel>> + Send {
@@ -154,6 +167,10 @@ impl<T: AcpBackend> AcpBackend for Option<T> {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.as_ref()
             .map_or_else(Vec::new, AcpBackend::available_models)
+    }
+
+    fn agy_launch(&self) -> Option<AgyLaunch> {
+        self.as_ref().and_then(AcpBackend::agy_launch)
     }
 
     fn refresh_models_if_empty(&self) -> impl Future<Output = Vec<AvailableModel>> + Send {
@@ -1066,6 +1083,13 @@ const fn should_respawn_on_session_new_error(err: &AcpError) -> bool {
 impl AcpBackend for Arc<LiveAcpClient> {
     fn available_models(&self) -> Vec<AvailableModel> {
         self.models_rx.borrow().to_vec()
+    }
+
+    fn agy_launch(&self) -> Option<AgyLaunch> {
+        Some(AgyLaunch {
+            binary: self.cfg.binary_path.clone(),
+            proxy: self.cfg.agy_proxy.clone(),
+        })
     }
 
     async fn refresh_models_if_empty(&self) -> Vec<AvailableModel> {

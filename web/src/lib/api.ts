@@ -10,6 +10,7 @@ import type {
   ModelPrice,
   OptimizationMode,
   OptimizationPolicy,
+  QuotaReport,
   PricingResponse,
   ProviderDetail,
   ProviderProbeFailure,
@@ -130,6 +131,11 @@ export interface GatewayClient {
 
   /** Everything recorded, or only the usage within `range`. */
   usage(range?: UsageRange): Promise<UsageResponse>;
+  /**
+   * Plan quota of every enabled stateful provider, or only `provider`. `refresh` asks the
+   * gateway to skip its short cache (it still reuses an answer a few seconds old).
+   */
+  quota(options?: { provider?: string; refresh?: boolean }): Promise<QuotaReport>;
   /** Usage per interval between consecutive `bounds` (ascending unix ms, e.g. local midnights). */
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse>;
   resetUsage(): Promise<UsageSummary>;
@@ -173,11 +179,14 @@ export class HttpGatewayClient implements GatewayClient {
     return headers;
   }
 
-  private async request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+  private async request<T>(
+    path: string,
+    init?: { method?: string; body?: unknown; headers?: Record<string, string> },
+  ): Promise<T> {
     const hasBody = init?.body !== undefined;
     const resp = await fetch(`${this.base}${path}`, {
       method: init?.method ?? "GET",
-      headers: this.headers(hasBody),
+      headers: { ...this.headers(hasBody), ...init?.headers },
       body: hasBody ? JSON.stringify(init?.body) : undefined,
     });
     if (!resp.ok) {
@@ -325,6 +334,18 @@ export class HttpGatewayClient implements GatewayClient {
         ? `/api/telemetry/usage?from=${Math.floor(range.from)}&to=${Math.floor(range.to)}`
         : "/api/telemetry/usage",
     );
+  }
+
+  quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
+    const params = new URLSearchParams();
+    if (options.provider) params.set("provider", options.provider);
+    if (options.refresh) params.set("refresh", "1");
+    const query = params.toString();
+    // A keyless gateway on a LAN address answers quota reads only to clients that name
+    // themselves, which a cross-site `<img src>` cannot.
+    return this.request(query ? `/api/telemetry/quota?${query}` : "/api/telemetry/quota", {
+      headers: { "X-Liftgate-Client": "dashboard" },
+    });
   }
 
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse> {
