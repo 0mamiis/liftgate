@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-11-30
+
+### Fixed
+- **Plain answers labeled `commentary` on `/v1/responses`** (#41): a pause of 450 ms or more after a sentence used to close the open message as `phase: "commentary"` even when no tool call followed. `codex exec` then printed only the text after the pause, and Hermes, finding no `final_answer`, repeated the answer and started an empty follow-up turn. A message is now closed as `commentary` only when a tool call, web search/fetch or reasoning step follows it, and the rest of the turn's text is one `final_answer`. In the Codex TUI, a one-line preamble before a slowly generated tool call now stays open until the call arrives, so the "Working" indicator can stay hidden during that wait.
+- **pi and dsh detected as OpenCode** (#37): any four of `read`/`write`/`edit`/`bash`/`glob`/`grep`, or a `subagent` tool, made the gateway treat the caller as OpenCode and replace pi's and dsh's own system prompts with OpenCode's. These lowercase tool sets now count as OpenCode only with OpenCode's camelCase `filePath`/`oldString` file schema or an OpenCode-only tool (`webfetch`, `todowrite`, string-command `shell`, `question`, …). `skill` and `subagent` no longer count on their own, and a `file_path`/`old_string` or pi `edits` file schema also rules out a Codex match, so pi, dsh and other unknown harnesses keep their prompts.
+
+Thanks to @lacioris for the detailed reports and reproductions (#37, #41).
+
 ## [0.3.3] - 2026-11-30
 
 ### Added
