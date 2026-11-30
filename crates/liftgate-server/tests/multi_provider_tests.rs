@@ -2253,6 +2253,108 @@ async fn streaming_http_provider_propagates_pre_sse_401_402_and_429_status_codes
     assert_eq!(r429.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+#[tokio::test]
+async fn anthropic_prompt_too_long_rolls_codex_into_auto_compaction() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = read_raw_http_body(&mut sock).await;
+                let resp = concat!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",",
+                    "\"message\":\"Prompt is too long: 1000001 tokens > 1000000 tokens for the model context window.\"}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = ProviderRegistryConfig::default();
+    let kiro_id = ProviderId::try_new("kiro").unwrap();
+    let mut kiro =
+        ProviderProfileConfig::builtin(kiro_id.clone(), ProviderDriverKind::AnthropicMessages);
+    kiro.endpoint = Some(format!("http://{addr}"));
+    kiro.auth = ApiKeySource::None;
+    kiro.force_direct_proxy = true;
+    cfg.upsert(kiro);
+    let registry = ProviderRuntimeRegistry::in_memory(cfg, None);
+    let (router, telemetry) = build_test_router(registry, None);
+    let catalog = telemetry
+        .provider_registry()
+        .catalog_for(&kiro_id)
+        .unwrap_or_default();
+    let limits = liftgate_types::provider::ModelContextLimits::for_model(
+        "claude-opus-5-5",
+        ProviderDriverKind::AnthropicMessages,
+        &catalog,
+    );
+    let window = limits.context_window.max(limits.harness_context_window);
+
+    let post = |originator: Option<&'static str>| {
+        let router = router.clone();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/p/kiro/v1/responses")
+                .header("content-type", "application/json");
+            if let Some(originator) = originator {
+                req = req.header("originator", originator);
+            }
+            router
+                .oneshot(
+                    req.body(Body::from(
+                        json!({
+                            "model": "claude-opus-5-5",
+                            "stream": true,
+                            "input": [{"role": "user", "content": "continue"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // The overflow arrives before SSE opens; Codex still gets a stream it can continue.
+    let resp = post(Some("codex-tui")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse = String::from_utf8(
+        to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let (_, completed) = sse
+        .split_once("event: response.completed\ndata: ")
+        .unwrap_or_else(|| panic!("no response.completed in {sse}"));
+    let completed: Value =
+        serde_json::from_str(completed.lines().next().unwrap_or_default()).unwrap();
+    assert_eq!(completed["response"]["status"], "completed");
+    assert_eq!(completed["response"]["end_turn"], false);
+    assert_eq!(completed["response"]["model"], "claude-opus-5-5");
+    assert!(
+        completed["response"]["usage"]["input_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            > window
+    );
+
+    // Other clients keep the standard error their own compaction recognizes.
+    let resp = post(None).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "context_length_exceeded");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn codex_app_server_uses_hosted_web_and_forwards_images() {

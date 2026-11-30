@@ -1327,6 +1327,135 @@ async fn sse_context_overflow_emits_standard_codex_and_claude_code_compact_error
     assert!(anth_sse_text.contains("prompt is too long: 200001 tokens > 200000 maximum"));
 }
 
+async fn post_codex_responses(app: &axum::Router, body: Value) -> (StatusCode, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "codex-tui")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn sse_event_data(sse: &str, event: &str) -> Option<Value> {
+    let marker = format!("event: {event}\ndata: ");
+    let (_, rest) = sse.split_once(&marker)?;
+    let line = rest.lines().next()?;
+    serde_json::from_str(line).ok()
+}
+
+#[tokio::test]
+async fn codex_context_overflow_completes_with_end_turn_false_so_codex_compacts() {
+    let overflow = || MockScript::RpcError {
+        code: -32603,
+        message: "Context window exceeded: maximum context length reached".to_owned(),
+    };
+    let backend = Arc::new(MockAcpBackend::new((0..5).map(|_| overflow()).collect()));
+    let app = test_app(Arc::clone(&backend), 30);
+    let limits = liftgate_types::provider::ModelContextLimits::for_model(
+        "gemini-4-carbon-high",
+        liftgate_types::provider::ProviderDriverKind::AgyAcp,
+        &[],
+    );
+    let window = limits.context_window.max(limits.harness_context_window);
+    let sampling = json!({
+        "model": "gemini-4-carbon-high",
+        "stream": true,
+        "input": [{"role": "user", "content": "Fix the config loader."}]
+    });
+
+    // 1. Codex gets a completed response it must continue, with usage that fills its window,
+    //    so it runs its mid-turn auto-compaction instead of ending the turn on an error.
+    let (status, sse) = post_codex_responses(&app, sampling.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!sse.contains("response.failed"), "{sse}");
+    let completed = sse_event_data(&sse, "response.completed").expect("response.completed");
+    assert_eq!(completed["response"]["status"], "completed");
+    assert_eq!(completed["response"]["end_turn"], false);
+    let input_tokens = completed["response"]["usage"]["input_tokens"]
+        .as_u64()
+        .expect("usage.input_tokens");
+    assert!(input_tokens > window, "{input_tokens} <= {window}");
+    assert_eq!(completed["response"]["usage"]["total_tokens"], input_tokens);
+    let created = sse_event_data(&sse, "response.created").expect("response.created");
+    assert!(created["response"].get("end_turn").is_none());
+
+    // 2. The identical resend (Codex with auto-compaction off) gets the real error.
+    let (status, sse) = post_codex_responses(&app, sampling).await;
+    assert_eq!(status, StatusCode::OK);
+    let failed = sse_event_data(&sse, "response.failed").expect("response.failed");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+
+    // 3. Non-streaming requests roll over too.
+    let (status, body) = post_codex_responses(
+        &app,
+        json!({
+            "model": "gemini-4-carbon-high",
+            "input": [{"role": "user", "content": "Fix the config writer."}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["end_turn"], false);
+    assert!(body["usage"]["input_tokens"].as_u64().unwrap_or_default() > window);
+
+    // 4. A compaction request keeps the error: Codex trims its oldest item and retries it.
+    let (_, sse) = post_codex_responses(
+        &app,
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "tools": [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}],
+            "input": [
+                {"role": "user", "content": "Fix the config loader."},
+                {"role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task."}
+            ]
+        }),
+    )
+    .await;
+    let failed = sse_event_data(&sse, "response.failed").expect("compaction keeps the error");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+
+    // 5. So does the first request after a compaction: compacting again would not shrink it.
+    let (_, sse) = post_codex_responses(
+        &app,
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "input": [
+                {"role": "user", "content": "Fix the config loader."},
+                {"role": "user", "content": format!(
+                    "{}\nRenamed the loader; tests still fail.",
+                    liftgate_types::session_key::CODEX_COMPACTION_SUMMARY_PREFIX
+                )}
+            ]
+        }),
+    )
+    .await;
+    let failed = sse_event_data(&sse, "response.failed").expect("post-compaction keeps the error");
+    assert_eq!(
+        failed["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+}
+
 #[tokio::test]
 async fn clients_receive_context_occupancy_without_double_counting_thought_or_cache() {
     let backend = Arc::new(MockAcpBackend::new(vec![

@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     acp_client::AcpBackend,
+    codex_rollover::RolloverLedger,
     mcp_bridge::{McpSessionHandle, McpToolCallReply},
     telemetry::unix_timestamp_ms,
 };
@@ -260,6 +261,7 @@ pub struct SessionPool {
     max_stored_response_bytes: usize,
     lifecycle_seq: watch::Sender<u64>,
     inner: Mutex<PoolInner>,
+    codex_rollovers: RolloverLedger,
 }
 
 struct PoolInner {
@@ -355,7 +357,13 @@ impl SessionPool {
                 total_sessions_closed_or_evicted: 0,
                 last_activity_unix_ms: unix_timestamp_ms(),
             }),
+            codex_rollovers: RolloverLedger::default(),
         }
+    }
+
+    /// Requests that recently got a context-overflow rollover (see `codex_rollover`).
+    pub(crate) const fn codex_rollovers(&self) -> &RolloverLedger {
+        &self.codex_rollovers
     }
 
     /// Global byte ceiling across cached idle ACP sessions.
