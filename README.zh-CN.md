@@ -26,15 +26,15 @@ Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其�
 
 ## 为什么用 Liftgate
 
-1. **订阅变成安全的 API。** Liftgate 像编辑器一样驱动 Antigravity、Codex 或 Grok Build 订阅的官方智能体 CLI（`agy acp`、`codex app-server`、`grok agent stdio`），并通过本地 MCP 桥把 Harness 的工具注入会话（Codex 以 dynamic tools 的形式接收）。对 Harness 来说，它就是一个标准 API。订阅凭据始终留在 CLI 内部，CLI 运行在空目录而不是你的项目里，工具调用都在 Harness 中按其自身权限执行，全程不做任何逆向（[为什么是 ACP](docs/architecture.md#why-acp)）。
-2. **每个模型在每个 Harness 中都以最佳状态运行。** 最初为 ACP 打造的上下文优化现在适用于所有 Provider：精简臃肿的 Harness 系统提示词，把超大工具目录折叠为命名空间入口并由网关本地检索，引导各 Harness 的 Code Mode（Codex `exec`、OpenCode `execute`、Oh My Pi `eval`），并在 Harness 执行前修复出错的 Code Mode 脚本与补丁。各 Provider 的特殊要求也一并处理：Anthropic 缓存断点、Gemini 思考签名与 Schema、`previous_response_id` 历史。`passthrough` 则原样转发 Harness 上下文，方便对比（[优化模式](docs/providers.zh-CN.md#优化模式)）。
-3. **全链路追踪驱动持续进化。** 每次工具调用都会连同输入、输出和错误一起记录；失败的轮次以及含失败工具调用的轮次会保存完整请求；开启完整上下文捕获后，每一轮都会按 Harness 原始输入、Liftgate 改写后、Provider 实际收到的三种形态保存。第 2 点的优化正是依据这些记录（尤其是失败记录）打磨的：每次改进都让模型在 Harness 中表现更好，新的记录又指出下一步该改什么，形成持续的递归自我改进（RSI）循环（[监控面板](docs/usage.zh-CN.md#监控面板)）。
+1. **订阅变成安全的 API。** Liftgate 像编辑器一样驱动 Antigravity、Codex 或 Grok Build 订阅的官方智能体 CLI（`agy acp`、`codex app-server`、`grok agent stdio`），Harness 看到的就是一个标准 API。订阅凭据始终留在 CLI 内部，CLI 运行在空目录而不是你的项目里，工具调用都在 Harness 中按其自身权限执行，全程不做任何逆向（[为什么是 ACP](docs/architecture.md#why-acp)）。
+2. **每个模型在每个 Harness 中都以最佳状态运行。** Liftgate 精简臃肿的系统提示词，把超大工具目录折叠为可检索的命名空间入口，引导各 Harness 的 Code Mode（Codex `exec`、OpenCode `execute`、Oh My Pi `eval`），并在 Harness 执行前修复出错的脚本与补丁。各 Provider 的特殊要求也一并处理，例如 Anthropic 缓存断点、Gemini 思考签名和 `previous_response_id` 历史。`passthrough` 模式原样转发上下文，方便对比（[优化模式](docs/providers.zh-CN.md#优化模式)）。
+3. **全链路追踪驱动持续进化。** 每次工具调用都连同输入、输出和错误一起记录；失败的轮次以及含失败工具调用的轮次会保留完整请求；开启完整上下文捕获后，每一轮都按 Harness 原始输入、Liftgate 改写后、Provider 实际收到的三种形态保存。第 2 点的优化正是依据这些记录（尤其是失败记录）打磨的，每次改进又会产生下一轮的记录，形成持续的递归自我改进（RSI）循环（[监控面板](docs/usage.zh-CN.md#监控面板)）。
 
 会话始终留在它开始时的 Provider 上；遇到 `429` 时直接在你请求的模型上返回，不会换个模型或 Provider 重试（[Provider 指南](docs/providers.zh-CN.md)）。
 
 ## 实际效果
 
-以下都是真实录制：在一个小型演示仓库中用 `lg` 启动各个 Harness，交给它一个任务，并路由到 Grok 4.7（`-P grok-acp`）。加速播放的片段（主要是等待模型）会在右上角标出倍速。
+以下都是真实录制：在一个小型演示仓库中用 `lg` 启动各个 Harness，交给它一个任务，并路由到 Grok 4.7（`-P grok-acp`）。加速播放的片段会在右上角标出倍速。
 
 ### 终端里的 `lg`
 
@@ -44,8 +44,6 @@ Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其�
 
 <details>
 <summary>更多片段：Codex CLI、Claude Code、OpenCode 与 Oh My Pi 会话，以及 <code>lg top</code></summary>
-
-每个启动器只把网关、Provider 路由和模型目录作用于它启动的会话，不改动全局配置。
 
 <table>
   <tr>
@@ -140,7 +138,7 @@ curl -fsSL https://raw.githubusercontent.com/acking-you/liftgate/main/scripts/in
 irm https://raw.githubusercontent.com/acking-you/liftgate/main/scripts/install.ps1 | iex
 ```
 
-`LIFTGATE_VERSION=v0.2.5` 指定版本，`LIFTGATE_BIN_DIR` 指定安装目录，`LIFTGATE_NO_MODIFY_PATH=1` 不修改 `PATH`。`lg upgrade` 可原地升级。
+`LIFTGATE_VERSION=v0.3.6` 指定版本，`LIFTGATE_BIN_DIR` 指定安装目录，`LIFTGATE_NO_MODIFY_PATH=1` 不修改 `PATH`。`lg upgrade` 可原地升级。
 
 <details>
 <summary>其它 CLI 安装方式（<code>cargo binstall</code>、手动下载、源码编译）</summary>
@@ -207,11 +205,9 @@ lg down                          # 停止后台网关
 
 | | |
 | --- | --- |
-| **使用** | [使用指南](docs/usage.zh-CN.md) · [Provider](docs/providers.zh-CN.md) · [远端部署](docs/remote.zh-CN.md) · [Codex CLI](docs/usage.zh-CN.md#codex-cli) · [Claude Code](docs/usage.zh-CN.md#claude-code) · [OpenCode](docs/usage.zh-CN.md#opencode) · [Oh My Pi](docs/usage.zh-CN.md#oh-my-piomp) · [监控面板](docs/usage.zh-CN.md#监控面板) · [参数](docs/usage.zh-CN.md#参数与环境变量) |
-| **参考** | [API](docs/api.md) · [架构](docs/architecture.md) |
+| **使用** | [使用指南](docs/usage.zh-CN.md) · [Provider](docs/providers.zh-CN.md) · [远端部署](docs/remote.zh-CN.md) · [监控面板](docs/usage.zh-CN.md#监控面板) · [参数](docs/usage.zh-CN.md#参数与环境变量) |
+| **参考** | [API](docs/api.md) · [架构](docs/architecture.md) · [全部文档](docs/README.md)（多为英文） |
 | **项目** | [更新日志](CHANGELOG.md) · [Rust 规范](docs/2026-11-09-RUST.md) · [AGENTS.md](AGENTS.md) |
-
-全部文档：[文档索引](docs/README.md)（除使用指南外多为英文）。
 
 ## 参与贡献
 

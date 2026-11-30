@@ -34,31 +34,26 @@ and a web dashboard.
 
 1. **Your subscription becomes a safe API.** Liftgate drives the official
    agent CLI of your Antigravity, Codex or Grok Build plan the way an editor
-   does (`agy acp`, `codex app-server`, `grok agent stdio`) and injects your
-   harness's tools into the session through a local MCP bridge (Codex
-   receives them as dynamic tools). Your harness sees a standard API. The
-   plan's credentials stay inside the CLI, the CLI runs in an empty directory
-   instead of your project, and tool calls run in your harness under its own
-   permissions. Nothing is reverse-engineered
+   does (`agy acp`, `codex app-server`, `grok agent stdio`), and your harness
+   sees a standard API. The plan's credentials stay inside the CLI, the CLI
+   runs in an empty directory instead of your project, and tool calls run in
+   your harness under its own permissions. Nothing is reverse-engineered
    ([why ACP](docs/architecture.md#why-acp)).
-2. **Every model at its best in every harness.** The context work first built
-   for ACP now applies to every provider. Liftgate distills bulky harness
-   system prompts, folds oversized tool catalogs into namespace hubs with
-   gateway-side search, steers each harness's Code Mode (Codex `exec`,
-   OpenCode `execute`, Oh My Pi `eval`), and repairs broken Code Mode scripts
-   and patches before the harness runs them. It also covers each provider's
-   specifics: Anthropic cache breakpoints, Gemini thought signatures and
-   schemas, `previous_response_id` history. `passthrough` forwards the harness
-   context verbatim so you can compare
-   ([optimization modes](docs/providers.md#optimization-modes)).
+2. **Every model at its best in every harness.** Liftgate distills bulky
+   system prompts, folds oversized tool catalogs into searchable namespace
+   hubs, steers each harness's Code Mode (Codex `exec`, OpenCode `execute`,
+   Oh My Pi `eval`) and repairs broken scripts and patches before the harness
+   runs them. It also handles each provider's specifics, such as Anthropic
+   cache breakpoints, Gemini thought signatures and `previous_response_id`
+   history. `passthrough` mode forwards the context verbatim so you can
+   compare ([optimization modes](docs/providers.md#optimization-modes)).
 3. **Full traces keep it improving.** Every tool call is recorded with its
-   input, output and errors. Failed turns and turns with failed tool calls are
-   saved with their full request, and full-context capture can save every
-   turn as the harness sent it, as Liftgate rewrote it and as the provider
-   received it. These records, especially the failures, are what point 2 is
-   refined from. Each refinement makes models work better in their harnesses,
-   and the next records show what to refine next: a continuous recursive
-   self-improvement (RSI) loop ([dashboard](docs/usage.md#dashboard)).
+   input, output and errors, failed turns and turns with a failed tool call
+   keep their full request, and full-context capture can save every turn as
+   the harness sent it, as Liftgate rewrote it and as the provider received
+   it. These records, the failures above all, are what point 2 is refined
+   from, and each refinement produces the records for the next: a continuous
+   recursive self-improvement (RSI) loop ([dashboard](docs/usage.md#dashboard)).
 
 Sessions stay on the provider they started on, and a `429` comes back on the
 model you asked for instead of being retried on another model or provider
@@ -66,10 +61,9 @@ model you asked for instead of being retried on another model or provider
 
 ## See it in action
 
-These are real recordings: each harness was started with `lg` in a small demo
-repository, given one task, and routed to Grok 4.7 (`-P grok-acp`). Sped-up
-stretches, mostly waiting on the model, carry a speed badge in the top-right
-corner.
+Real recordings: each harness was started with `lg` in a small demo
+repository, given one task and routed to Grok 4.7 (`-P grok-acp`). Sped-up
+stretches carry a speed badge in the top-right corner.
 
 ### `lg` in the terminal
 
@@ -79,9 +73,6 @@ corner.
 
 <details>
 <summary>More clips: Codex CLI, Claude Code, OpenCode and Oh My Pi sessions, and <code>lg top</code></summary>
-
-Each launcher scopes the gateway, the provider route and the model catalog to
-the session it starts and leaves your global configs untouched.
 
 <table>
   <tr>
@@ -188,7 +179,7 @@ curl -fsSL https://raw.githubusercontent.com/acking-you/liftgate/main/scripts/in
 irm https://raw.githubusercontent.com/acking-you/liftgate/main/scripts/install.ps1 | iex
 ```
 
-`LIFTGATE_VERSION=v0.2.5` pins a tag, `LIFTGATE_BIN_DIR` sets the install
+`LIFTGATE_VERSION=v0.3.6` pins a tag, `LIFTGATE_BIN_DIR` sets the install
 directory and `LIFTGATE_NO_MODIFY_PATH=1` leaves `PATH` alone. `lg upgrade`
 updates in place.
 
@@ -267,16 +258,14 @@ as OpenAI or Anthropic events. See [architecture](docs/architecture.md).
 
 | | |
 | --- | --- |
-| **Use** | [Usage guide](docs/usage.md) · [Providers](docs/providers.md) · [Remote gateway](docs/remote.md) · [Codex CLI](docs/usage.md#codex-cli) · [Claude Code](docs/usage.md#claude-code) · [OpenCode](docs/usage.md#opencode) · [Oh My Pi](docs/usage.md#oh-my-pi-omp) · [Dashboard](docs/usage.md#dashboard) · [Flags](docs/usage.md#flags-and-environment) |
-| **Reference** | [API](docs/api.md) · [Architecture](docs/architecture.md) |
+| **Use** | [Usage guide](docs/usage.md) · [Providers](docs/providers.md) · [Remote gateway](docs/remote.md) · [Dashboard](docs/usage.md#dashboard) · [Flags](docs/usage.md#flags-and-environment) |
+| **Reference** | [API](docs/api.md) · [Architecture](docs/architecture.md) · [All pages](docs/README.md) |
 | **Project** | [Changelog](CHANGELOG.md) · [Rust standard](docs/2026-11-09-RUST.md) · [AGENTS.md](AGENTS.md) |
-
-All pages: [docs index](docs/README.md).
 
 ## Contributing
 
-Build, lint and test commands, architecture rules and the Rust standard every
-change follows are in [AGENTS.md](AGENTS.md); note user-visible changes in
+[AGENTS.md](AGENTS.md) has the build, lint and test commands, the architecture
+rules and the Rust standard every change follows. Note user-visible changes in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## License
