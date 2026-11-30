@@ -1853,21 +1853,22 @@ async fn gemini_web_search_with_function_tools(gateway_opt_in: bool) {
         .unwrap_or(Value::Null);
     assert_eq!(search["action"]["query"], "latest release", "{first}");
 
-    let reqs = seen_reqs.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
-    let with_fns = reqs[0]["tools"].to_string();
-    assert!(with_fns.contains("\"read_file\""), "{with_fns}");
-    assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
-    assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
-    assert_eq!(
-        reqs[0]["toolConfig"],
-        json!({"includeServerSideToolInvocations": true})
-    );
-    assert_eq!(
-        reqs[1]["tools"],
-        json!([{"googleSearch": {}}, {"urlContext":{}}])
-    );
-    drop(reqs);
+    {
+        let reqs = seen_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let with_fns = reqs[0]["tools"].to_string();
+        assert!(with_fns.contains("\"read_file\""), "{with_fns}");
+        assert!(!with_fns.contains("\"gateway_web_search\""), "{with_fns}");
+        assert_eq!(reqs[0]["tools"][0], json!({"googleSearch": {}}));
+        assert_eq!(
+            reqs[0]["toolConfig"],
+            json!({"includeServerSideToolInvocations": true})
+        );
+        assert_eq!(
+            reqs[1]["tools"],
+            json!([{"googleSearch": {}}, {"urlContext":{}}])
+        );
+    }
 
     // Streaming: Gemini reports the grounding search after the answer text, which must stay
     // the turn's single `final_answer` (#41) with the search item after it.
