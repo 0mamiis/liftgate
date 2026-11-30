@@ -442,7 +442,7 @@ opencode
   using **Option B (manual setup)** above with `https://your-domain.example/v1`
   (or `https://your-domain.example` for Claude Code). Ensure your reverse proxy:
   - Disables SSE response buffering (`proxy_buffering off;` in Nginx)
-  - Allows `>= 32 MiB` request bodies (`client_max_body_size 32m;`)
+  - Allows `>= 64 MiB` request bodies (`client_max_body_size 64m;`)
   - Sets upstream read/send timeouts to at least `1800s` (`proxy_read_timeout 1800s;`)
 - **Refreshing manual model catalogs**: `lg cx` / `lg omp` / `lg cc` / `lg oc`
   query live models on startup, whereas manual config files (`agy-models.json`,

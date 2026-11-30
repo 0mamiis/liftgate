@@ -75,6 +75,7 @@ const OPTIMIZED: OptimizationPolicy = {
   code_mode_enhancements: true,
   strip_billing_noise: true,
   spill_truncation: null,
+  media_retention: true,
 };
 const PASSTHROUGH: OptimizationPolicy = {
   prompt_distillation: false,
@@ -82,6 +83,7 @@ const PASSTHROUGH: OptimizationPolicy = {
   code_mode_enhancements: false,
   strip_billing_noise: false,
   spill_truncation: false,
+  media_retention: false,
 };
 
 /** Built-in model limits keyed by lower-cased id (empty on gateways without `default_catalog`). */

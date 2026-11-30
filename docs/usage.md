@@ -663,8 +663,8 @@ UI port with `--ui-listen <addr>` or override assets on disk with `--ui-dir <dir
 | `--max-idle-sessions` | | `64` |
 | `--max-stored-responses` | | `256` |
 | `--turn-timeout-secs` | Overall gateway deadline per turn, in seconds | `1800` |
-| `--max-body-bytes` | | 32 MiB |
-| `--max-line-bytes` (one ACP JSON-RPC line) | | 48 MiB |
+| `--max-body-bytes` | | 64 MiB |
+| `--max-line-bytes` (one ACP JSON-RPC line) | | 96 MiB |
 | `--channel-capacity` (per stream) | | `256` |
 
 Logs follow `RUST_LOG` (default `info`). `liftgate --help` prints the same list.

@@ -4,6 +4,7 @@ members = [
     "crates/liftgate-codemode-js",
     "crates/liftgate-types",
     "crates/liftgate-tool-virtualizer",
+    "crates/liftgate-media-retention",
     "crates/liftgate-provider-stateful",
     "crates/liftgate-provider-http",
     "crates/liftgate-provider-registry",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -27,6 +28,7 @@ repository = "https://github.com/acking-you/liftgate"
 liftgate-codemode-js = { path = "crates/liftgate-codemode-js", default-features = false }
 liftgate-types = { path = "crates/liftgate-types", default-features = false }
 liftgate-tool-virtualizer = { path = "crates/liftgate-tool-virtualizer", default-features = false }
+liftgate-media-retention = { path = "crates/liftgate-media-retention", default-features = false }
 liftgate-provider-stateful = { path = "crates/liftgate-provider-stateful", default-features = false }
 liftgate-provider-http = { path = "crates/liftgate-provider-http", default-features = false }
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }

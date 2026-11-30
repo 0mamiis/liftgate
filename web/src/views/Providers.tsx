@@ -52,6 +52,7 @@ function enabledSwitches(policy: OptimizationPolicy): number {
     policy.tool_virtualization,
     policy.code_mode_enhancements,
     policy.strip_billing_noise,
+    policy.media_retention ?? false,
   ].filter(Boolean).length;
 }
 
@@ -430,7 +431,7 @@ lg oc --provider gemini --opt passthrough`;
               key={optMode === "custom" ? "custom" : "preset"}
               defaultOpen={optMode === "custom"}
               head={<span className="font-medium text-fg-2">{t.optDetails}</span>}
-              meta={t.optEnabledCount(enabledSwitches(policy), 4)}
+              meta={t.optEnabledCount(enabledSwitches(policy), 5)}
             >
               <div className="grid grid-cols-1 gap-x-8 gap-y-3 pt-1 md:grid-cols-2">
                 <SwitchRow
@@ -460,6 +461,13 @@ lg oc --provider gemini --opt passthrough`;
                   checked={policy.strip_billing_noise}
                   disabled={busy}
                   onChange={(v) => togglePolicy({ strip_billing_noise: v })}
+                />
+                <SwitchRow
+                  title={t.optSwitches.media}
+                  hint={t.optSwitches.mediaHint}
+                  checked={policy.media_retention ?? false}
+                  disabled={busy}
+                  onChange={(v) => togglePolicy({ media_retention: v })}
                 />
                 <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 md:col-span-2">
                   <div className="min-w-0">

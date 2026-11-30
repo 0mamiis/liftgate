@@ -55,6 +55,8 @@ export interface OptimizationPolicy {
   code_mode_enhancements: boolean;
   strip_billing_noise: boolean;
   spill_truncation?: boolean | null;
+  /** Forward only the 10 most recent images / media parts (missing on older gateways). */
+  media_retention?: boolean;
 }
 
 /** Wire driver of a provider profile (`ProviderDriverKind::as_str`). */

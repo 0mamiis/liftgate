@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GatewayEndpointError, ProxyUrlError, ValidationError};
 
-pub const DEFAULT_MAX_LINE_BYTES: usize = 48 * 1024 * 1024;
-pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_LINE_BYTES: usize = 96 * 1024 * 1024;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Body / line limits shipped before 0.3.6; a daemon restarted with exactly these is upgraded.
+pub const LEGACY_DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const LEGACY_DEFAULT_MAX_LINE_BYTES: usize = 48 * 1024 * 1024;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 pub const DEFAULT_MAX_IDLE_SESSIONS: usize = 64;
 pub const DEFAULT_MAX_STORED_RESPONSES: usize = 256;

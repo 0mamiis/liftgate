@@ -170,6 +170,7 @@ switches:
 | Tool virtualization | on | folds tool catalogs over the provider's budget into namespace hubs with gateway-local (0-RTT) search |
 | Code Mode enhancements | on | heals Code Mode scripts (template literals, V4A patches) and steers batched orchestration |
 | Strip billing noise | on | drops billing headers and terminal control noise |
+| Media retention | on | forwards only the 10 most recent images (and other media) of a conversation; older ones become a one-line note |
 | Spill | per provider | writes oversized tool output to `~/.liftgate/spills/` and keeps head and tail in context; automatic only where the provider has a per-turn limit (`agy`) |
 
 `passthrough` turns everything off and forwards the harness context verbatim

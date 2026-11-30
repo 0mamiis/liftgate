@@ -994,6 +994,25 @@ fn measure_system_slot_bytes(messages: &[CanonicalMessage]) -> usize {
         .sum()
 }
 
+/// Applies the policy's media retention to an outbound copy of the history and logs what it dropped.
+///
+/// Callers pass the copy they forward; session prefix hashes and stored history keep the original.
+pub(crate) fn retain_outbound_media<'a>(
+    messages: std::borrow::Cow<'a, [CanonicalMessage]>,
+    policy: &liftgate_types::provider::OptimizationPolicy,
+) -> std::borrow::Cow<'a, [CanonicalMessage]> {
+    let (out, report) = liftgate_media_retention::apply_policy(messages, policy);
+    if report.changed() {
+        tracing::info!(
+            input_media = report.input,
+            omitted_media = report.removed,
+            omitted_bytes = report.removed_bytes,
+            "media retention omitted older attachments from the outbound prompt"
+        );
+    }
+    out
+}
+
 fn split_system_and_conversation_messages(
     rendered: &[CanonicalMessage],
     strip_billing: bool,
@@ -1509,7 +1528,10 @@ async fn execute_stateless_http_turn(
             .saturating_add(t.input_schema.to_string().len())
     });
 
-    let rendered_cow = req.render_messages_for_outbound(0, None);
+    let rendered_cow = retain_outbound_media(
+        req.render_messages_for_outbound(0, None),
+        &resolved.optimization,
+    );
     let forwarded_system_bytes = measure_system_slot_bytes(&rendered_cow);
     let (mut sys_blocks, mut working_messages) = split_system_and_conversation_messages(
         &rendered_cow,
@@ -2350,7 +2372,11 @@ fn execute_stateful_dialect_turn(
     );
     let harness_sys_block_count = sys_blocks.len();
 
-    let (full_prompt_text, full_turn_images) = format_stateful_prompt_slice(&conv_msgs);
+    let (full_prompt_text, full_turn_images) =
+        format_stateful_prompt_slice(&retain_outbound_media(
+            std::borrow::Cow::Borrowed(&conv_msgs),
+            &resolved.optimization,
+        ));
 
     let env = stateful_child_env(
         &resolved.profile,

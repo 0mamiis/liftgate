@@ -1318,6 +1318,9 @@ pub struct ProviderOptArgs {
     /// Spill oversized tool output to disk (`true`/`false`; omit to follow the provider's limits).
     #[arg(long, value_name = "BOOL")]
     pub spill: Option<bool>,
+    /// Forward only the 10 most recent images (and other media) of a conversation.
+    #[arg(long, value_name = "BOOL")]
+    pub media_retention: Option<bool>,
 }
 
 #[derive(Clone, Debug, Args)]
