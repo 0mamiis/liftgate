@@ -253,13 +253,50 @@ fn is_opencode_string_shell_spec(spec: &CanonicalToolSpec) -> bool {
         == Some("string")
 }
 
+/// Parameter-naming convention of a lowercase `read` / `write` / `edit` file tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileToolConvention {
+    /// OpenCode's camelCase `filePath` / `oldString`.
+    OpenCode,
+    /// Another harness's naming: dsh's `file_path` / `old_string`, or pi's
+    /// `edits: [{ oldText, newText }]`.
+    Foreign,
+}
+
+/// Classifies a lowercase file tool by its parameter names; `None` when the tool is not a file
+/// tool or its schema carries no harness-specific naming (such as a bare `path`).
+#[must_use]
+fn file_tool_convention(spec: &CanonicalToolSpec) -> Option<FileToolConvention> {
+    if !matches!(spec.name.as_str(), "read" | "write" | "edit") {
+        return None;
+    }
+    let CanonicalToolKind::Function { parameters_json } = &spec.kind else {
+        return None;
+    };
+    let schema = serde_json::from_str::<serde_json::Value>(parameters_json).ok()?;
+    let props = schema.get("properties")?.as_object()?;
+    if props.contains_key("filePath") || props.contains_key("oldString") {
+        Some(FileToolConvention::OpenCode)
+    } else if ["file_path", "old_string", "oldText", "edits"]
+        .into_iter()
+        .any(|key| props.contains_key(key))
+    {
+        Some(FileToolConvention::Foreign)
+    } else {
+        None
+    }
+}
+
 /// Strictly identifies a known CLI coding harness from characteristic tool signatures alone.
 ///
 /// Returns `None` when `client_tools` is empty or lacks distinctive harness-owned tools, ensuring
 /// generic SDK callers and unknown third-party agents never have their system prompts rewritten.
-/// Generic single-word tool names (`shell`, `execute`, `question`, `skill`, `Bash`, `Agent`)
-/// never establish harness identity on their own without harness-specific metadata or companion
-/// harness tools.
+/// Generic single-word tool names (`shell`, `execute`, `question`, `skill`, `subagent`, `Bash`,
+/// `Agent`) never establish harness identity on their own without harness-specific metadata or
+/// companion harness tools. Lowercase `read` / `write` / `edit` / `bash` sets, which pi and dsh
+/// share with OpenCode, only count as OpenCode alongside OpenCode's camelCase file schema or a
+/// v2 marker tool, and another harness's file schema rules out OpenCode and Codex companion
+/// matches entirely.
 #[must_use]
 pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<DetectedHarness> {
     let mut has_codex_strong_identity = false;
@@ -272,6 +309,8 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
 
     let mut has_opencode_strong_identity = false;
     let mut has_opencode_v2_marker = false;
+    let mut has_opencode_file_schema = false;
+    let mut has_foreign_file_schema = false;
     let mut opencode_companion_count: u32 = 0;
     let mut opencode_score: u32 = 0;
 
@@ -281,6 +320,11 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
 
     for spec in client_tools {
         let name = spec.name.as_str();
+        match file_tool_convention(spec) {
+            Some(FileToolConvention::OpenCode) => has_opencode_file_schema = true,
+            Some(FileToolConvention::Foreign) => has_foreign_file_schema = true,
+            None => {}
+        }
         if (is_code_mode_custom_exec(spec) && name != "execute")
             || is_codex_exec_orchestrator_tool(spec)
             || matches!(
@@ -388,13 +432,7 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
 
         if matches!(
             name,
-            "subagent"
-                | "webfetch"
-                | "websearch"
-                | "todowrite"
-                | "todoread"
-                | "codesearch"
-                | "multiedit"
+            "webfetch" | "websearch" | "todowrite" | "todoread" | "codesearch" | "multiedit"
         ) || is_opencode_v4a_patch_spec(spec)
             || is_opencode_execute_orchestrator_tool(spec)
             || name.starts_with("opencode_")
@@ -407,7 +445,7 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
             has_opencode_strong_identity = true;
             opencode_score = opencode_score.saturating_add(4);
         } else if is_opencode_string_shell_spec(spec)
-            || matches!(name, "execute" | "question" | "skill" | "batch")
+            || matches!(name, "question" | "batch")
             || name.starts_with("automation_")
             || name.starts_with("machine_")
         {
@@ -416,7 +454,16 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
             opencode_score = opencode_score.saturating_add(4);
         } else if matches!(
             name,
-            "bash" | "read" | "edit" | "write" | "glob" | "grep" | "lsp"
+            "bash"
+                | "read"
+                | "edit"
+                | "write"
+                | "glob"
+                | "grep"
+                | "lsp"
+                | "execute"
+                | "skill"
+                | "subagent"
         ) {
             opencode_companion_count = opencode_companion_count.saturating_add(1);
             opencode_score = opencode_score.saturating_add(2);
@@ -482,18 +529,20 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
     };
     let opencode_effective = if has_opencode_strong_identity
         || (!has_omp_identity
-            && (opencode_companion_count >= 4
+            && !has_foreign_file_schema
+            && ((has_opencode_file_schema && opencode_companion_count >= 4)
                 || (has_opencode_v2_marker && opencode_companion_count >= 3)))
     {
         opencode_score
     } else {
         0
     };
-    let codex_effective = if has_codex_strong_identity || codex_companion_count >= 2 {
-        codex_score
-    } else {
-        0
-    };
+    let codex_effective =
+        if has_codex_strong_identity || (codex_companion_count >= 2 && !has_foreign_file_schema) {
+            codex_score
+        } else {
+            0
+        };
     let claude_effective = if has_claude_strong_identity || claude_companion_count >= 2 {
         claude_score
     } else {
@@ -1635,6 +1684,97 @@ mod tests {
         ];
         assert_eq!(
             detect_harness_by_tools(&opencode_shell_tuple),
+            Some(DetectedHarness::OpenCode)
+        );
+    }
+
+    #[test]
+    fn lowercase_third_party_harnesses_are_not_mistaken_for_opencode() {
+        let props = |keys: &[&str]| {
+            let properties: serde_json::Map<String, serde_json::Value> = keys
+                .iter()
+                .map(|key| ((*key).to_owned(), json!({"type": "string"})))
+                .collect();
+            json!({"type": "object", "properties": properties})
+        };
+        let tool = |name: &str, keys: &[&str]| fn_spec(name, "", props(keys));
+
+        let bare = vec![
+            fn_spec("read", "", json!({"type": "object"})),
+            fn_spec("bash", "", json!({"type": "object"})),
+            fn_spec("edit", "", json!({"type": "object"})),
+            fn_spec("write", "", json!({"type": "object"})),
+        ];
+        assert_eq!(detect_harness_by_tools(&bare), None);
+
+        // pi (`@mariozechner/pi-coding-agent`): `path` plus `edits: [{ oldText, newText }]`.
+        let pi = vec![
+            tool("read", &["path", "offset", "limit"]),
+            tool("bash", &["command", "timeout"]),
+            fn_spec(
+                "edit",
+                "",
+                json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "edits": {"type": "array", "items": {"type": "object", "properties": {
+                        "oldText": {"type": "string"}, "newText": {"type": "string"}
+                    }}}
+                }}),
+            ),
+            tool("write", &["path", "content"]),
+        ];
+        assert_eq!(detect_harness_by_tools(&pi), None);
+
+        // dsh (`@deepseek-ai/dsh`): snake_case file tools, `skill`, `subagent`, and the alpha
+        // build's `apply_patch` + `wait_agent` that would otherwise read as Codex companions.
+        let mut dsh = vec![
+            tool("read", &["file_path", "offset", "limit"]),
+            tool("write", &["file_path", "content"]),
+            tool("edit", &["file_path", "old_string", "new_string"]),
+            tool("glob", &["pattern", "path"]),
+            tool("grep", &["pattern", "path"]),
+            tool("bash", &["command"]),
+            tool("pwsh", &["command"]),
+            tool("skill", &["name"]),
+            tool("subagent", &["prompt"]),
+            tool("todo_write", &["todos"]),
+            tool("ask_user_question", &["questions"]),
+            tool("web_search", &["query"]),
+            tool("web_fetch", &["url"]),
+            tool("job_list", &[]),
+            tool("present", &["path"]),
+        ];
+        assert_eq!(detect_harness_by_tools(&dsh), None);
+        dsh.extend([
+            tool("apply_patch", &["input"]),
+            tool("wait_agent", &["id"]),
+            tool("read_image", &["file_path"]),
+            tool("list_subagent_models", &[]),
+        ]);
+        assert_eq!(detect_harness_by_tools(&dsh), None);
+
+        // OpenCode v1 (camelCase `filePath` / `oldString`) and v2 (`path` + `oldString` with a
+        // string `shell`) stay recognized even without their strong companion tools.
+        let opencode_v1 = vec![
+            tool("bash", &["command", "workdir"]),
+            tool("read", &["filePath", "offset", "limit"]),
+            tool("write", &["filePath", "content"]),
+            tool("edit", &["filePath", "oldString", "newString"]),
+        ];
+        assert_eq!(
+            detect_harness_by_tools(&opencode_v1),
+            Some(DetectedHarness::OpenCode)
+        );
+        let opencode_v2 = vec![
+            tool("shell", &["command"]),
+            tool("read", &["path"]),
+            tool("edit", &["path", "oldString", "newString"]),
+            tool("write", &["path", "content"]),
+            tool("skill", &["name"]),
+            tool("subagent", &["prompt"]),
+        ];
+        assert_eq!(
+            detect_harness_by_tools(&opencode_v2),
             Some(DetectedHarness::OpenCode)
         );
     }
