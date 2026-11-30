@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-11-30
+
+### Fixed
+- **Codex never auto-compacted after an upstream context overflow**: when a provider rejected a prompt as too long (for example `Prompt is too long: 1000001 tokens > 1000000 tokens for the model context window.`), the gateway returned `context_length_exceeded` as it should, but Codex (0.172) treats that error as the end of the turn, and its next pre-turn check reads a zeroed token count, so every later turn overflowed again until the thread was abandoned. For Codex callers (`originator` `codex_*`, `codex-tui` or `Codex …`) the gateway now completes such a turn with `end_turn: false` and a usage that fills the model's context window. Codex then runs its own mid-turn auto-compaction and samples again, as Claude Code already does with `prompt is too long`. This covers overflows reported before the stream opens (native HTTP providers) and during it (`agy`, stateful providers), streaming and not. The real error is still returned for compaction requests (Codex drops its oldest history item and retries those), for the first request after a compaction (compacting again would not shrink it), for an identical resend of a request that already got this answer (Codex with auto-compaction disabled would otherwise retry forever), and for every other client.
+
 ## [0.3.4] - 2026-11-30
 
 ### Fixed

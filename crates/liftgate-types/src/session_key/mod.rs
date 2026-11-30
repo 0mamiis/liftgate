@@ -540,6 +540,72 @@ pub fn is_compaction_summarization_turn(
     false
 }
 
+/// Opening sentence of the user message that carries a Codex compaction summary
+/// (`SUMMARY_PREFIX`, `codex-rs/prompts/templates/compact/summary_prefix.md`).
+pub const CODEX_COMPACTION_SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process.";
+
+/// Returns `true` when nothing happened since the conversation's latest Codex compaction:
+/// a user message carries the summary and no assistant message or tool result follows it.
+/// Compacting such a conversation again would not make it shorter.
+#[must_use]
+pub fn ends_with_codex_compaction_summary(messages: &[CanonicalMessage]) -> bool {
+    for message in messages.iter().rev() {
+        if message.role == CanonicalRole::Assistant {
+            return false;
+        }
+        for part in message.parts.iter().rev() {
+            match part {
+                CanonicalPart::Text(text) if text.contains(CODEX_COMPACTION_SUMMARY_PREFIX) => {
+                    return true;
+                }
+                CanonicalPart::ToolResult { .. } => return false,
+                CanonicalPart::Text(_)
+                | CanonicalPart::ImageBase64 { .. }
+                | CanonicalPart::Reasoning(_)
+                | CanonicalPart::SignedThinking { .. }
+                | CanonicalPart::RedactedThinking { .. }
+                | CanonicalPart::ToolCall { .. } => {}
+            }
+        }
+    }
+    false
+}
+
+/// Fingerprints what a client resends when it retries a request unchanged: the conversation
+/// key, the model, the message count, the retained size and the normalized last message.
+/// Cheap on megabyte histories, and it changes as soon as the conversation gains or loses a
+/// message.
+#[must_use]
+pub fn request_resend_fingerprint(
+    conversation: Option<&str>,
+    model: Option<&str>,
+    messages: &[CanonicalMessage],
+) -> ConversationHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"agy-acp-resend-v1\0");
+    hasher.update(conversation.unwrap_or_default().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(model.unwrap_or_default().trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(
+        u64::try_from(messages.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    let retained_bytes = messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(m.estimated_heap_bytes())
+    });
+    hasher.update(
+        u64::try_from(retained_bytes)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    if let Some(last) = messages.last() {
+        feed_message_hash(&mut hasher, last);
+    }
+    hasher.finalize().into()
+}
+
 fn canonicalize_tool_call_for_hash(name: &str, raw: &str) -> String {
     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) {
         if name == INTERNAL_CODEX_LOCAL_SHELL_TOOL

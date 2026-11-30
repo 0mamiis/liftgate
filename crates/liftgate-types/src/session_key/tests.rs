@@ -1655,3 +1655,84 @@ fn archival_apply_patch_summarizes_metadata_without_spilling_or_truncating_sibli
     assert!(!rendered.contains("let old_line_500"));
     assert!(rendered.contains(exact_read_output.trim()));
 }
+
+#[test]
+fn codex_compaction_summary_guard_stops_at_new_model_activity() {
+    let user = |text: &str| CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::Text(text.to_owned())],
+    };
+    let summary = user(&format!(
+        "{CODEX_COMPACTION_SUMMARY_PREFIX}\nRenamed the config loader; tests still fail."
+    ));
+    let assistant = CanonicalMessage {
+        role: CanonicalRole::Assistant,
+        parts: vec![CanonicalPart::Text("Running the tests.".to_owned())],
+    };
+    let tool_result = CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::ToolResult {
+            call_id: "call_1".to_owned(),
+            output: "ok".to_owned(),
+            is_error: false,
+        }],
+    };
+
+    assert!(!ends_with_codex_compaction_summary(&[]));
+    assert!(!ends_with_codex_compaction_summary(&[user(
+        "fix the loader"
+    )]));
+    assert!(ends_with_codex_compaction_summary(&[
+        user("fix the loader"),
+        summary.clone(),
+    ]));
+    // Context Codex re-injects after the summary is still "nothing happened".
+    assert!(ends_with_codex_compaction_summary(&[
+        summary.clone(),
+        user("<developer_instructions>\nsandbox: workspace-write\n</developer_instructions>"),
+    ]));
+    assert!(!ends_with_codex_compaction_summary(&[
+        summary.clone(),
+        assistant,
+    ]));
+    assert!(!ends_with_codex_compaction_summary(&[
+        summary.clone(),
+        tool_result,
+    ]));
+    // A tool result after the summary inside one message also counts as new activity.
+    let mut mixed = summary;
+    mixed.parts.push(CanonicalPart::ToolResult {
+        call_id: "call_2".to_owned(),
+        output: "ok".to_owned(),
+        is_error: false,
+    });
+    assert!(!ends_with_codex_compaction_summary(&[mixed]));
+}
+
+#[test]
+fn request_resend_fingerprint_matches_only_identical_resends() {
+    let user = |text: &str| CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::Text(text.to_owned())],
+    };
+    let history = vec![user("fix the loader"), user("and the tests")];
+    let thread = Some("sess:pck:thread-1");
+    let model = Some("claude-opus-5-5");
+    let fp = request_resend_fingerprint(thread, model, &history);
+    assert_eq!(
+        fp,
+        request_resend_fingerprint(thread, model, &history.clone())
+    );
+    assert_ne!(
+        fp,
+        request_resend_fingerprint(Some("sess:pck:thread-2"), model, &history)
+    );
+    assert_ne!(
+        fp,
+        request_resend_fingerprint(thread, Some("gpt-5.5"), &history)
+    );
+    assert_ne!(fp, request_resend_fingerprint(thread, model, &history[..1]));
+    let mut edited = history.clone();
+    edited[1] = user("and the docs");
+    assert_ne!(fp, request_resend_fingerprint(thread, model, &edited));
+}

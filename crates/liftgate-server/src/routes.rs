@@ -47,6 +47,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     acp_client::AcpBackend,
+    codex_rollover::CodexRollover,
     context_capture::{ContextCaptureIoError, ContextCaptureUpdate},
     error::{AcpError, GatewayError, RequestBodyError},
     provider_runtime::{
@@ -1102,6 +1103,18 @@ async fn handle_create_response<B: AcpBackend>(
     ) {
         normalized.clear_injected_web_tools();
     }
+    let codex_rollover = CodexRollover::plan(
+        &req_headers,
+        &normalized,
+        body_session_keys
+            .first()
+            .map(String::as_str)
+            .or(conv_anchor.as_deref()),
+        || {
+            ProviderModelMeta::new(&state, &resolved_provider.profile)
+                .limits(normalized.requested_model.as_deref().unwrap_or_default())
+        },
+    );
     let render_opts = OpenAiRenderOptions {
         emit_web_search_items: normalized.enable_native_web_search
             && !normalized.gateway_web_search_injected,
@@ -1122,7 +1135,7 @@ async fn handle_create_response<B: AcpBackend>(
         incomplete_details: None,
         instructions,
         max_output_tokens,
-        model: String::new(),
+        model: normalized.requested_model.clone().unwrap_or_default(),
         output: Vec::new(),
         parallel_tool_calls: parallel_tool_calls.unwrap_or(true),
         previous_response_id,
@@ -1135,8 +1148,10 @@ async fn handle_create_response<B: AcpBackend>(
         truncation: Cow::Borrowed("disabled"),
         usage: None,
         metadata: metadata.unwrap_or_default(),
+        end_turn: None,
     };
 
+    let channel_cap = state.config.limits.channel_capacity().get();
     let turn_stream = match execute_provider_aware_turn_with_affinity(
         Arc::clone(&state.backend),
         Arc::clone(&state.pool),
@@ -1154,7 +1169,16 @@ async fn handle_create_response<B: AcpBackend>(
     .await
     {
         Ok(s) => s,
-        Err(err) => return err.into_openai_response(),
+        Err(err) => {
+            if let Some(usage) = codex_rollover
+                .as_ref()
+                .and_then(|rollover| rollover.claim(&err, state.pool.codex_rollovers()))
+            {
+                log_codex_rollover(&err, usage);
+                return openai_rollover_response(base_resp, usage, is_stream, channel_cap);
+            }
+            return err.into_openai_response();
+        }
     };
     base_resp.model = turn_stream.resolved_model.as_str().to_owned();
 
@@ -1164,11 +1188,76 @@ async fn handle_create_response<B: AcpBackend>(
             base_resp,
             render_opts,
             Arc::clone(&state.pool),
-            state.config.limits.channel_capacity().get(),
+            channel_cap,
+            codex_rollover,
         )
     } else {
-        collect_openai_response(turn_stream, base_resp, render_opts, &state.pool).await
+        collect_openai_response(
+            turn_stream,
+            base_resp,
+            render_opts,
+            &state.pool,
+            codex_rollover,
+        )
+        .await
     }
+}
+
+fn log_codex_rollover(err: &GatewayError, usage: ResponsesUsage) {
+    tracing::warn!(
+        error = ?err,
+        reported_input_tokens = usage.input_tokens,
+        "upstream context overflow answered with an end_turn=false completion so Codex compacts and samples again"
+    );
+}
+
+/// Completes a Codex turn that overflowed the context window with `end_turn: false` and a
+/// usage filling the window, so Codex runs its mid-turn auto-compaction and samples again.
+fn openai_rollover_response(
+    mut resp: ResponseObject,
+    usage: ResponsesUsage,
+    is_stream: bool,
+    channel_cap: usize,
+) -> Response {
+    if !is_stream {
+        resp.status = Cow::Borrowed("completed");
+        resp.usage = Some(usage);
+        resp.end_turn = Some(false);
+        return Json(resp).into_response();
+    }
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Bytes, Infallible>>(channel_cap.max(3));
+    tokio::spawn(async move {
+        let mut seq: u64 = 0;
+        for event in ["response.created", "response.in_progress"] {
+            if !send_sse_frame(
+                &sse_tx,
+                event,
+                &json!({
+                    "type": event,
+                    "sequence_number": next_seq(&mut seq),
+                    "response": &resp,
+                }),
+            )
+            .await
+            {
+                return;
+            }
+        }
+        resp.status = Cow::Borrowed("completed");
+        resp.usage = Some(usage);
+        resp.end_turn = Some(false);
+        let _ = send_sse_frame(
+            &sse_tx,
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "sequence_number": next_seq(&mut seq),
+                "response": &resp,
+            }),
+        )
+        .await;
+    });
+    sse_body_response(sse_rx)
 }
 
 async fn collect_openai_response(
@@ -1176,6 +1265,7 @@ async fn collect_openai_response(
     mut resp: ResponseObject,
     opts: OpenAiRenderOptions,
     pool: &SessionPool,
+    codex_rollover: Option<CodexRollover>,
 ) -> Response {
     let mut thought_text = String::new();
     let mut msg_text = String::new();
@@ -1305,7 +1395,15 @@ async fn collect_openai_response(
                 break;
             }
             TurnEvent::Failed(err) => {
-                return GatewayError::SharedAcp { source: err }.into_openai_response();
+                let err = GatewayError::SharedAcp { source: err };
+                if let Some(usage) = codex_rollover
+                    .as_ref()
+                    .and_then(|rollover| rollover.claim(&err, pool.codex_rollovers()))
+                {
+                    log_codex_rollover(&err, usage);
+                    return openai_rollover_response(resp, usage, false, 0);
+                }
+                return err.into_openai_response();
             }
         }
     }
@@ -1415,6 +1513,7 @@ fn stream_openai_responses(
     opts: OpenAiRenderOptions,
     pool: Arc<SessionPool>,
     channel_cap: usize,
+    codex_rollover: Option<CodexRollover>,
 ) -> Response {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Bytes, Infallible>>(channel_cap);
 
@@ -2590,6 +2689,21 @@ fn stream_openai_responses(
             finalized_items.push(done_item);
         }
 
+        // Decide before closing the open message: a rolled-over turn continues after Codex
+        // compacts, so its text so far is commentary. A half-streamed tool call keeps the error.
+        let rollover = if let (Some(err), Some(rollover)) = (&failed_err, codex_rollover.as_ref())
+            && open_client_tools.is_empty()
+        {
+            let err = GatewayError::SharedAcp {
+                source: Arc::clone(err),
+            };
+            rollover
+                .claim(&err, pool.codex_rollovers())
+                .map(|usage| (err, usage))
+        } else {
+            None
+        };
+
         close_active_reasoning(
             &sse_tx,
             &mut seq,
@@ -2598,7 +2712,7 @@ fn stream_openai_responses(
             &mut finalized_items,
         )
         .await;
-        let terminal_phase = if emitted_client_tool_item {
+        let terminal_phase = if emitted_client_tool_item || rollover.is_some() {
             "commentary"
         } else {
             "final_answer"
@@ -2612,6 +2726,25 @@ fn stream_openai_responses(
             &mut finalized_items,
         )
         .await;
+
+        if let Some((err, usage)) = rollover {
+            log_codex_rollover(&err, usage);
+            resp.status = Cow::Borrowed("completed");
+            resp.output = finalized_items;
+            resp.usage = Some(usage);
+            resp.end_turn = Some(false);
+            let _ = send_sse_frame(
+                &sse_tx,
+                "response.completed",
+                &json!({
+                    "type": "response.completed",
+                    "sequence_number": next_seq(&mut seq),
+                    "response": &resp,
+                }),
+            )
+            .await;
+            return;
+        }
 
         if failed_err.is_none() && !open_client_tools.is_empty() {
             failed_err = Some(Arc::new(AcpError::UnclosedToolCallStream {

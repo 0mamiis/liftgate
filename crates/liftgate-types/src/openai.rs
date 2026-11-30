@@ -1266,6 +1266,10 @@ pub struct ResponseObject {
     pub truncation: Cow<'static, str>,
     pub usage: Option<ResponsesUsage>,
     pub metadata: BTreeMap<String, Value>,
+    /// `Some(false)` tells Codex the turn is not over, so it samples again (compacting first
+    /// when `usage` fills its context window). Absent on ordinary responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_turn: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
