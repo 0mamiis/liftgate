@@ -1095,6 +1095,7 @@ async fn handle_create_response<B: AcpBackend>(
     drop((model, input, reasoning, include));
 
     let is_stream = normalized.stream;
+    normalized.interactive_codex_ui = is_interactive_codex_ui(&req_headers);
     if matches!(
         resolved_provider.optimization.mode(),
         liftgate_types::provider::OptimizationMode::Passthrough
@@ -4396,6 +4397,23 @@ async fn close_anthropic_text(
 // ============================================================================
 // Shared Auth, Time & SSE Framing Helpers
 // ============================================================================
+
+/// Codex names the client in an `originator` header on every model request: `codex-tui`,
+/// `codex_vscode` and `Codex Desktop` are interactive UIs, while `codex exec` (`codex_exec`)
+/// and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
+/// (`x-openai-subagent`) hand their final answer to the parent agent, so they count as
+/// non-interactive too.
+fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-openai-subagent") {
+        return false;
+    }
+    headers
+        .get("originator")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|originator| {
+            matches!(originator, "codex-tui" | "codex_vscode") || originator.starts_with("Codex ")
+        })
+}
 
 fn check_auth(headers: &HeaderMap, expected_key: Option<&str>) -> Result<(), GatewayError> {
     let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {

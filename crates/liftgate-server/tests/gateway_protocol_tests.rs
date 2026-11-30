@@ -12584,22 +12584,55 @@ async fn codex_sse_paused_plain_answer_stays_single_final_answer() {
         paced(&["第一句话已经结束。", "第二句话也结束了。"]),
         paced(&["回答到此为止。", ""]),
         paced(&["Checking nothing.", " Done without tools."]),
+        paced(&["第一句话已经结束。", "第二句话也结束了。"]),
+        paced(&["回答到此为止。", ""]),
     ]));
     let app = test_app(Arc::clone(&backend), 60);
     let exec_tool = json!({ "type": "custom", "name": "exec", "description": "Run code" });
+    // `codex exec`, SDKs and sub-agents only read the final answer, so a paused answer with
+    // tools declared must never be split into commentary for them.
     let cases = [
-        (json!([]), "第一句话已经结束。第二句话也结束了。"),
-        (json!([]), "回答到此为止。"),
-        (json!([exec_tool]), "Checking nothing. Done without tools."),
+        (
+            json!([]),
+            "第一句话已经结束。第二句话也结束了。",
+            None,
+            false,
+        ),
+        (json!([]), "回答到此为止。", Some("codex-tui"), false),
+        (
+            json!([exec_tool.clone()]),
+            "Checking nothing. Done without tools.",
+            None,
+            false,
+        ),
+        (
+            json!([exec_tool.clone()]),
+            "第一句话已经结束。第二句话也结束了。",
+            Some("codex_exec"),
+            false,
+        ),
+        (
+            json!([exec_tool]),
+            "回答到此为止。",
+            Some("codex-tui"),
+            true,
+        ),
     ];
-    for (tools, expected) in cases {
+    for (tools, expected, originator, subagent) in cases {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json");
+        if let Some(originator) = originator {
+            builder = builder.header("originator", originator);
+        }
+        if subagent {
+            builder = builder.header("x-openai-subagent", "review");
+        }
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/responses")
-                    .header("content-type", "application/json")
+                builder
                     .body(Body::from(
                         json!({
                             "model": "gemini-4-carbon-high",
@@ -12648,7 +12681,8 @@ async fn codex_sse_paused_plain_answer_stays_single_final_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn codex_sse_closes_commentary_before_tool_calls_and_preserves_multi_message_cache() {
+async fn codex_sse_flushes_commentary_to_restore_working_indicator_and_preserves_multi_message_cache()
+ {
     let backend = Arc::new(MockAcpBackend::new(vec![
         // Turn 1: Un-newlined preamble sentence followed by a 15s upstream tool-JSON generation gap
         // (matching Gemini buffering a large `functionCall` after a short text chunk).
@@ -12712,52 +12746,65 @@ async fn codex_sse_closes_commentary_before_tool_calls_and_preserves_multi_messa
         "description": "Run JavaScript code to orchestrate/compose tool calls"
     });
 
-    // --- Case 1: A preamble followed by a slowly generated tool call closes as commentary
-    // exactly when the tool call arrives (never on an idle timer, which mislabels plain answers).
-    let resp1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "store": false,
-                        "tools": [codex_exec_tool.clone()],
-                        "input": "什么状况"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp1.status(), StatusCode::OK);
-    let full_sse1 = String::from_utf8(
-        resp1
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    let commentary_at = full_sse1
-        .find("\"phase\":\"commentary\"")
-        .expect("preamble must close with phase=commentary");
-    let tool_at = full_sse1
-        .find("\"type\":\"custom_tool_call\"")
-        .expect("custom tool call must be emitted");
+    // --- Case 1: Idle commentary flush restores Codex TUI `Working` indicator in 450ms (not 15s) ---
+    let mut stream_fut = tokio::spawn({
+        let app = app.clone();
+        let tool = codex_exec_tool.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/responses")
+                        .header("content-type", "application/json")
+                        .header("originator", "codex-tui")
+                        .body(Body::from(
+                            json!({
+                                "model": "gemini-4-carbon-high",
+                                "stream": true,
+                                "store": false,
+                                "tools": [tool],
+                                "input": "什么状况"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.into_body()
+        }
+    });
+
+    let mut body1 = (&mut stream_fut).await.expect("response headers ready");
+    let mut early_sse = String::new();
+    let early_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < early_deadline {
+        if let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(250), body1.frame()).await
+            && let Ok(bytes) = frame.into_data()
+        {
+            early_sse.push_str(&String::from_utf8_lossy(&bytes));
+            if early_sse.contains("event: response.output_item.done") {
+                break;
+            }
+        }
+    }
     assert!(
-        commentary_at < tool_at,
-        "commentary must close before the tool call item: {full_sse1}"
+        early_sse.contains("event: response.output_item.done")
+            && early_sse.contains("\"phase\":\"commentary\"")
+            && early_sse.contains("正在检查当前工作区的最近改动与状态。"),
+        "commentary message must finalize with phase=commentary within <2s (450ms idle boundary) before 15s tool generation finishes; got:\n{early_sse}"
     );
-    assert!(full_sse1.contains("正在检查当前工作区的最近改动与状态。"));
-    assert!(!full_sse1.contains("\"phase\":\"final_answer\""));
+    assert!(
+        !early_sse.contains("\"type\":\"custom_tool_call\""),
+        "tool call must still be generating at t < 2s"
+    );
+
+    let rem_bytes = body1.collect().await.unwrap().to_bytes();
+    let full_sse1 = format!("{early_sse}{}", String::from_utf8_lossy(&rem_bytes));
+    assert!(full_sse1.contains("\"type\":\"custom_tool_call\""));
     assert!(full_sse1.contains("event: response.completed"));
 
     // --- Case 2: Multi-step web search preserves post-commentary reasoning, phase tags & warm session ---

@@ -840,6 +840,7 @@ pub fn normalize_responses_request_with_options(
         detected_harness,
         allow_prompt_distillation,
         developer_slots,
+        interactive_codex_ui: false,
     })
 }
 

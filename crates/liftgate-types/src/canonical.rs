@@ -319,6 +319,12 @@ pub struct NormalizedTurnRequest {
     pub detected_harness: Option<crate::harness_prompt::DetectedHarness>,
     pub allow_prompt_distillation: bool,
     pub developer_slots: Vec<ProtocolDeveloperSlot>,
+    /// The caller is an interactive Codex UI (the TUI, the VS Code extension or the desktop
+    /// app, not a sub-agent thread). Its working indicator comes back only after a
+    /// `commentary` message completes, so only its turns may close text that pauses after a
+    /// sentence as commentary before a tool call arrives. Every other client gets the turn's
+    /// plain text as one `final_answer`.
+    pub interactive_codex_ui: bool,
 }
 
 impl NormalizedTurnRequest {

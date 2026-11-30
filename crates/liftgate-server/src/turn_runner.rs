@@ -1539,6 +1539,62 @@ const TRANSCRIPT_RUNAWAY_MARKERS: [&str; 8] = [
 ];
 
 const MAX_POST_TOOL_BRIDGE_NON_WS_CHARS: usize = 120;
+const COMMENTARY_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(450);
+
+/// Whether text that pauses after a sentence may be closed as `commentary` before the next
+/// event arrives. Only interactive Codex UIs get this: their working indicator returns only
+/// after a commentary message completes, which covers a slowly generated tool call. Anyone
+/// else would see a plain answer split or mislabeled (#41), so they wait for a real boundary.
+fn allows_idle_commentary(req: &NormalizedTurnRequest) -> bool {
+    req.interactive_codex_ui && (!req.client_tools.is_empty() || req.enable_native_web_search)
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn ends_at_commentary_boundary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut in_fence = false;
+    let mut open_fence_ticks = 0usize;
+    for line in text.lines() {
+        let line_trimmed = line.trim_start_matches([' ', '\t']);
+        let ticks = line_trimmed.bytes().take_while(|&b| b == b'`').count();
+        if !in_fence {
+            if ticks >= 3 {
+                in_fence = true;
+                open_fence_ticks = ticks;
+            }
+        } else if ticks >= open_fence_ticks
+            && line_trimmed
+                .get(ticks..)
+                .is_some_and(|rest| rest.trim().is_empty())
+        {
+            in_fence = false;
+            open_fence_ticks = 0;
+        }
+    }
+    if in_fence {
+        return false;
+    }
+    let last_line = text.rsplit('\n').next().unwrap_or(text);
+    let inline_ticks = last_line.bytes().filter(|&b| b == b'`').count();
+    if !inline_ticks.is_multiple_of(2) {
+        return false;
+    }
+    if text.ends_with('\n') {
+        return true;
+    }
+    let core = trimmed.trim_end_matches(['"', '\'', '”', '’', ')', '）', ']', '】']);
+    core.ends_with(['.', '。', '!', '！', '?', '？', '…', ';', '；', ':', '：'])
+}
+
 fn compute_merged_text_alt_hash(
     system: Option<&str>,
     tools: &[CanonicalToolSpec],
@@ -1598,6 +1654,7 @@ struct TurnStreamState {
     seen_fetch_ids: HashSet<String>,
     seen_client_tools: HashSet<(String, String)>,
     active_streaming_tool: Option<StreamingClientToolState>,
+    commentary_idle_deadline: Option<Instant>,
     truncated_tool_abort: Option<String>,
     emitted_client_tool: bool,
     halted_post_tool_runaway: bool,
@@ -1623,6 +1680,7 @@ impl TurnStreamState {
             seen_fetch_ids: HashSet::new(),
             seen_client_tools: HashSet::new(),
             active_streaming_tool: None,
+            commentary_idle_deadline: None,
             truncated_tool_abort: None,
             emitted_client_tool: false,
             halted_post_tool_runaway: false,
@@ -1672,6 +1730,7 @@ impl TurnStreamState {
     }
 
     fn flush_commentary_part(&mut self) -> bool {
+        self.commentary_idle_deadline = None;
         let trimmed = self.text_accumulator.trim();
         let had_text = !trimmed.is_empty();
         if had_text {
@@ -1682,9 +1741,18 @@ impl TurnStreamState {
         had_text
     }
 
-    fn push_visible_text(&mut self, chunk: &str) {
+    fn push_visible_text(&mut self, chunk: &str, allow_idle_flush: bool) {
         self.text_accumulator.push_str(chunk);
         self.raw_merged_text.push_str(chunk);
+        if allow_idle_flush
+            && !self.emitted_client_tool
+            && self.active_streaming_tool.is_none()
+            && ends_at_commentary_boundary(&self.text_accumulator)
+        {
+            self.commentary_idle_deadline = Some(Instant::now() + COMMENTARY_IDLE_FLUSH_DELAY);
+        } else {
+            self.commentary_idle_deadline = None;
+        }
     }
 }
 
@@ -1836,6 +1904,7 @@ async fn run_turn_pipeline<B: AcpBackend>(
         state.halted_post_tool_runaway = false;
         state.post_tool_spill_buf.clear();
         state.active_streaming_tool = None;
+        state.commentary_idle_deadline = None;
         state.truncated_tool_abort = None;
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
@@ -1955,6 +2024,11 @@ async fn run_turn_pipeline<B: AcpBackend>(
                         });
                     }
                     return;
+                }
+                () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
+                    if !emit_commentary_boundary_if_needed(&mut state, &events_tx, &cancel).await {
+                        return;
+                    }
                 }
                 maybe_upd = acp_rx.recv() => {
                     if let Some(upd) = maybe_upd {
@@ -3139,8 +3213,9 @@ async fn emit_parsed_items_inner(
                     if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
                         && !clean_prefix.is_empty()
                     {
+                        let allow_idle_flush = allows_idle_commentary(req);
                         task_guard.record_text(clean_prefix);
-                        state.push_visible_text(clean_prefix);
+                        state.push_visible_text(clean_prefix, allow_idle_flush);
                         if !send_cancel_safe(
                             events_tx,
                             TurnEvent::TextDelta(clean_prefix.to_owned()),
@@ -3159,13 +3234,15 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
+                let allow_idle_flush = allows_idle_commentary(req);
                 task_guard.record_text(&delta);
-                state.push_visible_text(&delta);
+                state.push_visible_text(&delta, allow_idle_flush);
                 if !send_cancel_safe(events_tx, TurnEvent::TextDelta(delta), cancel).await {
                     return false;
                 }
             }
             ParsedStreamItem::ToolCallStart { name, is_raw_input } => {
+                state.commentary_idle_deadline = None;
                 state.post_tool_spill_buf.clear();
 
                 let already_seen_name = state
@@ -5348,6 +5425,12 @@ async fn run_mcp_session_driver<B: AcpBackend>(
                         () = tokio::time::sleep_until(step_deadline) => {
                             step_timed_out = true;
                             break;
+                        }
+                        () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
+                            if !emit_commentary_boundary_if_needed(&mut state, &cur_events_tx, &cur_cancel).await {
+                                cur_lease.finish_ephemeral();
+                                return;
+                            }
                         }
                         maybe_call = call_rx_guard.recv() => {
                             if let Some(first_call) = maybe_call {
