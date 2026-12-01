@@ -421,7 +421,7 @@ pub fn detect_system_proxy_url() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_system_proxy() -> Option<String> {
-    let out = std::process::Command::new("scutil")
+    let out = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -438,70 +438,50 @@ fn detect_macos_system_proxy() -> Option<String> {
 /// then HTTP proxy settings, then SOCKS5 proxy settings (`socks5h://`).
 #[must_use]
 pub fn parse_macos_scutil_proxy(stdout: &str) -> Option<String> {
-    let mut https_enable = false;
-    let mut https_host: Option<&str> = None;
-    let mut https_port: Option<u16> = None;
-
-    let mut http_enable = false;
-    let mut http_host: Option<&str> = None;
-    let mut http_port: Option<u16> = None;
-
-    let mut socks_enable = false;
-    let mut socks_host: Option<&str> = None;
-    let mut socks_port: Option<u16> = None;
-
-    for line in stdout.lines() {
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
+    // Scoped interface dictionaries can repeat the same keys. System proxy discovery
+    // only uses the primary dictionary, just as it ignores per-domain exceptions.
+    let mut depth = 0_u32;
+    let mut settings = std::collections::BTreeMap::new();
+    for line in stdout.lines().map(str::trim) {
+        if line.ends_with('{') {
+            depth = depth.saturating_add(1);
+        } else if line == "}" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 1
+            && let Some((key, value)) = line.split_once(':')
+        {
+            settings.insert(key.trim(), value.trim());
+        }
+    }
+    for (enabled, proxy, port, scheme) in [
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"),
+    ] {
+        if !settings
+            .get(enabled)
+            .is_some_and(|v| *v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            continue;
+        }
+        let (Some(&host), Some(port)) = (
+            settings.get(proxy),
+            settings
+                .get(port)
+                .and_then(|v| v.parse::<std::num::NonZeroU16>().ok()),
+        ) else {
             continue;
         };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        if val.is_empty() {
-            continue;
-        }
-        match key {
-            "HTTPSEnable" => https_enable = val == "1" || val.eq_ignore_ascii_case("true"),
-            "HTTPSProxy" => https_host = Some(val),
-            "HTTPSPort" => https_port = val.parse::<u16>().ok().filter(|&p| p > 0),
-            "HTTPEnable" => http_enable = val == "1" || val.eq_ignore_ascii_case("true"),
-            "HTTPProxy" => http_host = Some(val),
-            "HTTPPort" => http_port = val.parse::<u16>().ok().filter(|&p| p > 0),
-            "SOCKSEnable" => socks_enable = val == "1" || val.eq_ignore_ascii_case("true"),
-            "SOCKSProxy" => socks_host = Some(val),
-            "SOCKSPort" => socks_port = val.parse::<u16>().ok().filter(|&p| p > 0),
-            _ => {}
-        }
-    }
-
-    let format_proxy = |scheme: &str, host: &str, port: u16| -> Option<String> {
-        let clean = host.trim();
-        if clean.is_empty() || clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return None;
-        }
-        if clean.contains(':') && !clean.starts_with('[') {
-            Some(format!("{scheme}://[{clean}]:{port}"))
+        let url = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("{scheme}://[{host}]:{port}")
         } else {
-            Some(format!("{scheme}://{clean}:{port}"))
+            format!("{scheme}://{host}:{port}")
+        };
+        if !host.contains(['@', '?', '#'])
+            && let Ok(valid) = ProxyUrl::try_new(url)
+        {
+            return Some(valid.as_str().to_owned());
         }
-    };
-
-    if https_enable
-        && let (Some(h), Some(p)) = (https_host, https_port)
-        && let Some(url) = format_proxy("http", h, p)
-    {
-        return Some(url);
-    }
-    if http_enable
-        && let (Some(h), Some(p)) = (http_host, http_port)
-        && let Some(url) = format_proxy("http", h, p)
-    {
-        return Some(url);
-    }
-    if socks_enable
-        && let (Some(h), Some(p)) = (socks_host, socks_port)
-        && let Some(url) = format_proxy("socks5h", h, p)
-    {
-        return Some(url);
     }
     None
 }
@@ -731,6 +711,11 @@ mod tests {
   SOCKSEnable : 1
   SOCKSPort : 7891
   SOCKSProxy : ::1
+  __SCOPED__ : <dictionary> {
+    en1 : <dictionary> {
+      HTTPSPort : 1234
+    }
+  }
 }
 ";
         assert_eq!(

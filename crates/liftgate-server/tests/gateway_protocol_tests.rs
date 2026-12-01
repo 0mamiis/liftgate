@@ -1531,7 +1531,7 @@ async fn openai_responses_sse_function_call_and_stateful_continuation() {
         },
         MockScript::Immediate {
             thoughts: vec![],
-            chunks_template: vec!["Build succeeded!".to_owned()],
+            chunks_template: vec!["{\"build_status\":\"ok\"}".to_owned()],
         },
     ]));
 
@@ -1610,6 +1610,9 @@ async fn openai_responses_sse_function_call_and_stateful_continuation() {
     let turn2_body = json!({
         "model": "gpt-5-codex",
         "previous_response_id": resp_id,
+        "text": {"format": {"type": "json_schema", "name": "build", "schema": {
+            "type": "object", "properties": {"build_status": {"type": "string"}}
+        }}},
         "stream": false,
         "input": [
             {
@@ -1635,13 +1638,18 @@ async fn openai_responses_sse_function_call_and_stateful_continuation() {
     assert_eq!(resp2.status(), StatusCode::OK);
     let body2: Value =
         serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body2["output"][0]["content"][0]["text"], "Build succeeded!");
+    assert_eq!(
+        body2["output"][0]["content"][0]["text"],
+        "{\"build_status\":\"ok\"}"
+    );
 
+    assert_eq!(body2["text"], turn2_body["text"]);
     let prompts = backend.recorded_prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[0].session_id, "sess_1");
     assert_eq!(prompts[1].session_id, "sess_1");
     assert!(prompts[1].text_joined.contains("Finished dev profile"));
+    assert!(prompts[1].text_joined.contains("build_status"));
     assert!(!prompts[1].text_joined.contains("Run cargo check"));
 }
 

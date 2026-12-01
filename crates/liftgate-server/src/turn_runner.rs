@@ -1037,21 +1037,16 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             &mut spill_store,
         )?;
 
-        let mode_already_matches =
-            created.modes.current_mode_id.as_deref() == Some(cfg.acp_mode.as_str());
-        timeout_at(deadline, async {
-            if mode_already_matches {
-                backend
-                    .set_session_model(guard.session_id(), &resolved_model)
-                    .await
-            } else {
-                tokio::try_join!(
-                    backend.set_session_model(guard.session_id(), &resolved_model),
-                    backend.set_session_mode(guard.session_id(), &cfg.acp_mode),
-                )
-                .map(|((), ())| ())
-            }
-        })
+        timeout_at(
+            deadline,
+            configure_new_session(
+                backend.as_ref(),
+                guard.session_id(),
+                &resolved_model,
+                &cfg.acp_mode,
+                created.modes.current_mode_id.as_deref(),
+            ),
+        )
         .await
         .map_err(|_| AcpError::TurnTimeout {
             seconds: timeout_secs,
@@ -1230,6 +1225,21 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
 /// forward a structured text-only report.
 pub const LONG_CONTEXT_VISION_OFFLOAD_THRESHOLD_TOKENS: u64 = 300_000;
 
+async fn configure_new_session<B: AcpBackend>(
+    backend: &B,
+    session_id: &liftgate_types::config::SessionId,
+    model: &ModelId,
+    mode: &AcpModeId,
+    current_mode: Option<&str>,
+) -> Result<(), AcpError> {
+    let set_model = backend.set_session_model(session_id, model);
+    if current_mode == Some(mode.as_str()) {
+        return set_model.await;
+    }
+    tokio::try_join!(set_model, backend.set_session_mode(session_id, mode))?;
+    Ok(())
+}
+
 const VISION_SUBSESSION_SYSTEM_APPEND: &str = "<vision_subagent_rules>\n\
 Isolated visual inspection sub-session contract:\n\
 - NEVER invoke any tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `call_mcp_tool`, `mcp_*`) and NEVER emit XML tool blocks.\n\
@@ -1346,21 +1356,13 @@ async fn offload_images_via_ephemeral_session<B: AcpBackend>(
         )
     };
 
-    let mode_already_matches = created.modes.current_mode_id.as_deref() == Some(acp_mode.as_str());
     let setup_ok = tokio::select! {
         biased;
         () = cancel.cancelled() => return VisionOffloadOutcome::Cancelled,
-        res = timeout_at(deadline, async {
-            if mode_already_matches {
-                backend.set_session_model(&created.session_id, &subsession_model).await
-            } else {
-                tokio::try_join!(
-                    backend.set_session_model(&created.session_id, &subsession_model),
-                    backend.set_session_mode(&created.session_id, acp_mode),
-                )
-                .map(|((), ())| ())
-            }
-        }) => matches!(res, Ok(Ok(()))),
+        res = timeout_at(deadline, configure_new_session(
+            backend.as_ref(), &created.session_id, &subsession_model, acp_mode,
+            created.modes.current_mode_id.as_deref(),
+        )) => matches!(res, Ok(Ok(()))),
     };
     if !setup_ok {
         return VisionOffloadOutcome::FallbackOriginal;
@@ -4980,56 +4982,36 @@ fn compute_final_mcp_step_usage(
         && auth_prompt > 0
         && u128::from(accounted_prior.cached_read_tokens) * u128::from(auth_prompt)
             > u128::from(authoritative_sum.cached_read_tokens) * u128::from(prior_prompt);
-    if u_m > 0 {
-        let o_m = rem.output_tokens.min(u_m);
-        let th_m = rem.thought_tokens.min(o_m);
-        let p_m = u_m.saturating_sub(o_m);
-        let cr_m = if prior_overestimated_cache {
-            let proportional_cr = u64::try_from(
-                (u128::from(p_m) * u128::from(authoritative_sum.cached_read_tokens))
-                    / u128::from(auth_prompt),
-            )
-            .unwrap_or(p_m);
-            rem.cached_read_tokens.max(proportional_cr).min(p_m)
-        } else {
-            rem.cached_read_tokens.min(p_m)
-        };
-        let cw_m = rem.cached_write_tokens.min(p_m.saturating_sub(cr_m));
-        let in_m = p_m.saturating_sub(cr_m).saturating_sub(cw_m);
-        AcpUsage {
-            input_tokens: in_m,
-            output_tokens: o_m,
-            cached_read_tokens: cr_m,
-            cached_write_tokens: cw_m,
-            thought_tokens: th_m,
-            total_tokens: u_m,
-        }
+    let (prompt, output_tokens, total_tokens) = if u_m > 0 {
+        let output = rem.output_tokens.min(u_m);
+        (u_m - output, output, u_m)
     } else {
-        let prompt_sum = rem.total_prompt_tokens();
-        let cr_rem = if prior_overestimated_cache && prompt_sum > 0 {
-            let proportional_cr = u64::try_from(
-                (u128::from(prompt_sum) * u128::from(authoritative_sum.cached_read_tokens))
-                    / u128::from(auth_prompt),
-            )
-            .unwrap_or(prompt_sum);
-            rem.cached_read_tokens.max(proportional_cr).min(prompt_sum)
-        } else {
-            rem.cached_read_tokens
-        };
-        let cw_rem = rem
-            .cached_write_tokens
-            .min(prompt_sum.saturating_sub(cr_rem));
-        let in_rem = prompt_sum.saturating_sub(cr_rem).saturating_sub(cw_rem);
-        AcpUsage {
-            input_tokens: in_rem,
-            output_tokens: rem.output_tokens,
-            cached_read_tokens: cr_rem,
-            cached_write_tokens: cw_rem,
-            thought_tokens: rem.thought_tokens,
-            total_tokens: prompt_sum
+        // Subtract totals before apportioning the prompt. Clamping each estimated
+        // category separately inflates usage when an earlier step overstated cache reads.
+        let prompt = auth_prompt.saturating_sub(prior_prompt);
+        (
+            prompt,
+            rem.output_tokens,
+            prompt
                 .saturating_add(rem.output_tokens)
                 .max(fallback_context_used),
-        }
+        )
+    };
+    let mut cached_read_tokens = rem.cached_read_tokens.min(prompt);
+    if prior_overestimated_cache {
+        let proportional = u128::from(prompt) * u128::from(authoritative_sum.cached_read_tokens)
+            / u128::from(auth_prompt);
+        cached_read_tokens = cached_read_tokens.max(u64::try_from(proportional).unwrap_or(prompt));
+    }
+    let uncached = prompt - cached_read_tokens;
+    let cached_write_tokens = rem.cached_write_tokens.min(uncached);
+    AcpUsage {
+        input_tokens: uncached - cached_write_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        output_tokens,
+        thought_tokens: rem.thought_tokens.min(output_tokens),
+        total_tokens,
     }
 }
 
@@ -6895,6 +6877,9 @@ mod tests {
         );
         let final_60 = compute_final_mcp_step_usage(auth_60pct, prior_over, 50_800, 50_000);
         assert_eq!(final_60.cached_read_tokens, 30_000);
+        let unobserved = compute_final_mcp_step_usage(auth_60pct, prior_over, 0, 50_000);
+        assert_eq!(unobserved.total_prompt_tokens(), 50_000);
+        assert_eq!(unobserved.cached_read_tokens, final_60.cached_read_tokens);
         let g_prior = hub_over.begin_task(
             "resp_over_prior".to_owned(),
             TaskProtocol::OpenaiResponses,

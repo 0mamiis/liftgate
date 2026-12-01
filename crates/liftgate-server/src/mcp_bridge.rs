@@ -407,16 +407,10 @@ impl LoopbackMcpServer {
 
         let mut graceful_rx = shutdown_rx;
         let server_task = tokio::spawn(async move {
-            use axum::serve::ListenerExt;
-
-            let listener = listener.tap_io(|tcp_stream| {
-                let _ = tcp_stream.set_nodelay(true);
-            });
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = graceful_rx.wait_for(|&stop| stop).await;
-                })
-                .await;
+            let _ = crate::routes::serve_router(listener, router, async move {
+                let _ = graceful_rx.wait_for(|&stop| stop).await;
+            })
+            .await;
         });
 
         Ok(Arc::new(Self {

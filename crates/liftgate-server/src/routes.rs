@@ -20,7 +20,8 @@ use liftgate_types::{
         ANTHROPIC_THOUGHT_SIGNATURE, AnthropicCountTokensResponse, AnthropicMessagesRequest,
         AnthropicMessagesResponse, AnthropicOutputBlock, AnthropicServerToolUsage, AnthropicUsage,
         AnthropicWebSearchResultItem, estimate_anthropic_tokens,
-        extract_anthropic_body_session_keys, normalize_anthropic_request_with_options,
+        extract_anthropic_body_session_keys, normalize_anthropic_request,
+        normalize_anthropic_request_with_policy,
     },
     canonical::{NormalizedTurnRequest, extract_markdown_links, extract_search_query_hint},
     config::{
@@ -30,10 +31,9 @@ use liftgate_types::{
     openai::{
         CodexCatalogLimits, CreateResponseRequest, LocalShellAction, ModelCard, ModelChatMetadata,
         ModelListResponse, ModelModalities, OutputMessageContentPart, ReasoningSummaryPart,
-        ResponseInlineError, ResponseObject, ResponseOutputItem, ResponseTextFormatConfig,
-        ResponsesUsage, WebSearchAction, WebSearchSource, build_codex_model_catalog_with_limits,
-        extract_openai_body_session_keys, normalize_responses_request_with_options,
-        split_namespaced_tool_name,
+        ResponseInlineError, ResponseObject, ResponseOutputItem, ResponsesUsage, WebSearchAction,
+        WebSearchSource, build_codex_model_catalog_with_limits, extract_openai_body_session_keys,
+        normalize_responses_request_with_options, split_namespaced_tool_name,
     },
     pricing::{MAX_PRICING_KEY_BYTES, ModelPrice},
     provider::{ModelContextLimits, ProviderDriverKind, ProviderModelEntry, ProviderProfileConfig},
@@ -1088,7 +1088,7 @@ async fn handle_create_response<B: AcpBackend>(
         tool_choice,
         parallel_tool_calls,
         reasoning,
-        text: _,
+        text,
         include,
         stream: _,
         max_output_tokens,
@@ -1147,7 +1147,7 @@ async fn handle_create_response<B: AcpBackend>(
         previous_response_id,
         store: store.unwrap_or(true),
         temperature: temperature.unwrap_or(1.0),
-        text: ResponseTextFormatConfig::default(),
+        text: text.unwrap_or_default(),
         tool_choice: tool_choice.unwrap_or_else(|| json!("auto")),
         tools,
         top_p: top_p.unwrap_or(1.0),
@@ -3198,7 +3198,7 @@ async fn handle_anthropic_messages<B: AcpBackend>(
                 &state.telemetry,
                 TaskProtocol::AnthropicMessages,
                 Some(req.model.clone()),
-                normalize_anthropic_request_with_options(req, true),
+                normalize_anthropic_request(req),
                 &raw_body,
                 &err,
             );
@@ -3208,26 +3208,22 @@ async fn handle_anthropic_messages<B: AcpBackend>(
 
     let requested_model_echo = req.model.clone();
 
-    let mut normalized = match normalize_anthropic_request_with_options(
-        req,
-        resolved_provider.optimization.strip_billing_noise,
-    ) {
-        Ok(n) => n,
-        Err(err) => {
-            let err = GatewayError::from(err);
-            record_unparsed_turn(
-                &state.telemetry,
-                TaskProtocol::AnthropicMessages,
-                Some(requested_model_echo.clone()),
-                Some(resolved_provider.profile.id.as_str()),
-                &raw_body,
-                &err,
-            );
-            return err.into_anthropic_response();
-        }
-    };
-    // Kept only to save requests that fail before normalization; free it before the turn runs.
-    drop(raw_body);
+    let mut normalized =
+        match normalize_anthropic_request_with_policy(req, &resolved_provider.optimization) {
+            Ok(n) => n,
+            Err(err) => {
+                let err = GatewayError::from(err);
+                record_unparsed_turn(
+                    &state.telemetry,
+                    TaskProtocol::AnthropicMessages,
+                    Some(requested_model_echo.clone()),
+                    Some(resolved_provider.profile.id.as_str()),
+                    &raw_body,
+                    &err,
+                );
+                return err.into_anthropic_response();
+            }
+        };
     let conv_anchor =
         compute_conversation_anchor_key(normalized.detected_harness, &normalized.messages);
     if !is_explicit_override
@@ -3244,10 +3240,23 @@ async fn handle_anthropic_messages<B: AcpBackend>(
                 conv_anchor.as_deref(),
             )
     {
+        // The conversation anchor can select a different policy after normalization.
+        if anchored.optimization != resolved_provider.optimization {
+            let renormalized = serde_json::from_slice(&raw_body)
+                .map_err(ProtocolError::from)
+                .and_then(|req| {
+                    normalize_anthropic_request_with_policy(req, &anchored.optimization)
+                });
+            match renormalized {
+                Ok(turn) => normalized = turn,
+                Err(err) => return GatewayError::from(err).into_anthropic_response(),
+            }
+        }
         resolved_provider = anchored;
         is_explicit_override = explicit;
     }
 
+    drop(raw_body);
     let is_stream = normalized.stream;
     if matches!(
         resolved_provider.optimization.mode(),

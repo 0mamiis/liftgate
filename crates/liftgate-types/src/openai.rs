@@ -37,7 +37,7 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub reasoning: Option<ResponseReasoningConfig>,
     #[serde(default)]
-    pub text: Option<ResponseTextConfig>,
+    pub text: Option<ResponseTextFormatConfig>,
     #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
@@ -253,24 +253,18 @@ pub struct ResponseReasoningConfig {
     pub summary: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct ResponseTextConfig {
-    #[serde(default)]
-    pub format: Option<Value>,
-}
-
-fn response_format_directive(text_cfg: Option<&ResponseTextConfig>) -> Option<String> {
-    let fmt = text_cfg?.format.as_ref()?;
-    match fmt.get("type").and_then(Value::as_str)? {
+fn response_format_directive(text_cfg: Option<&ResponseTextFormatConfig>) -> Option<String> {
+    let fmt = &text_cfg?.format;
+    match fmt.format_type.as_ref() {
         "json_schema" => {
-            let schema = fmt.get("schema")?;
+            let schema = fmt.options.get("schema")?;
             let schema_json = serde_json::to_string(schema).ok()?;
             Some(format!(
-                "Respond ONLY with raw valid JSON (no markdown code fences or prose) conforming strictly to this JSON schema:\n{schema_json}"
+                "For this response only, respond with raw valid JSON (no markdown code fences or prose) conforming strictly to this JSON schema:\n{schema_json}"
             ))
         }
         "json_object" => Some(
-            "Respond ONLY with a raw valid JSON object (no markdown code fences or prose)."
+            "For this response only, respond with a raw valid JSON object (no markdown code fences or prose)."
                 .to_owned(),
         ),
         _ => None,
@@ -385,12 +379,10 @@ pub fn normalize_responses_request_with_options(
         }
     }
 
-    if req.previous_response_id.is_none()
-        && let Some(json_directive) = response_format_directive(req.text.as_ref())
+    if let Some(json_directive) = response_format_directive(req.text.as_ref())
         && let Some(wrapped) =
-            wrap_developer_instructions_block_with_options(&json_directive, strip_billing)
+            wrap_developer_instructions_block_with_options(&json_directive, false)
     {
-        aux_system_parts.push(json_directive);
         push_part(
             &mut messages,
             CanonicalRole::User,
@@ -1318,6 +1310,7 @@ pub struct ResponseInlineError {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResponseTextFormatConfig {
     pub format: ResponseFormatTag,
 }
@@ -1327,6 +1320,7 @@ impl Default for ResponseTextFormatConfig {
         Self {
             format: ResponseFormatTag {
                 format_type: Cow::Borrowed("text"),
+                options: Default::default(),
             },
         }
     }
@@ -1336,6 +1330,8 @@ impl Default for ResponseTextFormatConfig {
 pub struct ResponseFormatTag {
     #[serde(rename = "type")]
     pub format_type: Cow<'static, str>,
+    #[serde(flatten)]
+    pub options: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2419,7 +2415,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(all_text.contains("Respond ONLY with raw valid JSON"));
+        assert!(all_text.contains("For this response only, respond with raw valid JSON"));
         assert!(all_text.contains("\"description\""));
 
         // When the user prompt explicitly references a deferred `mcp__codex_apps__*` connector

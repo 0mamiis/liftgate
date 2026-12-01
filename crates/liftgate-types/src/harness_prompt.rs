@@ -637,7 +637,7 @@ pub fn distill_harness_base_prompt(harness: DetectedHarness, raw_system: &str) -
     }
 
     let normalized_short = strip_legacy_distilled_prefix(trimmed);
-    if normalized_short.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
+    if normalized_short.len() == trimmed.len() && trimmed.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
         let mut sections = vec![base_prompt.to_owned()];
         append_extracted_structured_sections(&mut sections, normalized_short);
         return sections.join("\n\n");
@@ -1057,7 +1057,12 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
 
     for app_inner in extract_all_tag_inners(raw, "<app-context>", "</app-context>") {
         if let Some(compacted) = compact_codex_app_context(app_inner) {
-            sections.push(compacted);
+            sections.push(transform_tag_blocks(
+                &compacted,
+                "<skills_instructions>",
+                "</skills_instructions>",
+                compact_codex_skills_instructions,
+            ));
         }
     }
     outside_containers = transform_tag_blocks(
@@ -1091,9 +1096,11 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         }
     }
 
-    for skills_inner in
-        extract_all_tag_inners(raw, "<skills_instructions>", "</skills_instructions>")
-    {
+    for skills_inner in extract_all_tag_inners(
+        &outside_containers,
+        "<skills_instructions>",
+        "</skills_instructions>",
+    ) {
         if let Some(compacted) = compact_codex_skills_instructions(skills_inner) {
             sections.push(compacted);
         }
@@ -1224,91 +1231,36 @@ fn compact_codex_app_context(inner: &str) -> Option<String> {
         return Some(format!("<app-context>\n{trimmed}\n</app-context>"));
     }
 
-    let nested_skills =
-        extract_tag_inner(trimmed, "<skills_instructions>", "</skills_instructions>")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("<skills_instructions>\n{s}\n</skills_instructions>"));
-    let stripped_for_scan = transform_tag_blocks(
-        &transform_tag_blocks(
-            trimmed,
-            "<skills_instructions>",
-            "</skills_instructions>",
-            |_| None,
-        ),
-        "<automation-guidelines>",
-        "</automation-guidelines>",
-        |_| None,
-    );
-
-    let mut branch_prefix_line: Option<&str> = None;
-    let mut extra_sections: Vec<String> = Vec::new();
-    let mut current_extra_heading: Option<&str> = None;
-    let mut current_extra_lines: Vec<&str> = Vec::new();
-
-    for line in stripped_for_scan.lines() {
-        let lt = line.trim();
-        if let Some(heading) = lt.strip_prefix("### ") {
-            if let Some(prev_h) = current_extra_heading.take() {
-                let body = current_extra_lines.join("\n").trim().to_owned();
-                extra_sections.push(if body.is_empty() {
-                    format!("### {prev_h}")
-                } else {
-                    format!("### {prev_h}\n{body}")
-                });
-                current_extra_lines.clear();
+    // Rewrite only known boilerplate. Desktop clients can add rules to any section,
+    // and a client that omits a directive must not acquire it from a gateway template.
+    let mut out = String::from("<app-context>\n");
+    for line in trimmed.lines() {
+        let short = match line.trim() {
+            "- You are running inside the Codex (desktop) app, which allows some additional features not available in the CLI alone:" =>
+            {
+                continue;
             }
-            let h = heading.trim();
-            if !matches!(
-                h,
-                "Images/Visuals/Files"
-                    | "Pull request diff links"
-                    | "Workspace Dependencies"
-                    | "Automations"
-                    | "Thread Coordination"
-                    | "Inline Code Comments"
-                    | "Inline Artifact Follow-Ups"
-                    | "Git"
-            ) {
-                current_extra_heading = Some(h);
+            "When referencing code from a GitHub PR, you can link directly to its diff in the app using:" => {
+                "Link to GitHub PR diffs with:"
             }
-            continue;
-        }
-        if current_extra_heading.is_some() {
-            current_extra_lines.push(line);
-        } else if lt.starts_with("- Branch prefix:") {
-            branch_prefix_line = Some(lt);
-        }
-    }
-    if let Some(prev_h) = current_extra_heading.take() {
-        let body = current_extra_lines.join("\n").trim().to_owned();
-        extra_sections.push(if body.is_empty() {
-            format!("### {prev_h}")
-        } else {
-            format!("### {prev_h}\n{body}")
-        });
-    }
-
-    let mut out = String::with_capacity(900);
-    out.push_str(
-        "<app-context>\n\
-         # Desktop UI conventions\n\
-         - Local media embeds (`![alt](/absolute/path.png)`, `![audio](/absolute/path.mp3)`) and workspace file references require full absolute paths; use Markdown links `[label](https://...)` for web URLs and app preview/display tools for non-embeddable remote media (never download remote media to bypass restrictions).\n\
-         - GitHub PR diff links: `[label](codex://review?pr=PR_URL&path=FILE_PATH&line=LINE&side=right)` with URL-encoded `PR_URL` + repo-relative `FILE_PATH`, verified 1-based `LINE`, and `side=left|right`.\n\
-         - Workspace dependencies & automations: call `load_workspace_dependencies` for sheets/slides/documents; search `automation_update` before managing automations/monitors (keep heartbeats quiet unless changed/actionable; archive via `set_thread_archived`).\n\
-         - Tasks/threads (say \"task\" in user prose, `thread` in tools): search `create_thread`, `fork_thread`, `list_threads`, `list_archived_threads`, `read_thread`, `wait_threads` (`timeoutMs: 0` or bounded `hostId` + `afterCursor`), `send_message_to_thread`, `handoff_thread`, `set_thread_pinned`, `set_thread_archived`, `set_thread_title`. Only call `create_thread` when explicitly asked for a new thread (use multi-agent tools for subtasks), and emit `::created-thread{threadId=\"...\"}` or `::created-thread{clientThreadId=\"...\"}` on its own line.\n\
-         - Inline UI directives: `::code-comment{title=\"...\" body=\"...\" file=\"/abs/path\" start=10 end=11 priority=2}` (only when actionable) and `- :codex-followup[visible phrase]{prompt=\"Complete user request\"}`.\n",
-    );
-    if let Some(branch_line) = branch_prefix_line {
-        out.push_str(branch_line);
-        out.push('\n');
-    }
-    for extra in &extra_sections {
-        out.push_str(extra);
-        out.push('\n');
-    }
-    if let Some(skills_xml) = nested_skills {
-        out.push_str(&skills_xml);
+            "- In the app, the model can display images, videos, and audio using standard Markdown image syntax: ![alt](url)" => {
+                "- Embed images, video and audio with ![alt](url)."
+            }
+            "- When sending or referencing a local image, video, or audio file, always use an absolute filesystem path in the Markdown image tag (e.g., ![alt](/absolute/path.png)); relative paths and plain text will not render the media." => {
+                "- Local media requires an absolute path in the embed, e.g. ![alt](/absolute/path.png)."
+            }
+            "- When a user asks to play an audio file, render it using Markdown image syntax with an absolute path (e.g., ![audio](/absolute/path.mp3))." => {
+                "- Play local audio with ![audio](/absolute/path.mp3)."
+            }
+            "- When referencing code or workspace files in responses, always use full absolute file paths instead of relative paths." => {
+                "- Use absolute workspace file paths."
+            }
+            "- Return web URLs as Markdown links (e.g., [label](https://example.com))." => {
+                "- Link web URLs as [label](https://example.com)."
+            }
+            _ => line,
+        };
+        out.push_str(short);
         out.push('\n');
     }
     out.push_str("</app-context>");
@@ -1333,6 +1285,15 @@ fn parse_codex_skill_root_bullet(bullet: &str) -> Option<(&str, &str)> {
     let rest = after_tick.get(end_tick.checked_add(1)?..)?.trim_start();
     let path = rest.strip_prefix('=')?.trim();
     (!alias.is_empty() && !path.is_empty()).then_some((alias, path))
+}
+
+/// Split off the location before shortening prose. A path may itself contain spaces or parentheses.
+fn split_skill_reference(text: &str) -> Option<(&str, &str)> {
+    let start = text.rfind("(file:").or_else(|| {
+        let (prefix, suffix) = text.rsplit_once('(')?;
+        suffix.contains("SKILL.md").then_some(prefix.len())
+    })?;
+    Some(text.split_at(start))
 }
 
 fn extract_skill_target_path(paren_or_file_ref: &str) -> &str {
@@ -1369,36 +1330,24 @@ fn compact_codex_skills_instructions(inner: &str) -> Option<String> {
             }
             continue;
         }
-        if let Some((raw_name, _)) = bullet.split_once(':') {
-            let name = raw_name.trim();
-            if !name.is_empty() {
-                let extracted_ref = if let Some(file_idx) = bullet.rfind("(file:")
-                    && let Some(file_ref) = bullet.get(file_idx..)
-                {
-                    Some(file_ref)
-                } else if let Some(paren_idx) = bullet.rfind('(')
-                    && let Some(paren_ref) = bullet.get(paren_idx..)
-                    && paren_ref.contains("SKILL.md")
-                {
-                    Some(paren_ref)
-                } else {
-                    None
-                };
-                if let Some(target_ref) = extracted_ref {
-                    let target_path = extract_skill_target_path(target_ref);
-                    let root_alias = target_path.split(['/', '\\']).next().unwrap_or("");
-                    if excluded_aliases.contains(root_alias)
-                        || is_excluded_codex_plugin_skill_path(target_path)
-                    {
-                        continue;
-                    }
-                    if !root_alias.is_empty() {
-                        used_aliases.insert(root_alias.to_owned());
-                    }
-                    skills.push(format!("- {name} {target_ref}"));
-                }
-            }
+        let Some((name, description)) = bullet.split_once(": ") else {
+            continue;
+        };
+        let Some((_, target_ref)) = split_skill_reference(description) else {
+            continue;
+        };
+        let target_path = extract_skill_target_path(target_ref);
+        let root_alias = target_path.split(['/', '\\']).next().unwrap_or("");
+        if name.trim().is_empty()
+            || excluded_aliases.contains(root_alias)
+            || is_excluded_codex_plugin_skill_path(target_path)
+        {
+            continue;
         }
+        if !root_alias.is_empty() {
+            used_aliases.insert(root_alias.to_owned());
+        }
+        skills.push(format!("- {name} {target_ref}"));
     }
 
     if !skills.is_empty() {
@@ -1434,26 +1383,28 @@ fn compact_codex_skills_instructions(inner: &str) -> Option<String> {
     }
 }
 
-fn summarize_concise_clause(raw: &str, max_bytes: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim();
-    if trimmed.is_empty() {
-        return String::new();
+fn compact_catalog_entry(name: &str, description: &str, suffix: &str) -> String {
+    let prose = description.trim();
+    let first = prose
+        .split_inclusive(". ")
+        .next()
+        .unwrap_or(prose)
+        .trim_end();
+    let first = first.split_once("; ").map_or(first, |(clause, _)| clause);
+    let mut line = format!("- {name}:");
+    if !first.is_empty() {
+        line.push(' ');
+        let (summary, rest) = first.split_at(first.floor_char_boundary(110.min(first.len())));
+        line.push_str(summary.trim_end());
+        if !rest.is_empty() {
+            line.push_str("...");
+        }
     }
-    let first_sentence = if let Some(dot_idx) = trimmed.find(". ") {
-        trimmed.get(..=dot_idx).unwrap_or(trimmed)
-    } else if let Some(semi_idx) = trimmed.find("; ") {
-        trimmed.get(..semi_idx).unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    if first_sentence.len() <= max_bytes {
-        first_sentence.to_owned()
-    } else {
-        let end = first_sentence.floor_char_boundary(max_bytes);
-        let prefix = first_sentence.get(..end).unwrap_or("").trim_end();
-        format!("{prefix}...")
+    if !suffix.is_empty() {
+        line.push(' ');
+        line.push_str(suffix);
     }
+    line
 }
 
 /// Compacts Claude Code `2.1.x+`'s in-band `role: "system"` `# Environment` developer item
@@ -1461,178 +1412,88 @@ fn summarize_concise_clause(raw: &str, max_bytes: usize) -> String {
 /// types + `(Tools: ...)` scopes, and concise skill summaries while eliminating multi-kilobyte
 /// skill essays and aggressive `TRIGGER — read FIRST` hijacks.
 fn compact_claude_environment_block(text: &str) -> String {
-    if !text.contains("Available agent types for the Agent tool:")
-        && !text.contains("The following skills are available for use with the Skill tool:")
-        && !text.contains("The following deferred tools are now available via ToolSearch")
-    {
+    if !text.lines().any(|line| line.trim() == "# Environment") {
         return text.to_owned();
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Normal,
-        DeferredTools,
-        AgentTypes,
-        Skills,
-    }
-
-    let mut section = Section::Normal;
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut deferred_tools: Vec<String> = Vec::new();
-    let mut agent_bullets: Vec<String> = Vec::new();
-    let mut skill_bullets: Vec<String> = Vec::new();
-    let mut stub_skills: Vec<String> = Vec::new();
-
-    let flush_deferred = |out: &mut Vec<String>, tools: &mut Vec<String>| {
-        if !tools.is_empty() {
-            out.push(format!(
-                "Deferred tools via ToolSearch (query \"select:<name>[,<name>...]\"): {}",
-                tools.join(", ")
-            ));
-            tools.clear();
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let heading = line.trim();
+        if heading.starts_with("You are powered by the model ") {
+            continue;
         }
-    };
-    let flush_agents = |out: &mut Vec<String>, agents: &mut Vec<String>| {
-        if !agents.is_empty() {
-            out.push("Available agent types for the Agent tool:".to_owned());
-            out.append(agents);
+        if heading.starts_with("The following deferred tools are now available via ToolSearch") {
+            let mut tools = Vec::new();
+            while let Some(name) = lines.next_if(|line| {
+                let name = line.trim();
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            }) {
+                tools.push(name.trim());
+            }
+            if tools.is_empty() {
+                out.push(line.to_owned());
+            } else {
+                out.push(format!(
+                    "Deferred tools via ToolSearch (query \"select:<name>[,<name>...]\"): {}",
+                    tools.join(", ")
+                ));
+            }
+            continue;
         }
-    };
-    let flush_skills =
-        |out: &mut Vec<String>, skills: &mut Vec<String>, stubs: &mut Vec<String>| {
-            if !skills.is_empty() || !stubs.is_empty() {
-                out.push("Available skills for `Skill` (invoke only when relevant):".to_owned());
-                out.append(skills);
-                if !stubs.is_empty() {
-                    out.push(format!("- Slash/stub skills: {}", stubs.join(", ")));
-                    stubs.clear();
-                }
+        let skills = match heading {
+            "Available agent types for the Agent tool:" => false,
+            "The following skills are available for use with the Skill tool:" => true,
+            _ => {
+                out.push(line.to_owned());
+                continue;
             }
         };
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("You are powered by the model ") {
-            continue;
-        }
-        if trimmed.starts_with("The following deferred tools are now available via ToolSearch") {
-            flush_agents(&mut out_lines, &mut agent_bullets);
-            flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
-            section = Section::DeferredTools;
-            continue;
-        }
-        if trimmed == "Available agent types for the Agent tool:" {
-            flush_deferred(&mut out_lines, &mut deferred_tools);
-            flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
-            section = Section::AgentTypes;
-            continue;
-        }
-        if trimmed == "The following skills are available for use with the Skill tool:" {
-            flush_deferred(&mut out_lines, &mut deferred_tools);
-            flush_agents(&mut out_lines, &mut agent_bullets);
-            section = Section::Skills;
-            continue;
-        }
-
-        match section {
-            Section::DeferredTools => {
-                if trimmed.is_empty() {
-                    flush_deferred(&mut out_lines, &mut deferred_tools);
-                    section = Section::Normal;
-                } else if trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                {
-                    deferred_tools.push(trimmed.to_owned());
+        out.push(line.to_owned());
+        let mut stubs = Vec::new();
+        while let Some(&next) = lines.peek() {
+            if next.trim().is_empty() {
+                lines.next();
+                continue;
+            }
+            let Some(entry) = next.trim().strip_prefix("- ") else {
+                break;
+            };
+            lines.next();
+            let (name, desc) = entry
+                .split_once(": ")
+                .unwrap_or((entry.trim_end_matches(':'), ""));
+            if skills && (desc.is_empty() || desc.eq_ignore_ascii_case("Usage")) {
+                stubs.push(name);
+            } else {
+                let (prose, suffix) = if skills {
+                    split_skill_reference(desc)
                 } else {
-                    flush_deferred(&mut out_lines, &mut deferred_tools);
-                    section = Section::Normal;
-                    out_lines.push(raw_line.to_owned());
+                    desc.rfind("(Tools:").map(|idx| desc.split_at(idx))
                 }
+                .unwrap_or((desc, ""));
+                out.push(compact_catalog_entry(name, prose, suffix));
             }
-            Section::AgentTypes => {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(bullet) = trimmed.strip_prefix("- ")
-                    && let Some((name_raw, desc_raw)) = bullet.split_once(':')
-                {
-                    let name = name_raw.trim();
-                    let desc = desc_raw.trim();
-                    let (main_desc, tools_suffix) = if let Some(tools_idx) = desc.rfind("(Tools:")
-                        && let Some(tools_part) = desc.get(tools_idx..)
-                    {
-                        (
-                            desc.get(..tools_idx).unwrap_or(desc).trim(),
-                            Some(tools_part),
-                        )
-                    } else {
-                        (desc, None)
-                    };
-                    let summary = summarize_concise_clause(main_desc, 110);
-                    match tools_suffix {
-                        Some(tp) if !summary.is_empty() => {
-                            agent_bullets.push(format!("- {name}: {summary} {tp}"));
-                        }
-                        Some(tp) => agent_bullets.push(format!("- {name}: {tp}")),
-                        None if !summary.is_empty() => {
-                            agent_bullets.push(format!("- {name}: {summary}"));
-                        }
-                        None => agent_bullets.push(format!("- {name}")),
-                    }
-                } else {
-                    flush_agents(&mut out_lines, &mut agent_bullets);
-                    section = Section::Normal;
-                    if trimmed.starts_with("When you launch multiple agents for independent work") {
-                        out_lines.push(
-                            "Launch independent agents concurrently in one message.".to_owned(),
-                        );
-                    } else {
-                        out_lines.push(raw_line.to_owned());
-                    }
-                }
+            if skills {
+                // Only consume recognized catalog continuations. An unfamiliar following
+                // paragraph can carry workspace instructions and must survive.
+                while lines
+                    .next_if(|line| {
+                        line.trim_start().starts_with("TRIGGER ")
+                            || line.trim_start().starts_with("SKIP only when ")
+                    })
+                    .is_some()
+                {}
             }
-            Section::Skills => {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(bullet) = trimmed.strip_prefix("- ") {
-                    if let Some((name_raw, desc_raw)) = bullet.split_once(':') {
-                        let name = name_raw.trim();
-                        let desc = desc_raw.trim();
-                        if !name.is_empty() {
-                            if desc.is_empty() || desc.eq_ignore_ascii_case("Usage") {
-                                stub_skills.push(name.to_owned());
-                            } else {
-                                let summary = summarize_concise_clause(desc, 110);
-                                skill_bullets.push(format!("- {name}: {summary}"));
-                            }
-                        }
-                    } else if !bullet.trim().is_empty() {
-                        stub_skills.push(bullet.trim().to_owned());
-                    }
-                } else if trimmed.starts_with("Today's date is ")
-                    || trimmed.starts_with("gitStatus:")
-                    || trimmed.starts_with("# ")
-                    || trimmed.starts_with('<')
-                {
-                    flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
-                    section = Section::Normal;
-                    out_lines.push(raw_line.to_owned());
-                }
-                // Multi-line skill body continuations (e.g. `TRIGGER — read FIRST...`) are dropped.
-            }
-            Section::Normal => {
-                out_lines.push(raw_line.to_owned());
-            }
+        }
+        if !stubs.is_empty() {
+            out.push(format!("- Slash/stub skills: {}", stubs.join(", ")));
         }
     }
-
-    flush_deferred(&mut out_lines, &mut deferred_tools);
-    flush_agents(&mut out_lines, &mut agent_bullets);
-    flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
-
-    out_lines.join("\n")
+    out.join("\n")
 }
 
 fn compact_xml_skills_block_with_tag(inner: &str, tag_name: &str) -> Option<String> {
@@ -1683,37 +1544,32 @@ fn compact_xml_skills_block_with_tag(inner: &str, tag_name: &str) -> Option<Stri
     }
 
     if !inner.contains("<skill") {
-        let mut bullet_entries = Vec::new();
-        for raw_line in inner.lines() {
-            let Some(bullet) = raw_line.trim().strip_prefix("- ") else {
-                continue;
-            };
-            if let Some((name_raw, desc_raw)) = bullet.split_once(':') {
-                let name = name_raw.trim();
-                if !name.is_empty() {
-                    let summary = summarize_concise_clause(desc_raw, 110);
-                    if summary.is_empty() {
-                        bullet_entries.push(format!("- {name}"));
-                    } else {
-                        bullet_entries.push(format!("- {name}: {summary}"));
-                    }
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Keep unfamiliar Markdown and multi-line entries intact, including standalone paths.
+        let body = trimmed
+            .lines()
+            .map(|line| {
+                let Some((name, description)) = line
+                    .trim()
+                    .strip_prefix("- ")
+                    .and_then(|entry| entry.split_once(": "))
+                else {
+                    return line.to_owned();
+                };
+                let (prose, location) =
+                    split_skill_reference(description).unwrap_or((description, ""));
+                // Some catalogs put a bare SKILL.md path directly after the name.
+                if prose.contains("SKILL.md") {
+                    return line.to_owned();
                 }
-            }
-        }
-        if !bullet_entries.is_empty() {
-            let mut out = format!("<{tag_name}>\nRead a skill only when relevant:\n");
-            for entry in &bullet_entries {
-                out.push_str(entry);
-                out.push('\n');
-            }
-            out.push_str(&format!("</{tag_name}>"));
-            return Some(out);
-        }
-        if inner.len() < 1_200 {
-            let trimmed = inner.trim();
-            return (!trimmed.is_empty())
-                .then(|| format!("<{tag_name}>\n{trimmed}\n</{tag_name}>"));
-        }
+                compact_catalog_entry(name, prose, location)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!("<{tag_name}>\n{body}\n</{tag_name}>"));
     }
 
     None
@@ -2487,6 +2343,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
 
 ### Automations
 - Search `automation_update`.
+- Use the team approval workflow for scheduled jobs.
 
 ### Thread Coordination
 - Use `wait_threads` and `::created-thread{threadId=\"...\"}`.
@@ -2512,6 +2369,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         assert!(compacted.contains("::created-thread"));
         assert!(compacted.contains("wait_threads"));
         assert!(compacted.contains("automation_update"));
+        assert!(compacted.contains("team approval workflow"));
         assert!(compacted.contains("load_workspace_dependencies"));
         assert!(compacted.contains("- Branch prefix: `feat/team-`"));
         assert!(compacted.contains("### Future Widget Directive"));
@@ -2554,6 +2412,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
              - ask: Usage\n\
              - review: Usage\n\
              \n\
+             Use the team workspace for all captures.\n\
              Today's date is 2026-12-01.",
             "Extra agent prose sentence. ".repeat(25),
             "Extra skill prose sentence. ".repeat(40)
@@ -2574,6 +2433,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         assert!(!cc_compacted.contains("Extra skill prose sentence"));
         assert!(cc_compacted.contains("- Slash/stub skills: ask, review"));
         assert!(cc_compacted.contains("Today's date is 2026-12-01."));
+        assert!(cc_compacted.contains("Use the team workspace for all captures."));
         assert!(cc_compacted.len() < 1_000);
 
         // 2. OpenCode 1.19+ `<available_skills>` extraction without leaking raw XML into `Instructions from:`
@@ -2609,7 +2469,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         let mut omp_bullets = String::new();
         for idx in 1..=15 {
             omp_bullets.push_str(&format!(
-                "- skill-{idx}: Build feature {idx} cleanly. {}\n",
+                "- skill-{idx}: Build feature {idx} cleanly. {} (file: /skills/plan ({idx})/SKILL.md)\n",
                 "Detailed paragraph about skill triggers and edge cases. ".repeat(6)
             ));
         }
@@ -2621,7 +2481,11 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         let omp_distilled = distill_harness_base_prompt(DetectedHarness::Omp, &omp_raw);
         assert!(omp_distilled.contains("<skills>"));
         assert!(omp_distilled.contains("- skill-1: Build feature 1 cleanly."));
-        assert!(omp_distilled.contains("- skill-15: Build feature 15 cleanly."));
+        assert!(
+            omp_distilled.contains(
+                "- skill-15: Build feature 15 cleanly. (file: /skills/plan (15)/SKILL.md)"
+            )
+        );
         assert!(!omp_distilled.contains("Detailed paragraph about skill triggers"));
     }
 }
