@@ -409,10 +409,81 @@ pub fn detect_system_proxy_url() -> Option<String> {
     {
         detect_windows_system_proxy()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_system_proxy()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_macos_scutil_proxy(&stdout)
+}
+
+/// Parses `scutil --proxy` dictionary output on macOS, preferring HTTPS CONNECT proxy settings,
+/// then HTTP proxy settings, then SOCKS5 proxy settings (`socks5h://`).
+#[must_use]
+pub fn parse_macos_scutil_proxy(stdout: &str) -> Option<String> {
+    // Scoped interface dictionaries can repeat the same keys. System proxy discovery
+    // only uses the primary dictionary, just as it ignores per-domain exceptions.
+    let mut depth = 0_u32;
+    let mut settings = std::collections::BTreeMap::new();
+    for line in stdout.lines().map(str::trim) {
+        if line.ends_with('{') {
+            depth = depth.saturating_add(1);
+        } else if line == "}" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 1
+            && let Some((key, value)) = line.split_once(':')
+        {
+            settings.insert(key.trim(), value.trim());
+        }
+    }
+    for (enabled, proxy, port, scheme) in [
+        ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
+        ("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
+        ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h"),
+    ] {
+        if !settings
+            .get(enabled)
+            .is_some_and(|v| *v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            continue;
+        }
+        let (Some(&host), Some(port)) = (
+            settings.get(proxy),
+            settings
+                .get(port)
+                .and_then(|v| v.parse::<std::num::NonZeroU16>().ok()),
+        ) else {
+            continue;
+        };
+        let url = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("{scheme}://[{host}]:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        if !host.contains(['@', '?', '#'])
+            && let Ok(valid) = ProxyUrl::try_new(url)
+        {
+            return Some(valid.as_str().to_owned());
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -620,6 +691,55 @@ mod tests {
             Some("http://127.0.0.1:8443")
         );
         assert!(parse_windows_registry_proxy(disabled_out, simple_srv).is_none());
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_variants() {
+        let https_and_socks = "\
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : ::1
+  __SCOPED__ : <dictionary> {
+    en1 : <dictionary> {
+      HTTPSPort : 1234
+    }
+  }
+}
+";
+        assert_eq!(
+            parse_macos_scutil_proxy(https_and_socks).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let socks_only = "\
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+";
+        assert_eq!(
+            parse_macos_scutil_proxy(socks_only).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+
+        let disabled =
+            "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+        assert!(parse_macos_scutil_proxy(disabled).is_none());
     }
 
     #[test]

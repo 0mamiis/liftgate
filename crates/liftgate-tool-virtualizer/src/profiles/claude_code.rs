@@ -146,13 +146,13 @@ impl HarnessToolProfile for ClaudeCodeToolProfile {
                     action: Cow::Borrowed(name),
                 };
             }
-            "EnterPlanMode" | "ExitPlanMode" | "EnterWorktree" | "ExitWorktree" => {
+            "EnterPlanMode" | "ExitPlanMode" | "EnterWorktree" | "ExitWorktree" | "Workflow" => {
                 return ToolPlacement::Namespaced {
                     namespace: Cow::Borrowed("workflow"),
                     action: Cow::Borrowed(name),
                 };
             }
-            "TeamCreate" | "TeamDelete" | "SendMessage" => {
+            "TeamCreate" | "TeamDelete" | "SendMessage" | "ListAgents" => {
                 return ToolPlacement::Namespaced {
                     namespace: Cow::Borrowed("teams"),
                     action: Cow::Borrowed(name),
@@ -175,8 +175,9 @@ impl HarnessToolProfile for ClaudeCodeToolProfile {
             "Skill" => return ToolPlacement::Standalone { backfill_rank: 1 },
             "SlashCommand" => return ToolPlacement::Standalone { backfill_rank: 2 },
             "Config" => return ToolPlacement::Standalone { backfill_rank: 3 },
-            "WebSearch" => return ToolPlacement::Standalone { backfill_rank: 4 },
-            "WebFetch" => return ToolPlacement::Standalone { backfill_rank: 5 },
+            "ReportFindings" => return ToolPlacement::Standalone { backfill_rank: 4 },
+            "WebSearch" => return ToolPlacement::Standalone { backfill_rank: 5 },
+            "WebFetch" => return ToolPlacement::Standalone { backfill_rank: 6 },
             _ => {}
         }
 

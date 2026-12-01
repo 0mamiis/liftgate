@@ -11,6 +11,7 @@ use crate::canonical::{
     detect_auxiliary_task,
 };
 use crate::error::ProtocolError;
+use crate::provider::OptimizationPolicy;
 use crate::session_key::{
     MaterializedSystemSlot, materialize_system_prompt_into_messages_with_slot_and_options,
     strip_billing_noise, wrap_developer_instructions_block_with_options,
@@ -137,10 +138,29 @@ fn sanitize_system_segment_with_options(raw: &str, strip_billing: bool) -> Optio
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "You are a Claude agent, built on Anthropic's Claude Agent SDK." {
-        return Some("You are a coding agent assisting the user via their CLI harness.".to_owned());
-    }
     Some(cleaned)
+}
+
+fn strip_claude_banner(segment: String) -> Option<String> {
+    let trimmed = segment.trim();
+    let norm = trimmed.trim_end_matches('.');
+    if norm.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
+        || norm.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
+        || norm.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
+        || norm.eq_ignore_ascii_case("You are Claude, created by Anthropic")
+    {
+        return None;
+    }
+    for prefix in [
+        "The assistant is Claude, created by Anthropic.",
+        "You are Claude, created by Anthropic.",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest_trimmed = rest.trim();
+            return (!rest_trimmed.is_empty()).then(|| rest_trimmed.to_owned());
+        }
+    }
+    Some(segment)
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,11 +353,87 @@ pub fn normalize_anthropic_request_with_options(
     req: AnthropicMessagesRequest,
     strip_billing: bool,
 ) -> Result<NormalizedTurnRequest, ProtocolError> {
-    let system_segments = req
+    let policy = if strip_billing {
+        OptimizationPolicy::optimized()
+    } else {
+        OptimizationPolicy::passthrough()
+    };
+    normalize_anthropic_request_with_policy(req, &policy)
+}
+
+/// Applies the selected provider's independent prompt, tool and billing settings.
+pub fn normalize_anthropic_request_with_policy(
+    req: AnthropicMessagesRequest,
+    policy: &OptimizationPolicy,
+) -> Result<NormalizedTurnRequest, ProtocolError> {
+    let strip_billing = policy.strip_billing_noise;
+    let choice_type = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str);
+    let choice_tool_name = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(Value::as_str);
+    let tool_choice_is_none = choice_type == Some("none");
+
+    let mut declared_tools = Vec::new();
+    let mut enable_native_web_search = false;
+    let mut enable_native_web_fetch = false;
+    let mut hosted_web_policy = crate::canonical::HostedWebPolicy::default();
+
+    for tool in req.tools {
+        if let Some(tt) = &tool.tool_type {
+            if tt.starts_with("web_search") {
+                if !tool_choice_is_none {
+                    enable_native_web_search = true;
+                    hosted_web_policy.anthropic_search_version = Some(tt.clone());
+                    hosted_web_policy.search = tool.into_hosted_limits();
+                }
+                continue;
+            }
+            if tt.starts_with("web_fetch") {
+                if !tool_choice_is_none {
+                    enable_native_web_fetch = true;
+                    hosted_web_policy.anthropic_fetch_version = Some(tt.clone());
+                    hosted_web_policy.fetch = tool.into_hosted_limits();
+                }
+                continue;
+            }
+            if tt.starts_with("code_execution") && tool.input_schema.is_none() {
+                continue;
+            }
+        }
+        if !tool.name.trim().is_empty() {
+            let schema_json = tool.input_schema.as_ref().map_or_else(
+                || "{\"type\":\"object\"}".to_owned(),
+                |r| r.get().to_owned(),
+            );
+            declared_tools.push(CanonicalToolSpec {
+                name: tool.name,
+                description: tool.description,
+                kind: CanonicalToolKind::Function {
+                    parameters_json: schema_json,
+                },
+            });
+        }
+    }
+
+    let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
+    let is_claude = detected_harness == Some(crate::harness_prompt::DetectedHarness::ClaudeCode);
+    let mut system_segments = req
         .system
         .map(|s| s.into_segments_with_options(strip_billing))
         .unwrap_or_default();
 
+    if is_claude && policy.prompt_distillation {
+        system_segments = system_segments
+            .into_iter()
+            .filter_map(strip_claude_banner)
+            .collect();
+    }
     let json_schema_directive = req
         .output_config
         .as_ref()
@@ -528,65 +624,12 @@ pub fn normalize_anthropic_request_with_options(
         return Err(ProtocolError::EmptyInput);
     }
 
-    let choice_type = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(Value::as_str);
-    let choice_tool_name = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.get("name"))
-        .and_then(Value::as_str);
-    let tool_choice_is_none = choice_type == Some("none");
-
-    let mut declared_tools = Vec::new();
-    let mut enable_native_web_search = false;
-    let mut enable_native_web_fetch = false;
-    let mut hosted_web_policy = crate::canonical::HostedWebPolicy::default();
-
-    for tool in req.tools {
-        if let Some(tt) = &tool.tool_type {
-            if tt.starts_with("web_search") {
-                if !tool_choice_is_none {
-                    enable_native_web_search = true;
-                    hosted_web_policy.anthropic_search_version = Some(tt.clone());
-                    hosted_web_policy.search = tool.into_hosted_limits();
-                }
-                continue;
-            }
-            if tt.starts_with("web_fetch") {
-                if !tool_choice_is_none {
-                    enable_native_web_fetch = true;
-                    hosted_web_policy.anthropic_fetch_version = Some(tt.clone());
-                    hosted_web_policy.fetch = tool.into_hosted_limits();
-                }
-                continue;
-            }
-            if tt.starts_with("code_execution") && tool.input_schema.is_none() {
-                continue;
-            }
-        }
-        if !tool.name.trim().is_empty() {
-            let schema_json = tool.input_schema.as_ref().map_or_else(
-                || "{\"type\":\"object\"}".to_owned(),
-                |r| r.get().to_owned(),
-            );
-            declared_tools.push(CanonicalToolSpec {
-                name: tool.name,
-                description: tool.description,
-                kind: CanonicalToolKind::Function {
-                    parameters_json: schema_json,
-                },
-            });
-        }
+    let mut client_tools = declared_tools;
+    if tool_choice_is_none {
+        client_tools.clear();
+    } else if is_claude && policy.tool_virtualization {
+        client_tools.retain(|t| t.name != "DeferredToolPlaceholder");
     }
-
-    let client_tools = if tool_choice_is_none {
-        Vec::new()
-    } else {
-        declared_tools.clone()
-    };
 
     let auxiliary_task = detect_auxiliary_task(
         aux_system.as_deref(),
@@ -596,6 +639,17 @@ pub fn normalize_anthropic_request_with_options(
         enable_native_web_fetch,
     );
 
+    if let Some(aux) = auxiliary_task {
+        client_tools.clear();
+        if !matches!(
+            aux,
+            crate::canonical::AuxiliaryTaskKind::WebSearchSubrequest
+        ) {
+            enable_native_web_search = false;
+            enable_native_web_fetch = false;
+        }
+    }
+
     let is_compaction = crate::session_key::is_compaction_summarization_turn(
         aux_system.as_deref(),
         &conv_messages,
@@ -603,7 +657,6 @@ pub fn normalize_anthropic_request_with_options(
     ) || aux_system
         .as_deref()
         .is_some_and(crate::session_key::is_compaction_instructions_prompt);
-    let detected_harness = crate::harness_prompt::detect_harness_by_tools(&declared_tools);
     let (gateway_web_search_injected, gateway_web_fetch_injected) =
         crate::canonical::missing_hosted_web_tools(
             detected_harness,
@@ -614,7 +667,8 @@ pub fn normalize_anthropic_request_with_options(
         );
     enable_native_web_search |= gateway_web_search_injected;
     enable_native_web_fetch |= gateway_web_fetch_injected;
-    let allow_prompt_distillation = auxiliary_task.is_none() && !is_compaction;
+    let allow_prompt_distillation =
+        policy.prompt_distillation && auxiliary_task.is_none() && !is_compaction;
 
     let mut messages = conv_messages;
     match materialize_system_prompt_into_messages_with_slot_and_options(
@@ -1490,5 +1544,107 @@ mod tests {
             outbound_t2[2].parts,
             vec![CanonicalPart::Text(assistant_literal.to_owned())]
         );
+    }
+
+    #[test]
+    fn unknown_messages_clients_keep_their_system_prompt_and_tools() {
+        let system = "You are Claude, created by Anthropic. Follow the studio style guide.";
+        let req = serde_json::from_value(json!({
+            "model": "test",
+            "system": system,
+            "tools": [{"name": "studio_lookup", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Review the draft."}]
+        }))
+        .unwrap();
+        let turn = normalize_anthropic_request(req).unwrap();
+        assert_eq!(turn.detected_harness, None);
+        assert_eq!(turn.client_tools.len(), 1);
+        assert!(
+            turn.messages
+                .iter()
+                .flat_map(|m| &m.parts)
+                .any(|part| matches!(part, CanonicalPart::Text(text) if text.contains(system)))
+        );
+    }
+
+    #[test]
+    fn anthropic_auxiliary_tasks_strip_tools_elide_deferred_placeholder_and_clean_desktop_persona()
+    {
+        // 1. Forked `<prompt_suggestion>` / Auto Mode / title auxiliary requests over `/v1/messages`
+        //    must clear `client_tools` so they never spawn a full MCP session.
+        let aux_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 512,
+            "system": [
+                { "type": "text", "text": "The assistant is Claude, created by Anthropic." },
+                { "type": "text", "text": "Suggest what the user might ask next." }
+            ],
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Read", "input_schema": { "type": "object" } },
+                { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+            ],
+            "messages": [{ "role": "user", "content": "<prompt_suggestion>next step</prompt_suggestion>" }]
+        }))
+        .expect("parse anthropic auxiliary request");
+
+        let aux_norm = normalize_anthropic_request(aux_req).expect("normalize auxiliary request");
+        assert_eq!(
+            aux_norm.auxiliary_task,
+            Some(crate::canonical::AuxiliaryTaskKind::AwayRecapOrSuggestion)
+        );
+        assert!(
+            aux_norm.client_tools.is_empty(),
+            "Anthropic auxiliary task must clear client_tools"
+        );
+        let sys_joined: String = aux_norm
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                CanonicalPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sys_joined.contains("The assistant is Claude"),
+            "Claude Desktop persona banner must be stripped in optimized mode"
+        );
+
+        // 2. Normal coding turn elides `DeferredToolPlaceholder` in optimized mode while keeping
+        //    real tools and preserving `DeferredToolPlaceholder` in passthrough (`strip_billing=false`).
+        let cc_req_json = json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 4096,
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Workflow", "input_schema": { "type": "object" } },
+                { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+            ],
+            "messages": [{ "role": "user", "content": "check build" }]
+        });
+        let cc_opt = normalize_anthropic_request(
+            serde_json::from_value(cc_req_json.clone()).expect("cc opt"),
+        )
+        .expect("norm cc opt");
+        assert_eq!(
+            cc_opt.detected_harness,
+            Some(crate::harness_prompt::DetectedHarness::ClaudeCode)
+        );
+        assert_eq!(cc_opt.client_tools.len(), 2);
+        assert!(
+            cc_opt
+                .client_tools
+                .iter()
+                .all(|t| t.name != "DeferredToolPlaceholder")
+        );
+
+        let cc_pass = normalize_anthropic_request_with_options(
+            serde_json::from_value(cc_req_json).expect("cc pass"),
+            false,
+        )
+        .expect("norm cc pass");
+        assert_eq!(cc_pass.client_tools.len(), 3);
     }
 }

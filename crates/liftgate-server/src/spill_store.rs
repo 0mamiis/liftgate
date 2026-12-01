@@ -216,7 +216,7 @@ impl SpillStore {
         const MAX_SPILL_SCAN_BYTES: u64 = 512 * 1024 * 1024;
         const MAX_SINGLE_LINE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
         const MAX_SPILL_SLICE_OUTPUT_BYTES: usize = 9_000;
-        const MAX_SPILL_SLICE_LINES: usize = 200;
+        const MAX_SPILL_SLICE_LINES: usize = 400;
 
         let file_name = extract_safe_spill_basename(raw_ref)?;
         let target_path = canonicalize_clean(&self.dir).join(file_name);

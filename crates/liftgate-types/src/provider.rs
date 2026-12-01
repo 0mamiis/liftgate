@@ -2052,7 +2052,7 @@ pub fn build_codex_app_server_bridge_rules(
     let mut out = String::with_capacity(768);
     out.push_str("<api_gateway_bridge_rules>\n");
     out.push_str(
-        "- You are serving an external coding harness through Liftgate. Execute all workspace reads, edits, and shell commands strictly via the caller's declared tools; never rely on gateway-host tools.\n",
+        "- External coding harness gateway contract: execute all workspace reads, edits, and shell commands strictly via the caller's declared tools; never rely on gateway-host tools.\n",
     );
     // Code Mode orchestrators batch independent calls inside one script instead.
     if !orchestrator.is_some_and(|c| c.batches_workspace_calls()) {
@@ -2093,7 +2093,7 @@ pub fn build_grok_acp_bridge_rules(
     let mut out = String::with_capacity(1024);
     out.push_str("<api_gateway_bridge_rules>\n");
     out.push_str(&format!(
-        "- You are serving an external coding harness via Liftgate ACP. Caller tools are mounted on MCP server `{mcp_server_name}` as `{prefix}<tool>`: invoke them via `use_tool` with `{{\"tool_name\": \"{prefix}<tool>\", \"tool_input\": {{ ... }}}}` (use `search_tool` with `{{\"query\": \"{mcp_server_name} <keyword>\"}}` when you need an unfamiliar tool's parameter schema). Never invoke internal Grok host tools or `x.ai/*` operations.\n"
+        "- External coding harness ACP gateway contract: caller tools are mounted on MCP server `{mcp_server_name}` as `{prefix}<tool>`: invoke them via `use_tool` with `{{\"tool_name\": \"{prefix}<tool>\", \"tool_input\": {{ ... }}}}` (use `search_tool` with `{{\"query\": \"{mcp_server_name} <keyword>\"}}` when you need an unfamiliar tool's parameter schema). Never invoke internal Grok host tools or `x.ai/*` operations.\n"
     ));
     if !orchestrator.is_some_and(|c| c.batches_workspace_calls()) {
         out.push_str(

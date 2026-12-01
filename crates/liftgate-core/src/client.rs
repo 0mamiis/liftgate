@@ -358,6 +358,7 @@ impl GatewayClient {
                     });
                 }
             };
+        let _ = stream.set_nodelay(true);
         stream
             .write_all(req_buf.as_bytes())
             .await
@@ -511,6 +512,7 @@ impl GatewayClient {
         let connect_target = (self.endpoint.host(), self.endpoint.port());
         let io_fut = async {
             let mut stream = TcpStream::connect(connect_target).await?;
+            let _ = stream.set_nodelay(true);
             stream.write_all(req_buf.as_bytes()).await?;
             if !body_slice.is_empty() {
                 stream.write_all(body_slice).await?;

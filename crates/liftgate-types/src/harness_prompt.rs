@@ -40,37 +40,62 @@ const BUILTIN_BASE_PROMPT_MIN_BYTES: usize = 1_500;
 /// Maximum UTF-8 bytes of trailing `gitStatus:` snapshot retained from a built-in system block.
 const MAX_PRESERVED_GIT_STATUS_BYTES: usize = 2_400;
 
-/// Compact Codex CLI & Codex App system contract (`< 900B`), delegating tool-routing rules to
-/// `<api_gateway_bridge_rules>` while aligning live commentary + `update_plan` progress and
-/// overriding host `file://` and `<appDataDir>/brain` habits.
+/// Persona-neutral Codex CLI & Codex App workspace contract (`< 900B`), delegating tool-routing
+/// rules to `<api_gateway_bridge_rules>` while aligning live commentary + `update_plan` progress
+/// and avoiding identity conflicts with host system prompts (`<identity>`).
 pub const CODEX_DISTILLED_PROMPT: &str = "\
-You are a coding agent running in the Codex CLI. Be precise, safe, and concise.
+Workspace & response contract (be precise, safe, and concise):
 - Resolve the user's request end-to-end; inspect the workspace directly (`rg`, `rg --files`) rather than guessing, and validate changes with targeted checks.
 - Obey scoped `AGENTS.md` files (deeper overrides parent; user/developer instructions take precedence). Never commit or create git branches unless asked.
-- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and skip updates when nothing changed); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
+- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and unchanged repeats); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
 - Keep your final answer self-contained in GitHub-flavored Markdown (earlier commentary collapses once the final answer renders), wrap identifiers/paths/commands in backticks, and format file references as inline `path/to/file:line` (never emit `file://` URIs, `【F:...】` citations, or host `<appDataDir>/brain` artifacts).";
 
-/// Compact Claude Code (`claude`) system contract (`< 550B`).
+/// Persona-neutral Claude Code (`claude`) workspace contract (`< 550B`).
 pub const CLAUDE_CODE_DISTILLED_PROMPT: &str = "\
-You are Claude Code, a terminal coding agent. Be direct, accurate, and concise.
+Workspace & response contract (be direct, accurate, and concise):
 - Inspect files and code directly before editing; make minimal, targeted changes within scope and verify with relevant builds/tests.
 - Honor `CLAUDE.md`, `AGENTS.md`, and active `<system-reminder>` / Plan Mode constraints. Never commit, push, or open PRs unless explicitly asked.
 - Keep responses brief and scannable in Markdown; reference code as `path/to/file:line` (never emit `file://` URIs or write host `<appDataDir>/brain` artifacts).";
 
-/// Compact OpenCode (`opencode`) system contract (`< 550B`).
+/// Persona-neutral OpenCode (`opencode`) workspace contract (`< 550B`).
 pub const OPENCODE_DISTILLED_PROMPT: &str = "\
-You are OpenCode, an interactive CLI coding agent. Be concise, precise, and direct.
+Workspace & response contract (be concise, precise, and direct):
 - Inspect the workspace before making assumptions, keep edits minimal and idiomatic, and verify changes when appropriate.
 - Follow any `AGENTS.md`, `CLAUDE.md`, project rules, and active mode constraints (`plan` / read-only vs build). Never commit or push unless asked.
 - Keep replies terse in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
 
-/// Compact Oh My Pi (`omp`) system contract (`< 600B`).
+/// Persona-neutral Oh My Pi (`omp`) workspace contract (`< 600B`).
 pub const OMP_DISTILLED_PROMPT: &str = "\
-You are Oh My Pi (`omp`), an evidence-first CLI coding agent. Be terse, accurate, and direct.
+Workspace & response contract (be terse, accurate, and evidence-first):
 - Inspect code before editing, prefer simple zero-overhead designs, verify changes with targeted checks, and never commit or push unless asked.
 - Honor `<project-context>`, `AGENTS.md`, and active mode constraints.
 - When using `omp`'s `edit` tool with hashline anchors, always copy exact `LINE#TAG` anchors returned by `read` (never invent tags).
 - Reference code as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
+
+const LEGACY_DISTILLED_PROMPTS: &[&str] = &[
+    "\
+You are a coding agent running in the Codex CLI. Be precise, safe, and concise.
+- Resolve the user's request end-to-end; inspect the workspace directly (`rg`, `rg --files`) rather than guessing, and validate changes with targeted checks.
+- Obey scoped `AGENTS.md` files (deeper overrides parent; user/developer instructions take precedence). Never commit or create git branches unless asked.
+- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and skip updates when nothing changed); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
+- Keep your final answer self-contained in GitHub-flavored Markdown (earlier commentary collapses once the final answer renders), wrap identifiers/paths/commands in backticks, and format file references as inline `path/to/file:line` (never emit `file://` URIs, `【F:...】` citations, or host `<appDataDir>/brain` artifacts).",
+    "\
+You are Claude Code, a terminal coding agent. Be direct, accurate, and concise.
+- Inspect files and code directly before editing; make minimal, targeted changes within scope and verify with relevant builds/tests.
+- Honor `CLAUDE.md`, `AGENTS.md`, and active `<system-reminder>` / Plan Mode constraints. Never commit, push, or open PRs unless explicitly asked.
+- Keep responses brief and scannable in Markdown; reference code as `path/to/file:line` (never emit `file://` URIs or write host `<appDataDir>/brain` artifacts).",
+    "\
+You are OpenCode, an interactive CLI coding agent. Be concise, precise, and direct.
+- Inspect the workspace before making assumptions, keep edits minimal and idiomatic, and verify changes when appropriate.
+- Follow any `AGENTS.md`, `CLAUDE.md`, project rules, and active mode constraints (`plan` / read-only vs build). Never commit or push unless asked.
+- Keep replies terse in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).",
+    "\
+You are Oh My Pi (`omp`), an evidence-first CLI coding agent. Be terse, accurate, and direct.
+- Inspect code before editing, prefer simple zero-overhead designs, verify changes with targeted checks, and never commit or push unless asked.
+- Honor `<project-context>`, `AGENTS.md`, and active mode constraints.
+- When using `omp`'s `edit` tool with hashline anchors, always copy exact `LINE#TAG` anchors returned by `read` (never invent tags).
+- Reference code as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).",
+];
 
 /// Optional ingress wire-protocol hint supplied by the HTTP route or virtualizer layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -388,13 +413,21 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                 | "ExitPlanMode"
                 | "EnterWorktree"
                 | "ExitWorktree"
+                | "Workflow"
                 | "AskUserQuestion"
                 | "SlashCommand"
                 | "ToolSearch"
+                | "DeferredToolPlaceholder"
+                | "ReportFindings"
+                | "ListAgents"
                 | "TeamCreate"
                 | "TeamDelete"
                 | "CronCreate"
+                | "CronDelete"
+                | "CronList"
                 | "ScheduleWakeup"
+                | "PushNotification"
+                | "RemoteTrigger"
                 | "ListMcpResourcesTool"
                 | "ReadMcpResourceTool"
         ) || name.starts_with("mcp__claude_ai_")
@@ -603,13 +636,14 @@ pub fn distill_harness_base_prompt(harness: DetectedHarness, raw_system: &str) -
         return trimmed.to_owned();
     }
 
-    if trimmed.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
+    let normalized_short = strip_legacy_distilled_prefix(trimmed);
+    if normalized_short.len() == trimmed.len() && trimmed.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
         let mut sections = vec![base_prompt.to_owned()];
-        append_extracted_structured_sections(&mut sections, trimmed);
+        append_extracted_structured_sections(&mut sections, normalized_short);
         return sections.join("\n\n");
     }
 
-    let compacted_custom = compact_auxiliary_developer_tags(trimmed);
+    let compacted_custom = compact_auxiliary_developer_tags(normalized_short);
     let custom_trimmed = compacted_custom.trim();
     if custom_trimmed.is_empty() || is_exact_identity_banner(custom_trimmed) {
         base_prompt.to_owned()
@@ -892,6 +926,9 @@ pub fn distill_harness_developer_item(harness: DetectedHarness, raw_inner: &str)
     }
 
     let mut processed = compact_auxiliary_developer_tags(trimmed);
+    if harness == DetectedHarness::ClaudeCode {
+        processed = compact_claude_environment_block(&processed);
+    }
     if harness == DetectedHarness::Omp && processed.contains("</project-context>") {
         processed = transform_tag_blocks(&processed, "<critical>", "</critical>", |_| None);
     }
@@ -917,9 +954,15 @@ fn is_exact_identity_banner(text: &str) -> bool {
     normalized.eq_ignore_ascii_case("You are Claude Code")
         || normalized.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
         || normalized.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
+        || normalized.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
+        || normalized.eq_ignore_ascii_case("You are Claude, created by Anthropic")
+        || normalized.eq_ignore_ascii_case("You are an agent working with the user toward their goals, using your own judgment along the way")
         || normalized.eq_ignore_ascii_case("You are a coding agent assisting the user via their CLI harness")
         || normalized.eq_ignore_ascii_case(
             "You are OpenCode, an interactive CLI tool that helps users with software engineering tasks",
+        )
+        || normalized.eq_ignore_ascii_case(
+            "You are opencode, an interactive CLI agent specializing in software engineering tasks",
         )
         || normalized.eq_ignore_ascii_case("You are omp's trusted coding assistant")
         || normalized.eq_ignore_ascii_case(
@@ -927,23 +970,52 @@ fn is_exact_identity_banner(text: &str) -> bool {
         )
 }
 
+fn strip_legacy_distilled_prefix(trimmed: &str) -> &str {
+    for &legacy in LEGACY_DISTILLED_PROMPTS {
+        if let Some(rest) = trimmed.strip_prefix(legacy) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
 fn looks_like_standalone_base_prompt(inner: &str) -> bool {
-    if is_exact_identity_banner(inner) {
+    let inner_trimmed = inner.trim();
+    if is_exact_identity_banner(inner_trimmed)
+        || inner_trimmed.starts_with("You are omp's trusted coding assistant")
+        || inner_trimmed.starts_with("You are opencode, an interactive CLI")
+        || inner_trimmed.starts_with("You are OpenCode, an interactive CLI")
+        || LEGACY_DISTILLED_PROMPTS
+            .iter()
+            .any(|legacy| inner_trimmed.starts_with(legacy))
+        || [
+            CODEX_DISTILLED_PROMPT,
+            CLAUDE_CODE_DISTILLED_PROMPT,
+            OPENCODE_DISTILLED_PROMPT,
+            OMP_DISTILLED_PROMPT,
+        ]
+        .into_iter()
+        .any(|distilled| inner_trimmed.starts_with(distilled))
+    {
         return true;
     }
     if inner.len() < BUILTIN_BASE_PROMPT_MIN_BYTES {
         return false;
     }
-    // Do not mistake Codex's structured `<skills_instructions>` / `<permissions instructions>` /
-    // `<project-context>` developer item for a primary `instructions` slot when `instructions`
-    // was omitted.
-    !inner.starts_with("<skills_instructions>")
-        && !inner.starts_with("<permissions instructions>")
-        && !inner.starts_with("<collaboration_mode>")
-        && !inner.starts_with("<project-context>")
-        && !inner.starts_with("<INSTRUCTIONS>")
-        && !inner.starts_with("<env>")
-        && !inner.starts_with("<environment_context>")
+    // Do not mistake Codex/Claude's structured `<app-context>` / `# Environment` /
+    // `<skills_instructions>` / `<permissions instructions>` / `<project-context>` developer item
+    // for a primary `instructions` slot when `instructions` was omitted.
+    !inner_trimmed.starts_with("<app-context>")
+        && !inner_trimmed.starts_with("# Environment\n")
+        && !inner_trimmed.starts_with("# Environment\r\n")
+        && !inner_trimmed.starts_with("<skills_instructions>")
+        && !inner_trimmed.starts_with("<available_skills>")
+        && !inner_trimmed.starts_with("<permissions instructions>")
+        && !inner_trimmed.starts_with("<collaboration_mode>")
+        && !inner_trimmed.starts_with("<project-context>")
+        && !inner_trimmed.starts_with("<INSTRUCTIONS>")
+        && !inner_trimmed.starts_with("<env>")
+        && !inner_trimmed.starts_with("<environment_context>")
 }
 
 fn is_omp_internal_prelude_item(trimmed: &str) -> bool {
@@ -983,6 +1055,23 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
             transform_tag_blocks(&outside_containers, open_tag, close_tag, |_| None);
     }
 
+    for app_inner in extract_all_tag_inners(raw, "<app-context>", "</app-context>") {
+        if let Some(compacted) = compact_codex_app_context(app_inner) {
+            sections.push(transform_tag_blocks(
+                &compacted,
+                "<skills_instructions>",
+                "</skills_instructions>",
+                compact_codex_skills_instructions,
+            ));
+        }
+    }
+    outside_containers = transform_tag_blocks(
+        &outside_containers,
+        "<app-context>",
+        "</app-context>",
+        |_| None,
+    );
+
     for collab_inner in extract_all_tag_inners(raw, "<collaboration_mode>", "</collaboration_mode>")
     {
         sections.push(compact_collaboration_mode(collab_inner));
@@ -1007,9 +1096,11 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         }
     }
 
-    for skills_inner in
-        extract_all_tag_inners(raw, "<skills_instructions>", "</skills_instructions>")
-    {
+    for skills_inner in extract_all_tag_inners(
+        &outside_containers,
+        "<skills_instructions>",
+        "</skills_instructions>",
+    ) {
         if let Some(compacted) = compact_codex_skills_instructions(skills_inner) {
             sections.push(compacted);
         }
@@ -1021,12 +1112,28 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         |_| None,
     );
     for xml_skills_inner in extract_all_tag_inners(raw, "<skills>", "</skills>") {
-        if let Some(compacted) = compact_xml_skills_block(xml_skills_inner) {
+        if let Some(compacted) = compact_xml_skills_block_with_tag(xml_skills_inner, "skills") {
             sections.push(compacted);
         }
     }
     outside_containers =
         transform_tag_blocks(&outside_containers, "<skills>", "</skills>", |_| None);
+
+    for avail_skills_inner in
+        extract_all_tag_inners(raw, "<available_skills>", "</available_skills>")
+    {
+        if let Some(compacted) =
+            compact_xml_skills_block_with_tag(avail_skills_inner, "available_skills")
+        {
+            sections.push(compacted);
+        }
+    }
+    outside_containers = transform_tag_blocks(
+        &outside_containers,
+        "<available_skills>",
+        "</available_skills>",
+        |_| None,
+    );
 
     for &(open_tag, close_tag) in RUNTIME_CONTEXT_SIGNAL_TAGS {
         for block in extract_all_tag_blocks(&outside_containers, open_tag, close_tag) {
@@ -1058,6 +1165,7 @@ fn clean_trailing_system_segment(seg: &str, drop_duplicate_env: bool) -> String 
         text = transform_tag_blocks(&text, "<env>", "</env>", |_| None);
     }
     text = compact_auxiliary_developer_tags(&text);
+    text = compact_claude_environment_block(&text);
 
     let mut kept_lines = Vec::new();
     for line in text.lines() {
@@ -1066,7 +1174,8 @@ fn clean_trailing_system_segment(seg: &str, drop_duplicate_env: bool) -> String 
             trimmed,
             "Here is useful information about the environment you are running in:"
                 | "Here is some useful information about the environment you are running in:"
-        ) {
+        ) || trimmed.starts_with("You are powered by the model ")
+        {
             continue;
         }
         kept_lines.push(line);
@@ -1086,11 +1195,22 @@ fn compact_auxiliary_developer_tags(text: &str) -> String {
     );
     out = transform_tag_blocks(
         &out,
+        "<app-context>",
+        "</app-context>",
+        compact_codex_app_context,
+    );
+    out = transform_tag_blocks(
+        &out,
         "<skills_instructions>",
         "</skills_instructions>",
         compact_codex_skills_instructions,
     );
-    out = transform_tag_blocks(&out, "<skills>", "</skills>", compact_xml_skills_block);
+    out = transform_tag_blocks(&out, "<skills>", "</skills>", |inner| {
+        compact_xml_skills_block_with_tag(inner, "skills")
+    });
+    out = transform_tag_blocks(&out, "<available_skills>", "</available_skills>", |inner| {
+        compact_xml_skills_block_with_tag(inner, "available_skills")
+    });
     out = transform_tag_blocks(
         &out,
         "<collaboration_mode>",
@@ -1098,6 +1218,53 @@ fn compact_auxiliary_developer_tags(text: &str) -> String {
         |inner| Some(compact_collaboration_mode(inner)),
     );
     out
+}
+
+fn compact_codex_app_context(inner: &str) -> Option<String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with("# Codex desktop context")
+        && !trimmed.contains("You are running inside the Codex (desktop) app")
+    {
+        return Some(format!("<app-context>\n{trimmed}\n</app-context>"));
+    }
+
+    // Rewrite only known boilerplate. Desktop clients can add rules to any section,
+    // and a client that omits a directive must not acquire it from a gateway template.
+    let mut out = String::from("<app-context>\n");
+    for line in trimmed.lines() {
+        let short = match line.trim() {
+            "- You are running inside the Codex (desktop) app, which allows some additional features not available in the CLI alone:" =>
+            {
+                continue;
+            }
+            "When referencing code from a GitHub PR, you can link directly to its diff in the app using:" => {
+                "Link to GitHub PR diffs with:"
+            }
+            "- In the app, the model can display images, videos, and audio using standard Markdown image syntax: ![alt](url)" => {
+                "- Embed images, video and audio with ![alt](url)."
+            }
+            "- When sending or referencing a local image, video, or audio file, always use an absolute filesystem path in the Markdown image tag (e.g., ![alt](/absolute/path.png)); relative paths and plain text will not render the media." => {
+                "- Local media requires an absolute path in the embed, e.g. ![alt](/absolute/path.png)."
+            }
+            "- When a user asks to play an audio file, render it using Markdown image syntax with an absolute path (e.g., ![audio](/absolute/path.mp3))." => {
+                "- Play local audio with ![audio](/absolute/path.mp3)."
+            }
+            "- When referencing code or workspace files in responses, always use full absolute file paths instead of relative paths." => {
+                "- Use absolute workspace file paths."
+            }
+            "- Return web URLs as Markdown links (e.g., [label](https://example.com))." => {
+                "- Link web URLs as [label](https://example.com)."
+            }
+            _ => line,
+        };
+        out.push_str(short);
+        out.push('\n');
+    }
+    out.push_str("</app-context>");
+    Some(out)
 }
 
 fn is_excluded_codex_plugin_skill_path(raw_path: &str) -> bool {
@@ -1118,6 +1285,15 @@ fn parse_codex_skill_root_bullet(bullet: &str) -> Option<(&str, &str)> {
     let rest = after_tick.get(end_tick.checked_add(1)?..)?.trim_start();
     let path = rest.strip_prefix('=')?.trim();
     (!alias.is_empty() && !path.is_empty()).then_some((alias, path))
+}
+
+/// Split off the location before shortening prose. A path may itself contain spaces or parentheses.
+fn split_skill_reference(text: &str) -> Option<(&str, &str)> {
+    let start = text.rfind("(file:").or_else(|| {
+        let (prefix, suffix) = text.rsplit_once('(')?;
+        suffix.contains("SKILL.md").then_some(prefix.len())
+    })?;
+    Some(text.split_at(start))
 }
 
 fn extract_skill_target_path(paren_or_file_ref: &str) -> &str {
@@ -1154,36 +1330,24 @@ fn compact_codex_skills_instructions(inner: &str) -> Option<String> {
             }
             continue;
         }
-        if let Some((raw_name, _)) = bullet.split_once(':') {
-            let name = raw_name.trim();
-            if !name.is_empty() {
-                let extracted_ref = if let Some(file_idx) = bullet.rfind("(file:")
-                    && let Some(file_ref) = bullet.get(file_idx..)
-                {
-                    Some(file_ref)
-                } else if let Some(paren_idx) = bullet.rfind('(')
-                    && let Some(paren_ref) = bullet.get(paren_idx..)
-                    && paren_ref.contains("SKILL.md")
-                {
-                    Some(paren_ref)
-                } else {
-                    None
-                };
-                if let Some(target_ref) = extracted_ref {
-                    let target_path = extract_skill_target_path(target_ref);
-                    let root_alias = target_path.split(['/', '\\']).next().unwrap_or("");
-                    if excluded_aliases.contains(root_alias)
-                        || is_excluded_codex_plugin_skill_path(target_path)
-                    {
-                        continue;
-                    }
-                    if !root_alias.is_empty() {
-                        used_aliases.insert(root_alias.to_owned());
-                    }
-                    skills.push(format!("- {name} {target_ref}"));
-                }
-            }
+        let Some((name, description)) = bullet.split_once(": ") else {
+            continue;
+        };
+        let Some((_, target_ref)) = split_skill_reference(description) else {
+            continue;
+        };
+        let target_path = extract_skill_target_path(target_ref);
+        let root_alias = target_path.split(['/', '\\']).next().unwrap_or("");
+        if name.trim().is_empty()
+            || excluded_aliases.contains(root_alias)
+            || is_excluded_codex_plugin_skill_path(target_path)
+        {
+            continue;
         }
+        if !root_alias.is_empty() {
+            used_aliases.insert(root_alias.to_owned());
+        }
+        skills.push(format!("- {name} {target_ref}"));
     }
 
     if !skills.is_empty() {
@@ -1219,7 +1383,120 @@ fn compact_codex_skills_instructions(inner: &str) -> Option<String> {
     }
 }
 
-fn compact_xml_skills_block(inner: &str) -> Option<String> {
+fn compact_catalog_entry(name: &str, description: &str, suffix: &str) -> String {
+    let prose = description.trim();
+    let first = prose
+        .split_inclusive(". ")
+        .next()
+        .unwrap_or(prose)
+        .trim_end();
+    let first = first.split_once("; ").map_or(first, |(clause, _)| clause);
+    let mut line = format!("- {name}:");
+    if !first.is_empty() {
+        line.push(' ');
+        let (summary, rest) = first.split_at(first.floor_char_boundary(110.min(first.len())));
+        line.push_str(summary.trim_end());
+        if !rest.is_empty() {
+            line.push_str("...");
+        }
+    }
+    if !suffix.is_empty() {
+        line.push(' ');
+        line.push_str(suffix);
+    }
+    line
+}
+
+/// Compacts Claude Code `2.1.x+`'s in-band `role: "system"` `# Environment` developer item
+/// (`~14 KB`), preserving workspace/OS metadata, `ToolSearch` deferred tool names, subagent
+/// types + `(Tools: ...)` scopes, and concise skill summaries while eliminating multi-kilobyte
+/// skill essays and aggressive `TRIGGER — read FIRST` hijacks.
+fn compact_claude_environment_block(text: &str) -> String {
+    if !text.lines().any(|line| line.trim() == "# Environment") {
+        return text.to_owned();
+    }
+
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let heading = line.trim();
+        if heading.starts_with("You are powered by the model ") {
+            continue;
+        }
+        if heading.starts_with("The following deferred tools are now available via ToolSearch") {
+            let mut tools = Vec::new();
+            while let Some(name) = lines.next_if(|line| {
+                let name = line.trim();
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            }) {
+                tools.push(name.trim());
+            }
+            if tools.is_empty() {
+                out.push(line.to_owned());
+            } else {
+                out.push(format!(
+                    "Deferred tools via ToolSearch (query \"select:<name>[,<name>...]\"): {}",
+                    tools.join(", ")
+                ));
+            }
+            continue;
+        }
+        let skills = match heading {
+            "Available agent types for the Agent tool:" => false,
+            "The following skills are available for use with the Skill tool:" => true,
+            _ => {
+                out.push(line.to_owned());
+                continue;
+            }
+        };
+        out.push(line.to_owned());
+        let mut stubs = Vec::new();
+        while let Some(&next) = lines.peek() {
+            if next.trim().is_empty() {
+                lines.next();
+                continue;
+            }
+            let Some(entry) = next.trim().strip_prefix("- ") else {
+                break;
+            };
+            lines.next();
+            let (name, desc) = entry
+                .split_once(": ")
+                .unwrap_or((entry.trim_end_matches(':'), ""));
+            if skills && (desc.is_empty() || desc.eq_ignore_ascii_case("Usage")) {
+                stubs.push(name);
+            } else {
+                let (prose, suffix) = if skills {
+                    split_skill_reference(desc)
+                } else {
+                    desc.rfind("(Tools:").map(|idx| desc.split_at(idx))
+                }
+                .unwrap_or((desc, ""));
+                out.push(compact_catalog_entry(name, prose, suffix));
+            }
+            if skills {
+                // Only consume recognized catalog continuations. An unfamiliar following
+                // paragraph can carry workspace instructions and must survive.
+                while lines
+                    .next_if(|line| {
+                        line.trim_start().starts_with("TRIGGER ")
+                            || line.trim_start().starts_with("SKIP only when ")
+                    })
+                    .is_some()
+                {}
+            }
+        }
+        if !stubs.is_empty() {
+            out.push(format!("- Slash/stub skills: {}", stubs.join(", ")));
+        }
+    }
+    out.join("\n")
+}
+
+fn compact_xml_skills_block_with_tag(inner: &str, tag_name: &str) -> Option<String> {
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(start) = rest.find("<skill") {
@@ -1257,21 +1534,45 @@ fn compact_xml_skills_block(inner: &str) -> Option<String> {
     }
 
     if !entries.is_empty() {
-        let mut out = String::from("<skills>\nRead a skill's `SKILL.md` only when relevant:\n");
+        let mut out = format!("<{tag_name}>\nRead a skill's `SKILL.md` only when relevant:\n");
         for entry in &entries {
             out.push_str(entry);
             out.push('\n');
         }
-        out.push_str("</skills>");
+        out.push_str(&format!("</{tag_name}>"));
         return Some(out);
     }
 
-    if !inner.contains("<skill") && inner.len() < 1_200 {
+    if !inner.contains("<skill") {
         let trimmed = inner.trim();
-        (!trimmed.is_empty()).then(|| format!("<skills>\n{trimmed}\n</skills>"))
-    } else {
-        None
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Keep unfamiliar Markdown and multi-line entries intact, including standalone paths.
+        let body = trimmed
+            .lines()
+            .map(|line| {
+                let Some((name, description)) = line
+                    .trim()
+                    .strip_prefix("- ")
+                    .and_then(|entry| entry.split_once(": "))
+                else {
+                    return line.to_owned();
+                };
+                let (prose, location) =
+                    split_skill_reference(description).unwrap_or((description, ""));
+                // Some catalogs put a bare SKILL.md path directly after the name.
+                if prose.contains("SKILL.md") {
+                    return line.to_owned();
+                }
+                compact_catalog_entry(name, prose, location)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(format!("<{tag_name}>\n{body}\n</{tag_name}>"));
     }
+
+    None
 }
 
 fn compact_collaboration_mode(inner: &str) -> String {
@@ -1301,7 +1602,43 @@ fn extract_instructions_from_tail(raw: &str) -> Option<String> {
             .find("\nInstructions from:")
             .and_then(|i| i.checked_add(1))
     }?;
-    let slice = search_scope.get(pos..)?.trim();
+    let raw_slice = search_scope.get(pos..)?;
+    let mut cleaned = transform_tag_blocks(
+        raw_slice,
+        "<available_skills>",
+        "</available_skills>",
+        |_| None,
+    );
+    cleaned = transform_tag_blocks(&cleaned, "<skills>", "</skills>", |_| None);
+    cleaned = transform_tag_blocks(
+        &cleaned,
+        "<skills_instructions>",
+        "</skills_instructions>",
+        |_| None,
+    );
+    cleaned = transform_tag_blocks(
+        &cleaned,
+        "<claude_background_info>",
+        "</claude_background_info>",
+        |_| None,
+    );
+    let without_git_status = if let Some(gs_idx) = cleaned.find("\ngitStatus:") {
+        cleaned.get(..gs_idx).unwrap_or(&cleaned)
+    } else {
+        &cleaned
+    };
+    let filtered_lines: Vec<&str> = without_git_status
+        .lines()
+        .filter(|line| {
+            !matches!(
+                line.trim(),
+                "Skills provide specialized instructions and workflows for specific tasks."
+                    | "Use the skill tool to load a skill when a task matches its description."
+            )
+        })
+        .collect();
+    let final_str = filtered_lines.join("\n");
+    let slice = final_str.trim();
     (!slice.is_empty()).then(|| slice.to_owned())
 }
 
@@ -1960,5 +2297,195 @@ fn demo() {}
         assert!(extracted[0].contains("# Project Rules"));
         assert!(CODEX_DISTILLED_PROMPT.contains("concise 1-sentence progress commentary"));
         assert!(CODEX_DISTILLED_PROMPT.contains("update_plan"));
+    }
+
+    #[test]
+    fn distilled_prompts_stay_persona_neutral_upgrade_legacy_seeds_and_compact_codex_app_context() {
+        for prompt in [
+            CODEX_DISTILLED_PROMPT,
+            CLAUDE_CODE_DISTILLED_PROMPT,
+            OPENCODE_DISTILLED_PROMPT,
+            OMP_DISTILLED_PROMPT,
+        ] {
+            assert!(
+                !prompt.contains("You are "),
+                "distilled prompt must remain persona-neutral: {prompt}"
+            );
+        }
+
+        // Already-running `lg cxa` / `lg cx` sessions seeded with the prior v0.3.6 `< 1,500B`
+        // `CODEX_DISTILLED_PROMPT` upgrade cleanly without duplicating rules.
+        let legacy_codex = LEGACY_DISTILLED_PROMPTS[0];
+        assert_eq!(
+            distill_harness_base_prompt(DetectedHarness::Codex, legacy_codex),
+            CODEX_DISTILLED_PROMPT
+        );
+        let legacy_with_append = format!("{legacy_codex}\n\nAlways reply in Chinese.");
+        assert_eq!(
+            distill_harness_base_prompt(DetectedHarness::Codex, &legacy_with_append),
+            format!("{CODEX_DISTILLED_PROMPT}\n\nAlways reply in Chinese.")
+        );
+
+        let raw_app_ctx = "\
+<app-context>
+# Codex desktop context
+- You are running inside the Codex (desktop) app, which allows some additional features not available in the CLI alone:
+
+### Images/Visuals/Files
+- Verbose media instructions...
+
+### Pull request diff links
+When referencing code from a GitHub PR, you can link directly to its diff in the app using:
+[label](codex://review?pr=PR_URL&path=FILE_PATH&line=LINE&side=right)
+
+### Workspace Dependencies
+- Call `load_workspace_dependencies`.
+
+### Automations
+- Search `automation_update`.
+- Use the team approval workflow for scheduled jobs.
+
+### Thread Coordination
+- Use `wait_threads` and `::created-thread{threadId=\"...\"}`.
+
+### Inline Code Comments
+- Example: ::code-comment{title=\"[P2]\" body=\"...\" file=\"/path/foo.rs\" start=1 end=2 priority=2}
+
+### Inline Artifact Follow-Ups
+- `- :codex-followup[phrase]{prompt=\"...\"}`
+
+### Git
+- Branch prefix: `feat/team-`. Follow user request if different.
+
+### Future Widget Directive
+- Keep `::custom-widget{id=\"1\"}` intact.
+</app-context>";
+        let compacted = distill_harness_developer_item(DetectedHarness::Codex, raw_app_ctx)
+            .expect("compacted codex desktop app-context");
+        assert!(!compacted.contains("You are running inside the Codex"));
+        assert!(compacted.contains("codex://review?pr=PR_URL"));
+        assert!(compacted.contains("::code-comment"));
+        assert!(compacted.contains(":codex-followup"));
+        assert!(compacted.contains("::created-thread"));
+        assert!(compacted.contains("wait_threads"));
+        assert!(compacted.contains("automation_update"));
+        assert!(compacted.contains("team approval workflow"));
+        assert!(compacted.contains("load_workspace_dependencies"));
+        assert!(compacted.contains("- Branch prefix: `feat/team-`"));
+        assert!(compacted.contains("### Future Widget Directive"));
+        assert!(compacted.contains("::custom-widget"));
+
+        // Non-Codex `<app-context>` blocks remain untouched.
+        let custom_app_ctx = "<app-context>\nCustom host environment = staging\n</app-context>";
+        assert_eq!(
+            distill_harness_developer_item(DetectedHarness::Codex, custom_app_ctx).as_deref(),
+            Some(custom_app_ctx)
+        );
+    }
+
+    #[test]
+    fn distills_claude_code_2_1_env_opencode_available_skills_and_omp_markdown_skills() {
+        // 1. Claude Code 2.1.x+ `role: "system"` `# Environment` item (`~14 KB` in live captures)
+        let cc_env_item = format!(
+            "# Environment\n\
+             You have been invoked in the following environment:\n\
+              - Primary working directory: /workspace/app\n\
+              - Platform: darwin\n\
+             \n\
+             You are powered by the model gemini-4-carbon-high.\n\
+             \n\
+             The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded:\n\
+             CronCreate\n\
+             WebFetch\n\
+             WebSearch\n\
+             \n\
+             Available agent types for the Agent tool:\n\
+             - Explore: Read-only search agent for broad fan-out searches. {} (Tools: All tools except Edit, Write)\n\
+             \n\
+             When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently.\n\
+             \n\
+             The following skills are available for use with the Skill tool:\n\
+             \n\
+             - claude-api: Reference for the Claude API / Anthropic SDK. {}\n\
+             TRIGGER — read FIRST, before you answer, run grep -rE over the project.\n\
+             SKIP only when another provider is named.\n\
+             - ask: Usage\n\
+             - review: Usage\n\
+             \n\
+             Use the team workspace for all captures.\n\
+             Today's date is 2026-12-01.",
+            "Extra agent prose sentence. ".repeat(25),
+            "Extra skill prose sentence. ".repeat(40)
+        );
+        let cc_compacted =
+            distill_harness_developer_item(DetectedHarness::ClaudeCode, &cc_env_item)
+                .expect("compacted Claude Code 2.1 environment block");
+        assert!(cc_compacted.contains("Primary working directory: /workspace/app"));
+        assert!(!cc_compacted.contains("You are powered by the model"));
+        assert!(cc_compacted.contains("CronCreate, WebFetch, WebSearch"));
+        assert!(cc_compacted.contains("- Explore:"));
+        assert!(cc_compacted.contains("(Tools: All tools except Edit, Write)"));
+        assert!(!cc_compacted.contains("Extra agent prose sentence"));
+        assert!(
+            cc_compacted.contains("- claude-api: Reference for the Claude API / Anthropic SDK.")
+        );
+        assert!(!cc_compacted.contains("TRIGGER — read FIRST"));
+        assert!(!cc_compacted.contains("Extra skill prose sentence"));
+        assert!(cc_compacted.contains("- Slash/stub skills: ask, review"));
+        assert!(cc_compacted.contains("Today's date is 2026-12-01."));
+        assert!(cc_compacted.contains("Use the team workspace for all captures."));
+        assert!(cc_compacted.len() < 1_000);
+
+        // 2. OpenCode 1.19+ `<available_skills>` extraction without leaking raw XML into `Instructions from:`
+        let oc_raw = format!(
+            "You are opencode, an interactive CLI agent specializing in software engineering tasks.\n{}\n\
+             <env>\n  Working directory: /workspace/app\n</env>\n\
+             Instructions from: /workspace/app/AGENTS.md\n\
+             Keep code modular.\n\
+             Skills provide specialized instructions and workflows for specific tasks.\n\
+             Use the skill tool to load a skill when a task matches its description.\n\
+             <available_skills>\n\
+               <skill>\n\
+                 <name>dataviz</name>\n\
+                 <description>{}</description>\n\
+                 <location>/skills/dataviz/SKILL.md</location>\n\
+               </skill>\n\
+             </available_skills>",
+            "OpenCode boilerplate mandate.\n".repeat(90),
+            "Long dataviz skill essay ".repeat(80)
+        );
+        let oc_distilled = distill_harness_base_prompt(DetectedHarness::OpenCode, &oc_raw);
+        assert!(oc_distilled.contains(OPENCODE_DISTILLED_PROMPT));
+        assert!(
+            oc_distilled
+                .contains("Instructions from: /workspace/app/AGENTS.md\nKeep code modular.")
+        );
+        assert!(oc_distilled.contains("<available_skills>"));
+        assert!(oc_distilled.contains("- dataviz: /skills/dataviz/SKILL.md"));
+        assert!(!oc_distilled.contains("Long dataviz skill essay"));
+        assert_eq!(oc_distilled.matches("<available_skills>").count(), 1);
+
+        // 3. Oh My Pi 19.2+ Markdown-bullet `<skills>` block (`> 1,200 B`, no `<skill>` XML tags)
+        let mut omp_bullets = String::new();
+        for idx in 1..=15 {
+            omp_bullets.push_str(&format!(
+                "- skill-{idx}: Build feature {idx} cleanly. {} (file: /skills/plan ({idx})/SKILL.md)\n",
+                "Detailed paragraph about skill triggers and edge cases. ".repeat(6)
+            ));
+        }
+        assert!(omp_bullets.len() > 2_500);
+        let omp_raw = format!(
+            "You are omp's trusted coding assistant.\n{}\n<skills>\n{omp_bullets}</skills>",
+            "OMP manual line.\n".repeat(120)
+        );
+        let omp_distilled = distill_harness_base_prompt(DetectedHarness::Omp, &omp_raw);
+        assert!(omp_distilled.contains("<skills>"));
+        assert!(omp_distilled.contains("- skill-1: Build feature 1 cleanly."));
+        assert!(
+            omp_distilled.contains(
+                "- skill-15: Build feature 15 cleanly. (file: /skills/plan (15)/SKILL.md)"
+            )
+        );
+        assert!(!omp_distilled.contains("Detailed paragraph about skill triggers"));
     }
 }

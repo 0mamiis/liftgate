@@ -4,11 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-01
+
 ### Added
+- **macOS system proxy detection for `lg proxy system`**: when `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` are unset in the shell, `lg proxy system` on macOS now reads `scutil --proxy` (`HTTPSProxy`, `HTTPProxy`, or `SOCKSProxy` via `socks5h://`) so `agy acp` subprocesses pick up the active macOS network proxy without manual URL entry.
+- **OpenAI `/v1/responses` `text.format` structured JSON schema forwarding**: requests carrying `text.format` (`json_schema` or `json_object`) now forward an explicit `<developer_instructions>` JSON schema contract on ACP and non-OpenAI backends, matching Anthropic `output_config.format`.
 - **README demo GIFs**: `README.md` and `README.zh-CN.md` have a new "See it in action" (实际效果) section with recordings of real sessions: the `lg` command center, `lg cx` / `lg cc` / `lg oc` / `lg omp` each completing a task through the gateway, `lg top`, and the dashboard's Overview, Full context (three-stage trace and lg rewrites), Tool calls and Cache & Usage views. The dashboard clips come in English and Chinese. The files are in `assets/readme/demo/`.
 
 ### Changed
+- Codex, Claude Code and Desktop, OpenCode, and Oh My Pi receive persona-neutral workspace rules. The maintainer’s five interleaved Carbon High runs averaged 1,797 hidden thought tokens with the new rules versus 2,461 on the previous baseline.
+- Codex Desktop preserves UI directives and custom rules while shortening familiar boilerplate. Background title requests can use the configured title model. Claude Code compacts deferred tools, agent descriptions and skills. OpenCode and Oh My Pi retain skill locations when shortening catalogs.
+- ACP skips redundant mode changes and pipelines cold-session setup. HTTP and loopback MCP use TCP_NODELAY. Spill reads default to 250 lines, allow 400 and keep the 9,000-byte slice budget.
 - **README rewritten around three goals**: `README.md` and `README.zh-CN.md` are shorter and open with a new tagline and a "Why Liftgate" (为什么用 Liftgate) section: subscriptions (Antigravity, Codex, Grok Build) as a safe API, every model at its best in every harness, and full traces that keep the optimizations improving. The provider table lists the three subscription CLIs first, and the quick start keeps the everyday commands (the full reference stays in the usage guide). The READMEs no longer say the gateway runs web search and `web_fetch` itself; web tools have run on the provider since 0.3.2.
+
+### Fixed
+- Gateway-local MCP operations now stamp first-token latency. The final step of an MCP cascade estimates its share of cache reads while the usage ledger reconciles to the provider totals.
+- Responses continuations honor the current JSON format, and the response echoes the requested format. Unrecognized Anthropic callers retain their system identity instructions.
 
 ## [0.3.6] - 2026-12-01
 

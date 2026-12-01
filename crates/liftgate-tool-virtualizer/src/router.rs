@@ -757,8 +757,8 @@ impl McpRoutingTable {
                 .get("max_lines")
                 .and_then(Value::as_u64)
                 .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(120)
-                .clamp(1, 200);
+                .unwrap_or(250)
+                .clamp(1, 400);
             let query = arguments
                 .get("query")
                 .and_then(Value::as_str)
