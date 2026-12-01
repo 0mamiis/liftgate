@@ -3364,20 +3364,28 @@ fn push_recent(deque: &mut VecDeque<TaskSnapshot>, task: TaskSnapshot) {
 }
 
 fn extract_last_user_preview(messages: &[CanonicalMessage]) -> String {
-    for msg in messages.iter().rev() {
-        if msg.role == CanonicalRole::User {
-            for part in msg.parts.iter().rev() {
-                match part {
-                    CanonicalPart::Text(t) if !t.trim().is_empty() => {
-                        return truncate_chars(t.trim(), MAX_PROMPT_PREVIEW_CHARS);
+    for skip_ephemeral in [true, false] {
+        for msg in messages.iter().rev() {
+            if msg.role == CanonicalRole::User {
+                for part in msg.parts.iter().rev() {
+                    match part {
+                        CanonicalPart::Text(t)
+                            if !t.trim().is_empty()
+                                && (!skip_ephemeral
+                                    || !liftgate_types::canonical::is_ephemeral_harness_context_text(
+                                        t,
+                                    )) =>
+                        {
+                            return truncate_chars(t.trim(), MAX_PROMPT_PREVIEW_CHARS);
+                        }
+                        CanonicalPart::ToolResult {
+                            call_id, output, ..
+                        } => {
+                            let summary = format!("[tool_result:{call_id}] {}", output.trim());
+                            return truncate_chars(&summary, MAX_PROMPT_PREVIEW_CHARS);
+                        }
+                        _ => {}
                     }
-                    CanonicalPart::ToolResult {
-                        call_id, output, ..
-                    } => {
-                        let summary = format!("[tool_result:{call_id}] {}", output.trim());
-                        return truncate_chars(&summary, MAX_PROMPT_PREVIEW_CHARS);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -5149,5 +5157,34 @@ mod tests {
         assert_eq!(foreign_after["mcp_tool_bridge"], false);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_preview_skips_ephemeral_dsh_reminders_and_sampled_clock() {
+        let msgs = vec![
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text(
+                    "<developer_instructions>\nContract\n</developer_instructions>".to_owned(),
+                )],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text("Fix the TTFT bug".to_owned())],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text(
+                    "<system-reminder>\nSession workspace info\n</system-reminder>".to_owned(),
+                )],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text(
+                    "Time sampled while preparing turn 1, step 1: 2026-12-02T02:15:16+08:00[Asia/Singapore]\nBrowser time zone for this request: Asia/Singapore.".to_owned(),
+                )],
+            },
+        ];
+        assert_eq!(extract_last_user_preview(&msgs), "Fix the TTFT bug");
     }
 }
