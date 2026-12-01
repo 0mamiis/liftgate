@@ -2,11 +2,12 @@
 
 English · [中文](usage.zh-CN.md)
 
-Run Liftgate, then point Codex CLI, Claude Code, OpenCode or any OpenAI /
-Anthropic client at it. Every address below assumes the default
-`http://127.0.0.1:8787`; to run the gateway on another machine and connect local
-`cx`, `omp`, `cc`, or `oc` clients (either via `lg remote` or copy-paste manual
-configs), see the [Remote gateway guide](remote.md).
+Run Liftgate, then point Codex CLI, Claude Code, OpenCode, Oh My Pi, Pi,
+DeepSeek Harness or any OpenAI / Anthropic client at it. Every address below
+assumes the default `http://127.0.0.1:8787`; to run the gateway on another
+machine and connect local `cx`, `omp`, `pi`, `dsh`, `cc`, or `oc` clients
+(either via `lg remote` or copy-paste manual configs), see the
+[Remote gateway guide](remote.md).
 
 ## Before you start
 
@@ -57,7 +58,7 @@ lg st                           # live health, PID, session pool, tokens & activ
 lg l -n 100 -f                  # tail & follow ~/.liftgate/gateway.log (full: logs, --acp includes agy stderr)
 lg web                          # open the browser dashboard (full: ui, --print prints URL)
 lg m -i                         # interactively filter & switch default model (full: models --pick)
-lg doc                          # check agy, claude, codex, opencode, proxy, embedded UI & auth readiness (full: doctor)
+lg doc                          # check agy, claude, codex, opencode, omp, pi, dsh, proxy, embedded UI & auth readiness (full: doctor)
 lg r                            # restart preserving (or overriding) settings (full: restart)
 lg down                         # gracefully stop the background service and ACP process tree (full: stop)
 lg upgrade                      # check GitHub Releases (`-c` / `--check`) and self-upgrade `lg` + `liftgate` (aliases: update, self-update)
@@ -175,8 +176,8 @@ lg claude-desktop --restore                 # manually replay rollback journals 
 ```
 
 - If the background gateway is not running yet, `liftgate codex`,
-  `liftgate claude`, `liftgate opencode`, `liftgate omp`, and the desktop
-  launchers start it automatically.
+  `liftgate claude`, `liftgate opencode`, `liftgate omp`, `liftgate pi`,
+  `liftgate dsh`, and the desktop launchers start it automatically.
 - **OpenCode (`lg oc` / `lg opencode`)** injects an in-memory
   `OPENCODE_CONFIG_CONTENT` overlay (non-destructively preserving any caller
   `OPENCODE_CONFIG_CONTENT` keys) without touching `./opencode.json` or
@@ -188,6 +189,15 @@ lg claude-desktop --restore                 # manually replay rollback journals 
   `~/.liftgate/ephemeral/` loaded via `PI_CONFIG_FILES` (inheriting any existing
   user/project `extensions`), keeping `~/.omp/agent/{models.yml,config.yml}` and
   `.omp/` 100% untouched and cleaning up both ephemeral files on exit.
+- **Pi (`lg pi` / `lg pi-agent`)** writes an ephemeral TypeScript provider
+  extension under `~/.liftgate/ephemeral/`, loads it with `-e`, and passes the
+  gateway key only as `LIFTGATE_PI_API_KEY` in the child environment, keeping
+  `~/.pi/agent/` and `.pi/` untouched.
+- **DeepSeek Harness (`lg dsh` / `lg deepseek-harness`)** writes an ephemeral
+  Cordis overlay under `~/.liftgate/ephemeral/` and passes it as
+  `--patch <overlay.yml>` ahead of the profile's own arguments, with the
+  gateway key only in `LIFTGATE_DSH_API_KEY`, keeping `$DSH_HOME` (`~/.dsh/`)
+  and `.dsh/` untouched.
 - Scoped environment variables and temporary settings/catalog files (under
   `~/.liftgate/ephemeral/`) apply **only** to the spawned child process and are
   deleted immediately when the CLI exits.
@@ -315,7 +325,8 @@ evicts large coding tools (`exec`, `exec_command`, `Bash`):
 
 ## Configure local or global client files (`liftgate config`)
 
-If you prefer running bare `claude`, `codex`, or `opencode` directly, let
+If you prefer running bare `claude`, `codex`, `opencode`, `omp`, `pi`, or `dsh`
+directly, let
 `liftgate config` (alias `liftgate setup` / `lg cfg`) generate or
 non-destructively merge the live model catalog and provider config for you:
 

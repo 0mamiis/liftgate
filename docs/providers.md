@@ -73,10 +73,13 @@ lg cc  -P anthropic@passthrough  # Claude Code
 lg cd  -P openai                 # Claude Desktop
 lg oc  --provider gemini         # OpenCode
 lg omp -P my-vllm --opt passthrough
+lg pi  -P codex-app-server       # Pi
+lg dsh -P grok-acp               # DeepSeek Harness
 ```
 
 `-P` is uppercase on purpose: lowercase `-p` always belongs to the harness
-(Codex `--profile`, Claude Code and Oh My Pi `--print`, OpenCode `--prompt`).
+(Codex `--profile`, Claude Code, Oh My Pi and Pi `--print`, OpenCode
+`--prompt`, DeepSeek Harness profile flags such as `lg dsh headless -p`).
 The launcher fetches the provider's model catalog for the harness's model
 picker and points the child at `/p/<spec>`, so global configs stay untouched.
 

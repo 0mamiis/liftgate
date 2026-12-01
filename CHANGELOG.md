@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The READMEs, usage, provider and remote gateway guides (English and Chinese) cover Pi (`lg pi`) and DeepSeek Harness (`lg dsh`): the "Works with" table, launcher notes, `lg doctor` coverage, `-P` examples, `lg remote` launchers, `lg config pi|dsh --global` key storage, and manual remote configs for `~/.pi/agent/` and a DSH Cordis patch.
+
 ## [0.3.8] - 2026-12-02
 
 ### Added

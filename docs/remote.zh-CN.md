@@ -2,7 +2,7 @@
 
 [English](remote.md) · 中文
 
-你可以将 Liftgate 部署在远端 Linux、macOS 或 Windows 服务器上（通过 Tailscale、WireGuard、SSH 端口转发、内网直连或 HTTPS 反向代理访问），然后从本机直接连接 Codex CLI（`cx`）、Oh My Pi（`omp`）、Claude Code（`cc`）或 OpenCode（`oc`）。
+你可以将 Liftgate 部署在远端 Linux、macOS 或 Windows 服务器上（通过 Tailscale、WireGuard、SSH 端口转发、内网直连或 HTTPS 反向代理访问），然后从本机直接连接 Codex CLI（`cx`）、Oh My Pi（`omp`）、Pi（`pi`）、DeepSeek Harness（`dsh`）、Claude Code（`cc`）或 OpenCode（`oc`）。
 
 本机客户端**不需要打补丁、不需要挂载任何二进制/进程 Hook，也不需要在本地额外部署代理守护进程**。
 
@@ -10,7 +10,7 @@
 
 Liftgate 通过标准 `/v1/responses` 与 `/v1/messages` HTTP + SSE 协议将“远端模型推理”与“本地工作区执行”彻底解耦：
 
-- **工具执行完全留在你的本机**：远端 `agy acp` 子进程运行在隔离的空临时目录中，且默认禁用远端宿主机自带的文件/终端工具。当模型调用命令、改文件或查看本地图片（`exec_command`、`apply_patch`、`exec`、`eval`、`Bash`、`Edit`、`execute`、`view_image`）时，远端网关会在回环 MCP 桥接器（`127.0.0.1:0`）上原位挂起当前 `session/prompt`，通过 SSE 将标准工具调用流式推回本机 CLI；本机在本地仓库执行完毕并回传输出后，远端直接唤醒同一个 ACP 会话继续推理。
+- **工具执行完全留在你的本机**：远端 `agy acp` 子进程运行在隔离的空临时目录中，且默认禁用远端宿主机自带的文件/终端工具。当模型调用命令、改文件或查看本地图片（`exec_command`、`apply_patch`、`exec`、`eval`、`codemode`、`run_code`、`Bash`、`Edit`、`execute`、`view_image`）时，远端网关会在回环 MCP 桥接器（`127.0.0.1:0`）上原位挂起当前 `session/prompt`，通过 SSE 将标准工具调用流式推回本机 CLI；本机在本地仓库执行完毕并回传输出后，远端直接唤醒同一个 ACP 会话继续推理。
 - **各项 Context 与调用优化在远端自动闭环**：
   - **热会话池（`SessionPool`）与 KV 前缀缓存**：自动剥离计费头噪声并归一化动态时间戳/窗口提示块，多轮对话、`Ctrl+C` 中断后追问以及客户端 `/compact` 压缩均可直接命中远端已预热的 ACP 会话，无需全量冷重传。
   - **3 层客户端工具虚拟化**：核心编码工具 1:1 保留在 Eager 槽位，海量 MCP / 插件工具自动折叠进 `mcp_lg_ns__*` 命名空间聚合器，并在远端网关内存内 0-RTT 响应 `mcp_lg_search_client_tools` 按需检索。
@@ -54,7 +54,7 @@ curl -fsS -H "Authorization: Bearer <YOUR_API_KEY>" http://100.64.0.10:8787/v1/m
 
 你只需在本机安装单文件 `lg` 二进制——**本机无需安装 `agy`、无需登录账号，也不会启动本地网关守护进程**。`lg` 会自动向远端拉取实时模型目录、校准逐模型上下文窗口与自动压缩阈值、开启 Code Mode，并自动将远端地址并入子进程的 `NO_PROXY`。
 
-### 零配置污染直连启动（`lg remote` + `lg cx` / `omp` / `cc` / `oc`）
+### 零配置污染直连启动（`lg remote` + `lg cx` / `omp` / `pi` / `dsh` / `cc` / `oc`）
 
 将远端网关地址与密钥保存至本机 `~/.liftgate/settings.json`：
 
@@ -65,6 +65,8 @@ lg remote http://100.64.0.10:8787 --api-key "<YOUR_API_KEY>"
 # 在本地任意代码仓库直接拉起智能体连接远端网关
 lg cx        # OpenAI Codex CLI（桌面端 GUI 可用 lg cxa）
 lg omp       # Oh My Pi
+lg pi        # Pi（QuickJS codemode）
+lg dsh       # DeepSeek Harness（默认 web Profile + PTC run_code）
 lg cc        # Claude Code（桌面端 GUI 可用 lg cd）
 lg oc        # OpenCode
 
@@ -91,22 +93,26 @@ lg remote local
 
 ### 一键持久化生成客户端配置文件（`lg config`）
 
-如果你习惯在终端直接敲原生的 `codex`、`omp`、`claude` 或 `opencode`，可用 `lg config` 将远端网关配置与实时模型目录无损合并进本机全局（或项目级）配置文件：
+如果你习惯在终端直接敲原生的 `codex`、`omp`、`pi`、`dsh`、`claude` 或 `opencode`，可用 `lg config` 将远端网关配置与实时模型目录无损合并进本机全局（或项目级）配置文件：
 
 ```bash
 # 将 AGY_GATEWAY_API_KEY 写入你的 ~/.zshrc、~/.bashrc 或 PowerShell $PROFILE，
 # 以便 Codex CLI 通过 env_key = "AGY_GATEWAY_API_KEY" 读取密钥：
 export AGY_GATEWAY_API_KEY="<YOUR_API_KEY>"
 
-# 一键同步全部四个客户端的全局配置（若已执行过 lg remote 可省略 --remote 与 --api-key）
+# 一键同步全部六个客户端的全局配置（若已执行过 lg remote 可省略 --remote 与 --api-key）
 lg config --global --remote http://100.64.0.10:8787 --api-key "<YOUR_API_KEY>"
 
 # 也可只同步指定客户端：
 lg config codex --global
 lg config omp --global
+lg config pi --global          # 密钥写入 0600 权限的 ~/.pi/agent/models.json
+lg config dsh --global         # 密钥写入 0600 权限的 ~/.dsh/.credentials.yaml
 lg config claude --global
 lg config opencode --global
 ```
+
+Pi 与 DSH 的全局配置自带网关密钥，无需额外导出环境变量。项目级 `lg config pi` / `lg config dsh` 生成的文件只引用 `LIFTGATE_PI_API_KEY` / `LIFTGATE_DSH_API_KEY`，请在启动对应 Harness 的终端中导出。
 
 ## 3. 方案 B：纯手动配置（本机不装 `lg`，一键复制即用）
 
@@ -384,6 +390,123 @@ export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
 opencode
 ```
 
+### Pi（`pi`）
+
+**1. 创建或合并 `~/.pi/agent/models.json`（文件含密钥，请 `chmod 600`）：**
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "agy": {
+      "name": "Liftgate",
+      "baseUrl": "http://100.64.0.10:8787/v1",
+      "apiKey": "<YOUR_API_KEY>",
+      "api": "openai-responses",
+      "authHeader": true,
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": true,
+        "supportsReasoningEffort": true,
+        "supportsMaxOutputTokens": true,
+        "sessionAffinityFormat": "openai"
+      },
+      "models": [
+        {
+          "id": "gemini-4-carbon-high",
+          "name": "gemini-4-carbon-high",
+          "api": "openai-responses",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 500000,
+          "maxTokens": 64000
+        },
+        {
+          "id": "gemini-4-hydrogen-low",
+          "name": "gemini-4-hydrogen-low",
+          "api": "openai-responses",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 500000,
+          "maxTokens": 64000
+        }
+      ]
+    }
+  }
+}
+```
+
+> Pi 会把 `apiKey` 中的 `$NAME` 展开为环境变量。若不想把密钥写进文件，可改为 `"apiKey": "$LIFTGATE_PI_API_KEY"` 并导出该变量。
+
+**2. 创建或合并 `~/.pi/agent/settings.json`：**
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "agy",
+  "defaultModel": "gemini-4-carbon-high",
+  "defaultTools": ["+codemode"]
+}
+```
+
+`"defaultTools": ["+codemode"]` 开启 Pi 的 QuickJS Code Mode，Liftgate 的 `PiToolProfile` 会把它固定在 Tier 0。
+
+**3. 让远端地址绕过本机代理并启动 `pi`：**
+
+```bash
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
+pi
+```
+
+### DeepSeek Harness（`dsh`）
+
+**1. 保存一个 Cordis 补丁，例如项目中的 `.dsh/liftgate.patch.yml`：**
+
+```yaml
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      agy:
+        displayName: Liftgate
+        apiKeyEnv: LIFTGATE_DSH_API_KEY
+        api: openai-responses
+        baseURL: "http://100.64.0.10:8787/v1"
+        models:
+          - id: gemini-4-carbon-high
+            name: gemini-4-carbon-high
+            contextWindow: 500000
+            maxTokens: 64000
+            input: [text, image]
+            reasoningEfforts: { low: low, medium: medium, high: high }
+          - id: gemini-4-hydrogen-low
+            name: gemini-4-hydrogen-low
+            contextWindow: 500000
+            maxTokens: 64000
+            input: [text, image]
+            reasoningEfforts: { low: low, medium: medium, high: high }
+- id: agent-default-model
+  config:
+    provider: agy
+    model: gemini-4-carbon-high
+- id: tool-executor-native
+  disabled: true
+- id: tool-executor-ptc
+  disabled: false
+```
+
+两个 `tool-executor-*` 条目把 DSH 切换为 PTC TypeScript `run_code` 执行器；删掉它们则保留 DSH 原生工具注册表。所选 DSH Profile 需要包含 `llm-pi-ai` 适配器，官方发布的 Profile 均已包含。
+
+**2. 导出密钥、让远端地址绕过本机代理，并带补丁启动 `dsh`：**
+
+```bash
+export LIFTGATE_DSH_API_KEY="<YOUR_API_KEY>"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
+dsh --profile web --patch .dsh/liftgate.patch.yml
+```
+
 ## 注意事项与已知边界
 
 - **远端网关切勿传入 `--no-mcp-tool-bridge`**（保持默认开启）：关闭 MCP 桥接退回纯 XML 模式后，远端将不再挂载 `mcp_lg_read_context_spill`，落盘在远端 `~/.liftgate/spills/` 的超长截断全文将无法被跨机客户端读取。
@@ -392,4 +515,4 @@ opencode
   - 关闭流式响应缓冲（如 Nginx `proxy_buffering off;`）
   - 放宽请求体大小上限至 `>= 64 MiB`（`client_max_body_size 64m;`）
   - 将上游读写超时调至 `>= 1800s`（`proxy_read_timeout 1800s;`）
-- **手动配置的模型目录刷新**：`lg cx` / `lg omp` / `lg cc` / `lg oc` 每次启动都会向远端拉取最新模型列表，而手动导出的 `agy-models.json`、`models.yml`、`opencode.json` 是静态快照；当远端 `agy` 更新增加新模型后，重新执行一次 `curl /v1/codex-models`（或 `lg config --global`）即可同步。
+- **手动配置的模型目录刷新**：`lg cx` / `lg omp` / `lg pi` / `lg dsh` / `lg cc` / `lg oc` 每次启动都会向远端拉取最新模型列表，而手动导出的 `agy-models.json`、`models.yml`、Pi `models.json`、DSH 补丁与 `opencode.json` 是静态快照；当远端 `agy` 更新增加新模型后，重新执行一次 `curl /v1/codex-models`（或 `lg config --global`）即可同步。

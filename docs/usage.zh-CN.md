@@ -2,7 +2,7 @@
 
 [English](usage.md) · 中文
 
-启动 Liftgate，然后把 Codex CLI、Claude Code、OpenCode 或任意 OpenAI / Anthropic 客户端指向它。下文地址均以默认的 `http://127.0.0.1:8787` 为例；若要在远端服务器运行网关并从本机连接 `cx`、`omp`、`cc` 或 `oc`（支持 `lg remote` 一键接入或纯手动复制配置），详见[远端网关部署与客户端接入指南](remote.zh-CN.md)。
+启动 Liftgate，然后把 Codex CLI、Claude Code、OpenCode、Oh My Pi、Pi、DeepSeek Harness 或任意 OpenAI / Anthropic 客户端指向它。下文地址均以默认的 `http://127.0.0.1:8787` 为例；若要在远端服务器运行网关并从本机连接 `cx`、`omp`、`pi`、`dsh`、`cc` 或 `oc`（支持 `lg remote` 一键接入或纯手动复制配置），详见[远端网关部署与客户端接入指南](remote.zh-CN.md)。
 
 ## 准备工作
 
@@ -40,7 +40,7 @@ lg st                           # 查看健康状态、PID、会话池、Token �
 lg l -n 100 -f                  # 查看并实时跟随后台日志（全称：logs，加 --acp 查看 agy stderr）
 lg web                          # 打开 Web 监控面板（全称：ui，加 --print 仅输出地址）
 lg m -i                         # 交互式搜索并热切换默认模型（全称：models --pick）
-lg doc                          # 自检 agy、claude、codex、opencode、代理、内嵌面板与登录模型就绪状态（全称：doctor）
+lg doc                          # 自检 agy、claude、codex、opencode、omp、pi、dsh、代理、内嵌面板与登录模型就绪状态（全称：doctor）
 lg r                            # 重启后台网关（全称：restart）
 lg down                         # 优雅停止后台网关并清理 ACP 子进程树（全称：stop）
 lg upgrade                      # 检查 GitHub Releases（-c / --check）并自动校验升级 lg 与 liftgate（别名：update、self-update）
@@ -142,9 +142,11 @@ lg claude-desktop --restart-app             # 若 Claude Desktop 已在运行，
 lg claude-desktop --restore                 # 手动立即执行回滚日志恢复（断电/强杀亦会在下次启动自动恢复）
 ```
 
-- 若后台网关尚未启动，`liftgate codex`、`liftgate claude`、`liftgate opencode`、`liftgate omp` 及桌面端命令会自动在后台拉起它。
+- 若后台网关尚未启动，`liftgate codex`、`liftgate claude`、`liftgate opencode`、`liftgate omp`、`liftgate pi`、`liftgate dsh` 及桌面端命令会自动在后台拉起它。
 - **OpenCode（`lg oc` / `lg opencode`）**：通过纯内存环境变量 `OPENCODE_CONFIG_CONTENT` 无损合并注入 `provider.agy` 与实时模型目录（不写入任何项目或全局文件），并在检测到 OpenCode v2（`>= 2.0.0`）时自动附加 `--standalone` 启动私有隔离服务，避免复用到未携带网关配置的后台守护进程。
 - **Oh My Pi（`lg omp` / `lg oh-my-pi`）**：在 `~/.liftgate/ephemeral/` 生成一次性 TypeScript Provider 扩展（`pi.registerProvider("agy", ...)`）与 YAML Overlay 并通过 `PI_CONFIG_FILES` 注入（自动继承用户已配置的 `extensions` 列表），全程不触碰 `~/.omp/agent/` 与项目 `.omp/`，进程退出立即清理。
+- **Pi（`lg pi` / `lg pi-agent`）**：在 `~/.liftgate/ephemeral/` 生成一次性 TypeScript Provider 扩展并通过 `-e` 加载，网关密钥只以 `LIFTGATE_PI_API_KEY` 注入子进程环境，全程不触碰 `~/.pi/agent/` 与项目 `.pi/`。
+- **DeepSeek Harness（`lg dsh` / `lg deepseek-harness`）**：在 `~/.liftgate/ephemeral/` 生成一次性 Cordis Overlay，以 `--patch <overlay.yml>` 置于 Profile 自身参数之前，网关密钥只放在 `LIFTGATE_DSH_API_KEY` 中，全程不触碰 `$DSH_HOME`（`~/.dsh/`）与项目 `.dsh/`。
 - 注入的环境变量与临时配置目录（位于 `~/.liftgate/ephemeral/`）仅对子进程生效，进程退出时立即自动删除。
 - **Codex App（`lg cxa`）**：在 `~/.liftgate/desktop/sessions/` 下合成独立物理 `CODEX_HOME`（只读合并 `~/.codex/config.toml`，强制设置 `cli_auth_credentials_store = "file"`、`forced_login_method = "api"` 并生成独立 API Key 模式 `auth.json`，绝不混入个人 ChatGPT OAuth 登录态、也绝不触碰 `~/.codex`），同时通过 `--user-data-dir`（`~/.liftgate/desktop/codex-app-isolated`）隔离桌面端数据目录；Windows Microsoft Store MSIX 包通过无窗口容器内启动器（`conhost --headless` + `Invoke-CommandInDesktopPackage -PreventBreakaway`）跨 COM 边界完整注入 `CODEX_HOME`，且不篡改 `HOME` / `USERPROFILE` / `APPDATA`，确保内置终端中的 `git`、`cargo`、`ssh` 完全正常。
 - **Claude Desktop（`lg cd`）**：修改前先写入原子回滚日志（`~/.liftgate/desktop-journals/`），覆盖标准目录、Windows MSIX `LocalCache` 与 Linux Flatpak 沙箱目录注入临时第三方推理配置（`deploymentMode: "3p"`，指向本地 `/claude-desktop` 路由），后台守护进程监听窗口关闭后自动精准还原原始 `deploymentMode` 与 Profile 列表，同时完整保留会话期间新增的 `mcpServers` 或偏好设置。
@@ -193,7 +195,7 @@ SDK 通过 `/p/<id>` 形式的 base URL 固定 Provider（如 `http://127.0.0.1:
 
 ## 快捷生成本地或全局配置文件（`liftgate config`）
 
-如果你希望直接输入裸命令 `claude` 或 `codex` 使用网关，可用 `liftgate config`（别名 `liftgate setup`）一键生成或无损合并本地/全局配置文件：
+如果你希望直接输入裸命令 `claude`、`codex`、`opencode`、`omp`、`pi` 或 `dsh` 使用网关，可用 `liftgate config`（别名 `liftgate setup`）一键生成或无损合并本地/全局配置文件：
 
 ```bash
 liftgate config                     # 在当前项目无损同步 .claude、.codex、opencode.json、.omp、.pi 与 .dsh

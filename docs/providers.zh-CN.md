@@ -65,10 +65,13 @@ lg cc  -P anthropic@passthrough  # Claude Code
 lg cd  -P openai                 # Claude Desktop
 lg oc  --provider gemini         # OpenCode
 lg omp -P my-vllm --opt passthrough
+lg pi  -P codex-app-server       # Pi
+lg dsh -P grok-acp               # DeepSeek Harness
 ```
 
-`-P` 特意使用大写：小写 `-p` 永远属于 Harness 自己（Codex 的 `--profile`、Claude Code 与
-Oh My Pi 的 `--print`、OpenCode 的 `--prompt`）。启动器会拉取该 Provider 的模型目录供 Harness
+`-P` 特意使用大写：小写 `-p` 永远属于 Harness 自己（Codex 的 `--profile`、Claude Code、
+Oh My Pi 与 Pi 的 `--print`、OpenCode 的 `--prompt`、DeepSeek Harness Profile 参数如
+`lg dsh headless -p`）。启动器会拉取该 Provider 的模型目录供 Harness
 的模型选择器使用，并把子进程指向 `/p/<spec>`，全局配置保持不变。
 
 ### SDK 与其它 Harness

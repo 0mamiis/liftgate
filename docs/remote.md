@@ -4,8 +4,8 @@ English · [中文](remote.zh-CN.md)
 
 Run Liftgate on a remote Linux, macOS, or Windows host (over Tailscale,
 WireGuard, an SSH tunnel, a private LAN, or an HTTPS reverse proxy) and connect
-Codex CLI (`cx`), Oh My Pi (`omp`), Claude Code (`cc`), or OpenCode (`oc`) from
-your local machine.
+Codex CLI (`cx`), Oh My Pi (`omp`), Pi (`pi`), DeepSeek Harness (`dsh`), Claude
+Code (`cc`), or OpenCode (`oc`) from your local machine.
 
 No local hooks, binary patches, or companion proxy daemons are needed on the
 client machine.
@@ -18,7 +18,8 @@ standard `/v1/responses` and `/v1/messages` HTTP + SSE streams:
 - **Tools stay on your local machine**: remote `agy acp` processes run inside an
   isolated empty directory with host tools disabled. When the model calls shell,
   file-edit, or image-inspection tools (`exec_command`, `apply_patch`, `exec`,
-  `eval`, `Bash`, `Edit`, `execute`, `view_image`), Liftgate suspends the live
+  `eval`, `codemode`, `run_code`, `Bash`, `Edit`, `execute`, `view_image`),
+  Liftgate suspends the live
   `session/prompt` turn on its remote loopback MCP bridge (`127.0.0.1:0`),
   streams standard tool-call events back to your local CLI, and resumes the
   same ACP prompt as soon as your local CLI posts the tool output.
@@ -85,7 +86,7 @@ the live model catalog from the remote server, calibrates per-model context and
 compaction limits, enables Code Mode, and adds the remote host to `NO_PROXY`
 automatically.
 
-### Zero-pollution launchers (`lg remote` + `lg cx` / `omp` / `cc` / `oc`)
+### Zero-pollution launchers (`lg remote` + `lg cx` / `omp` / `pi` / `dsh` / `cc` / `oc`)
 
 Save the remote target once in `~/.liftgate/settings.json`:
 
@@ -96,6 +97,8 @@ lg remote http://100.64.0.10:8787 --api-key "<YOUR_API_KEY>"
 # Launch any coding agent in your local repo against the remote gateway
 lg cx        # OpenAI Codex CLI (lg cxa for Codex App GUI)
 lg omp       # Oh My Pi
+lg pi        # Pi (QuickJS codemode)
+lg dsh       # DeepSeek Harness (web profile + PTC run_code)
 lg cc        # Claude Code (lg cd for Claude Desktop GUI)
 lg oc        # OpenCode
 
@@ -122,24 +125,32 @@ lg remote local
 
 ### Sync persistent config files (`lg config`)
 
-If you prefer typing bare `codex`, `omp`, `claude`, or `opencode` directly in
-any terminal, let `lg config` non-destructively merge the remote provider and
-live model catalog into your global (or project-local) config files:
+If you prefer typing bare `codex`, `omp`, `pi`, `dsh`, `claude`, or `opencode`
+directly in any terminal, let `lg config` non-destructively merge the remote
+provider and live model catalog into your global (or project-local) config
+files:
 
 ```bash
 # Export AGY_GATEWAY_API_KEY in your shell profile (~/.zshrc, ~/.bashrc, or PowerShell $PROFILE)
 # so Codex CLI can read it via env_key = "AGY_GATEWAY_API_KEY":
 export AGY_GATEWAY_API_KEY="<YOUR_API_KEY>"
 
-# Sync all four harnesses globally against the saved `lg remote` target (or pass --remote)
+# Sync all six harnesses globally against the saved `lg remote` target (or pass --remote)
 lg config --global --remote http://100.64.0.10:8787 --api-key "<YOUR_API_KEY>"
 
 # Or sync individual harnesses:
 lg config codex --global
 lg config omp --global
+lg config pi --global          # key stored in the 0600 ~/.pi/agent/models.json
+lg config dsh --global         # key stored in the 0600 ~/.dsh/.credentials.yaml
 lg config claude --global
 lg config opencode --global
 ```
+
+Global Pi and DSH configs store the gateway key themselves, so they need no
+exported variable. Project-local `lg config pi` / `lg config dsh` files only
+reference `LIFTGATE_PI_API_KEY` / `LIFTGATE_DSH_API_KEY`; export it in the shell
+that launches the harness.
 
 ## 3. Option B: Manual copy-paste setup (no local `lg` required)
 
@@ -425,6 +436,128 @@ export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
 opencode
 ```
 
+### Pi (`pi`)
+
+**1. Create or merge `~/.pi/agent/models.json` (`chmod 600`, it holds the key):**
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "agy": {
+      "name": "Liftgate",
+      "baseUrl": "http://100.64.0.10:8787/v1",
+      "apiKey": "<YOUR_API_KEY>",
+      "api": "openai-responses",
+      "authHeader": true,
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": true,
+        "supportsReasoningEffort": true,
+        "supportsMaxOutputTokens": true,
+        "sessionAffinityFormat": "openai"
+      },
+      "models": [
+        {
+          "id": "gemini-4-carbon-high",
+          "name": "gemini-4-carbon-high",
+          "api": "openai-responses",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 500000,
+          "maxTokens": 64000
+        },
+        {
+          "id": "gemini-4-hydrogen-low",
+          "name": "gemini-4-hydrogen-low",
+          "api": "openai-responses",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 500000,
+          "maxTokens": 64000
+        }
+      ]
+    }
+  }
+}
+```
+
+> Pi expands `$NAME` in `apiKey` as an environment variable. To keep the key
+> out of the file, write `"apiKey": "$LIFTGATE_PI_API_KEY"` and export that
+> variable instead.
+
+**2. Create or merge `~/.pi/agent/settings.json`:**
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultProvider": "agy",
+  "defaultModel": "gemini-4-carbon-high",
+  "defaultTools": ["+codemode"]
+}
+```
+
+`"defaultTools": ["+codemode"]` turns on Pi's QuickJS Code Mode, which
+Liftgate's `PiToolProfile` pins at Tier 0.
+
+**3. Bypass local proxies for the remote host and launch `pi`:**
+
+```bash
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
+pi
+```
+
+### DeepSeek Harness (`dsh`)
+
+**1. Save a Cordis patch, for example `.dsh/liftgate.patch.yml` in your project:**
+
+```yaml
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      agy:
+        displayName: Liftgate
+        apiKeyEnv: LIFTGATE_DSH_API_KEY
+        api: openai-responses
+        baseURL: "http://100.64.0.10:8787/v1"
+        models:
+          - id: gemini-4-carbon-high
+            name: gemini-4-carbon-high
+            contextWindow: 500000
+            maxTokens: 64000
+            input: [text, image]
+            reasoningEfforts: { low: low, medium: medium, high: high }
+          - id: gemini-4-hydrogen-low
+            name: gemini-4-hydrogen-low
+            contextWindow: 500000
+            maxTokens: 64000
+            input: [text, image]
+            reasoningEfforts: { low: low, medium: medium, high: high }
+- id: agent-default-model
+  config:
+    provider: agy
+    model: gemini-4-carbon-high
+- id: tool-executor-native
+  disabled: true
+- id: tool-executor-ptc
+  disabled: false
+```
+
+The two `tool-executor-*` entries switch DSH to the PTC TypeScript `run_code` executor; drop
+them to keep DSH's native tool registry. The selected DSH profile must include
+the `llm-pi-ai` adapter, as the published profiles do.
+
+**2. Export the key, bypass local proxies and launch `dsh` with the patch:**
+
+```bash
+export LIFTGATE_DSH_API_KEY="<YOUR_API_KEY>"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1,100.64.0.10"
+dsh --profile web --patch .dsh/liftgate.patch.yml
+```
+
 ## Operational rules & limits
 
 - **Keep `--mcp-tool-bridge` enabled on the remote gateway** (the default).
@@ -444,8 +577,9 @@ opencode
   - Disables SSE response buffering (`proxy_buffering off;` in Nginx)
   - Allows `>= 64 MiB` request bodies (`client_max_body_size 64m;`)
   - Sets upstream read/send timeouts to at least `1800s` (`proxy_read_timeout 1800s;`)
-- **Refreshing manual model catalogs**: `lg cx` / `lg omp` / `lg cc` / `lg oc`
-  query live models on startup, whereas manual config files (`agy-models.json`,
-  `models.yml`, `opencode.json`) store a point-in-time catalog snapshot. Re-run
-  the `curl /v1/codex-models` command (or `lg config --global`) after `agy`
+- **Refreshing manual model catalogs**: `lg cx` / `lg omp` / `lg pi` / `lg dsh`
+  / `lg cc` / `lg oc` query live models on startup, whereas manual config files
+  (`agy-models.json`, `models.yml`, Pi `models.json`, DSH patches,
+  `opencode.json`) store a point-in-time catalog snapshot. Re-run the
+  `curl /v1/codex-models` command (or `lg config --global`) after `agy`
   introduces new upstream models.
