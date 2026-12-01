@@ -137,8 +137,22 @@ fn sanitize_system_segment_with_options(raw: &str, strip_billing: bool) -> Optio
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed == "You are a Claude agent, built on Anthropic's Claude Agent SDK." {
-        return Some("You are a coding agent assisting the user via their CLI harness.".to_owned());
+    let norm = trimmed.trim_end_matches('.');
+    if norm.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
+        || norm.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
+        || norm.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
+        || norm.eq_ignore_ascii_case("You are Claude, created by Anthropic")
+    {
+        return None;
+    }
+    for prefix in [
+        "The assistant is Claude, created by Anthropic.",
+        "You are Claude, created by Anthropic.",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest_trimmed = rest.trim();
+            return (!rest_trimmed.is_empty()).then(|| rest_trimmed.to_owned());
+        }
     }
     Some(cleaned)
 }
@@ -582,8 +596,14 @@ pub fn normalize_anthropic_request_with_options(
         }
     }
 
-    let client_tools = if tool_choice_is_none {
+    let mut client_tools: Vec<CanonicalToolSpec> = if tool_choice_is_none {
         Vec::new()
+    } else if strip_billing {
+        declared_tools
+            .iter()
+            .filter(|t| t.name != "DeferredToolPlaceholder")
+            .cloned()
+            .collect()
     } else {
         declared_tools.clone()
     };
@@ -595,6 +615,17 @@ pub fn normalize_anthropic_request_with_options(
         enable_native_web_search,
         enable_native_web_fetch,
     );
+
+    if let Some(aux) = auxiliary_task {
+        client_tools.clear();
+        if !matches!(
+            aux,
+            crate::canonical::AuxiliaryTaskKind::WebSearchSubrequest
+        ) {
+            enable_native_web_search = false;
+            enable_native_web_fetch = false;
+        }
+    }
 
     let is_compaction = crate::session_key::is_compaction_summarization_turn(
         aux_system.as_deref(),
@@ -1490,5 +1521,86 @@ mod tests {
             outbound_t2[2].parts,
             vec![CanonicalPart::Text(assistant_literal.to_owned())]
         );
+    }
+
+    #[test]
+    fn anthropic_auxiliary_tasks_strip_tools_elide_deferred_placeholder_and_clean_desktop_persona()
+    {
+        // 1. Forked `<prompt_suggestion>` / Auto Mode / title auxiliary requests over `/v1/messages`
+        //    must clear `client_tools` so they never spawn a full MCP session.
+        let aux_req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 512,
+            "system": [
+                { "type": "text", "text": "The assistant is Claude, created by Anthropic." },
+                { "type": "text", "text": "Suggest what the user might ask next." }
+            ],
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Read", "input_schema": { "type": "object" } },
+                { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+            ],
+            "messages": [{ "role": "user", "content": "<prompt_suggestion>next step</prompt_suggestion>" }]
+        }))
+        .expect("parse anthropic auxiliary request");
+
+        let aux_norm = normalize_anthropic_request(aux_req).expect("normalize auxiliary request");
+        assert_eq!(
+            aux_norm.auxiliary_task,
+            Some(crate::canonical::AuxiliaryTaskKind::AwayRecapOrSuggestion)
+        );
+        assert!(
+            aux_norm.client_tools.is_empty(),
+            "Anthropic auxiliary task must clear client_tools"
+        );
+        let sys_joined: String = aux_norm
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                CanonicalPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sys_joined.contains("The assistant is Claude"),
+            "Claude Desktop persona banner must be stripped in optimized mode"
+        );
+
+        // 2. Normal coding turn elides `DeferredToolPlaceholder` in optimized mode while keeping
+        //    real tools and preserving `DeferredToolPlaceholder` in passthrough (`strip_billing=false`).
+        let cc_req_json = json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 4096,
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Workflow", "input_schema": { "type": "object" } },
+                { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } }
+            ],
+            "messages": [{ "role": "user", "content": "check build" }]
+        });
+        let cc_opt = normalize_anthropic_request(
+            serde_json::from_value(cc_req_json.clone()).expect("cc opt"),
+        )
+        .expect("norm cc opt");
+        assert_eq!(
+            cc_opt.detected_harness,
+            Some(crate::harness_prompt::DetectedHarness::ClaudeCode)
+        );
+        assert_eq!(cc_opt.client_tools.len(), 2);
+        assert!(
+            cc_opt
+                .client_tools
+                .iter()
+                .all(|t| t.name != "DeferredToolPlaceholder")
+        );
+
+        let cc_pass = normalize_anthropic_request_with_options(
+            serde_json::from_value(cc_req_json).expect("cc pass"),
+            false,
+        )
+        .expect("norm cc pass");
+        assert_eq!(cc_pass.client_tools.len(), 3);
     }
 }

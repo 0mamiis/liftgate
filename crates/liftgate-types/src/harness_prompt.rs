@@ -413,13 +413,21 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                 | "ExitPlanMode"
                 | "EnterWorktree"
                 | "ExitWorktree"
+                | "Workflow"
                 | "AskUserQuestion"
                 | "SlashCommand"
                 | "ToolSearch"
+                | "DeferredToolPlaceholder"
+                | "ReportFindings"
+                | "ListAgents"
                 | "TeamCreate"
                 | "TeamDelete"
                 | "CronCreate"
+                | "CronDelete"
+                | "CronList"
                 | "ScheduleWakeup"
+                | "PushNotification"
+                | "RemoteTrigger"
                 | "ListMcpResourcesTool"
                 | "ReadMcpResourceTool"
         ) || name.starts_with("mcp__claude_ai_")
@@ -918,6 +926,9 @@ pub fn distill_harness_developer_item(harness: DetectedHarness, raw_inner: &str)
     }
 
     let mut processed = compact_auxiliary_developer_tags(trimmed);
+    if harness == DetectedHarness::ClaudeCode {
+        processed = compact_claude_environment_block(&processed);
+    }
     if harness == DetectedHarness::Omp && processed.contains("</project-context>") {
         processed = transform_tag_blocks(&processed, "<critical>", "</critical>", |_| None);
     }
@@ -943,9 +954,15 @@ fn is_exact_identity_banner(text: &str) -> bool {
     normalized.eq_ignore_ascii_case("You are Claude Code")
         || normalized.eq_ignore_ascii_case("You are Claude Code, Anthropic's official CLI for Claude")
         || normalized.eq_ignore_ascii_case("You are a Claude agent, built on Anthropic's Claude Agent SDK")
+        || normalized.eq_ignore_ascii_case("The assistant is Claude, created by Anthropic")
+        || normalized.eq_ignore_ascii_case("You are Claude, created by Anthropic")
+        || normalized.eq_ignore_ascii_case("You are an agent working with the user toward their goals, using your own judgment along the way")
         || normalized.eq_ignore_ascii_case("You are a coding agent assisting the user via their CLI harness")
         || normalized.eq_ignore_ascii_case(
             "You are OpenCode, an interactive CLI tool that helps users with software engineering tasks",
+        )
+        || normalized.eq_ignore_ascii_case(
+            "You are opencode, an interactive CLI agent specializing in software engineering tasks",
         )
         || normalized.eq_ignore_ascii_case("You are omp's trusted coding assistant")
         || normalized.eq_ignore_ascii_case(
@@ -963,10 +980,14 @@ fn strip_legacy_distilled_prefix(trimmed: &str) -> &str {
 }
 
 fn looks_like_standalone_base_prompt(inner: &str) -> bool {
-    if is_exact_identity_banner(inner)
+    let inner_trimmed = inner.trim();
+    if is_exact_identity_banner(inner_trimmed)
+        || inner_trimmed.starts_with("You are omp's trusted coding assistant")
+        || inner_trimmed.starts_with("You are opencode, an interactive CLI")
+        || inner_trimmed.starts_with("You are OpenCode, an interactive CLI")
         || LEGACY_DISTILLED_PROMPTS
             .iter()
-            .any(|legacy| inner.trim().starts_with(legacy))
+            .any(|legacy| inner_trimmed.starts_with(legacy))
         || [
             CODEX_DISTILLED_PROMPT,
             CLAUDE_CODE_DISTILLED_PROMPT,
@@ -974,24 +995,27 @@ fn looks_like_standalone_base_prompt(inner: &str) -> bool {
             OMP_DISTILLED_PROMPT,
         ]
         .into_iter()
-        .any(|distilled| inner.trim().starts_with(distilled))
+        .any(|distilled| inner_trimmed.starts_with(distilled))
     {
         return true;
     }
     if inner.len() < BUILTIN_BASE_PROMPT_MIN_BYTES {
         return false;
     }
-    // Do not mistake Codex's structured `<app-context>` / `<skills_instructions>` /
-    // `<permissions instructions>` / `<project-context>` developer item for a primary
-    // `instructions` slot when `instructions` was omitted.
-    !inner.starts_with("<app-context>")
-        && !inner.starts_with("<skills_instructions>")
-        && !inner.starts_with("<permissions instructions>")
-        && !inner.starts_with("<collaboration_mode>")
-        && !inner.starts_with("<project-context>")
-        && !inner.starts_with("<INSTRUCTIONS>")
-        && !inner.starts_with("<env>")
-        && !inner.starts_with("<environment_context>")
+    // Do not mistake Codex/Claude's structured `<app-context>` / `# Environment` /
+    // `<skills_instructions>` / `<permissions instructions>` / `<project-context>` developer item
+    // for a primary `instructions` slot when `instructions` was omitted.
+    !inner_trimmed.starts_with("<app-context>")
+        && !inner_trimmed.starts_with("# Environment\n")
+        && !inner_trimmed.starts_with("# Environment\r\n")
+        && !inner_trimmed.starts_with("<skills_instructions>")
+        && !inner_trimmed.starts_with("<available_skills>")
+        && !inner_trimmed.starts_with("<permissions instructions>")
+        && !inner_trimmed.starts_with("<collaboration_mode>")
+        && !inner_trimmed.starts_with("<project-context>")
+        && !inner_trimmed.starts_with("<INSTRUCTIONS>")
+        && !inner_trimmed.starts_with("<env>")
+        && !inner_trimmed.starts_with("<environment_context>")
 }
 
 fn is_omp_internal_prelude_item(trimmed: &str) -> bool {
@@ -1081,12 +1105,28 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         |_| None,
     );
     for xml_skills_inner in extract_all_tag_inners(raw, "<skills>", "</skills>") {
-        if let Some(compacted) = compact_xml_skills_block(xml_skills_inner) {
+        if let Some(compacted) = compact_xml_skills_block_with_tag(xml_skills_inner, "skills") {
             sections.push(compacted);
         }
     }
     outside_containers =
         transform_tag_blocks(&outside_containers, "<skills>", "</skills>", |_| None);
+
+    for avail_skills_inner in
+        extract_all_tag_inners(raw, "<available_skills>", "</available_skills>")
+    {
+        if let Some(compacted) =
+            compact_xml_skills_block_with_tag(avail_skills_inner, "available_skills")
+        {
+            sections.push(compacted);
+        }
+    }
+    outside_containers = transform_tag_blocks(
+        &outside_containers,
+        "<available_skills>",
+        "</available_skills>",
+        |_| None,
+    );
 
     for &(open_tag, close_tag) in RUNTIME_CONTEXT_SIGNAL_TAGS {
         for block in extract_all_tag_blocks(&outside_containers, open_tag, close_tag) {
@@ -1118,6 +1158,7 @@ fn clean_trailing_system_segment(seg: &str, drop_duplicate_env: bool) -> String 
         text = transform_tag_blocks(&text, "<env>", "</env>", |_| None);
     }
     text = compact_auxiliary_developer_tags(&text);
+    text = compact_claude_environment_block(&text);
 
     let mut kept_lines = Vec::new();
     for line in text.lines() {
@@ -1126,7 +1167,8 @@ fn clean_trailing_system_segment(seg: &str, drop_duplicate_env: bool) -> String 
             trimmed,
             "Here is useful information about the environment you are running in:"
                 | "Here is some useful information about the environment you are running in:"
-        ) {
+        ) || trimmed.starts_with("You are powered by the model ")
+        {
             continue;
         }
         kept_lines.push(line);
@@ -1156,7 +1198,12 @@ fn compact_auxiliary_developer_tags(text: &str) -> String {
         "</skills_instructions>",
         compact_codex_skills_instructions,
     );
-    out = transform_tag_blocks(&out, "<skills>", "</skills>", compact_xml_skills_block);
+    out = transform_tag_blocks(&out, "<skills>", "</skills>", |inner| {
+        compact_xml_skills_block_with_tag(inner, "skills")
+    });
+    out = transform_tag_blocks(&out, "<available_skills>", "</available_skills>", |inner| {
+        compact_xml_skills_block_with_tag(inner, "available_skills")
+    });
     out = transform_tag_blocks(
         &out,
         "<collaboration_mode>",
@@ -1364,7 +1411,208 @@ fn compact_codex_skills_instructions(inner: &str) -> Option<String> {
     }
 }
 
-fn compact_xml_skills_block(inner: &str) -> Option<String> {
+fn summarize_concise_clause(raw: &str, max_bytes: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first_sentence = if let Some(dot_idx) = trimmed.find(". ") {
+        trimmed.get(..=dot_idx).unwrap_or(trimmed)
+    } else if let Some(semi_idx) = trimmed.find("; ") {
+        trimmed.get(..semi_idx).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if first_sentence.len() <= max_bytes {
+        first_sentence.to_owned()
+    } else {
+        let end = first_sentence.floor_char_boundary(max_bytes);
+        let prefix = first_sentence.get(..end).unwrap_or("").trim_end();
+        format!("{prefix}...")
+    }
+}
+
+/// Compacts Claude Code `2.1.x+`'s in-band `role: "system"` `# Environment` developer item
+/// (`~14 KB`), preserving workspace/OS metadata, `ToolSearch` deferred tool names, subagent
+/// types + `(Tools: ...)` scopes, and concise skill summaries while eliminating multi-kilobyte
+/// skill essays and aggressive `TRIGGER — read FIRST` hijacks.
+fn compact_claude_environment_block(text: &str) -> String {
+    if !text.contains("Available agent types for the Agent tool:")
+        && !text.contains("The following skills are available for use with the Skill tool:")
+        && !text.contains("The following deferred tools are now available via ToolSearch")
+    {
+        return text.to_owned();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Normal,
+        DeferredTools,
+        AgentTypes,
+        Skills,
+    }
+
+    let mut section = Section::Normal;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut deferred_tools: Vec<String> = Vec::new();
+    let mut agent_bullets: Vec<String> = Vec::new();
+    let mut skill_bullets: Vec<String> = Vec::new();
+    let mut stub_skills: Vec<String> = Vec::new();
+
+    let flush_deferred = |out: &mut Vec<String>, tools: &mut Vec<String>| {
+        if !tools.is_empty() {
+            out.push(format!(
+                "Deferred tools via ToolSearch (query \"select:<name>[,<name>...]\"): {}",
+                tools.join(", ")
+            ));
+            tools.clear();
+        }
+    };
+    let flush_agents = |out: &mut Vec<String>, agents: &mut Vec<String>| {
+        if !agents.is_empty() {
+            out.push("Available agent types for the Agent tool:".to_owned());
+            out.append(agents);
+        }
+    };
+    let flush_skills =
+        |out: &mut Vec<String>, skills: &mut Vec<String>, stubs: &mut Vec<String>| {
+            if !skills.is_empty() || !stubs.is_empty() {
+                out.push("Available skills for `Skill` (invoke only when relevant):".to_owned());
+                out.append(skills);
+                if !stubs.is_empty() {
+                    out.push(format!("- Slash/stub skills: {}", stubs.join(", ")));
+                    stubs.clear();
+                }
+            }
+        };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("You are powered by the model ") {
+            continue;
+        }
+        if trimmed.starts_with("The following deferred tools are now available via ToolSearch") {
+            flush_agents(&mut out_lines, &mut agent_bullets);
+            flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
+            section = Section::DeferredTools;
+            continue;
+        }
+        if trimmed == "Available agent types for the Agent tool:" {
+            flush_deferred(&mut out_lines, &mut deferred_tools);
+            flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
+            section = Section::AgentTypes;
+            continue;
+        }
+        if trimmed == "The following skills are available for use with the Skill tool:" {
+            flush_deferred(&mut out_lines, &mut deferred_tools);
+            flush_agents(&mut out_lines, &mut agent_bullets);
+            section = Section::Skills;
+            continue;
+        }
+
+        match section {
+            Section::DeferredTools => {
+                if trimmed.is_empty() {
+                    flush_deferred(&mut out_lines, &mut deferred_tools);
+                    section = Section::Normal;
+                } else if trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    deferred_tools.push(trimmed.to_owned());
+                } else {
+                    flush_deferred(&mut out_lines, &mut deferred_tools);
+                    section = Section::Normal;
+                    out_lines.push(raw_line.to_owned());
+                }
+            }
+            Section::AgentTypes => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(bullet) = trimmed.strip_prefix("- ")
+                    && let Some((name_raw, desc_raw)) = bullet.split_once(':')
+                {
+                    let name = name_raw.trim();
+                    let desc = desc_raw.trim();
+                    let (main_desc, tools_suffix) = if let Some(tools_idx) = desc.rfind("(Tools:")
+                        && let Some(tools_part) = desc.get(tools_idx..)
+                    {
+                        (
+                            desc.get(..tools_idx).unwrap_or(desc).trim(),
+                            Some(tools_part),
+                        )
+                    } else {
+                        (desc, None)
+                    };
+                    let summary = summarize_concise_clause(main_desc, 110);
+                    match tools_suffix {
+                        Some(tp) if !summary.is_empty() => {
+                            agent_bullets.push(format!("- {name}: {summary} {tp}"));
+                        }
+                        Some(tp) => agent_bullets.push(format!("- {name}: {tp}")),
+                        None if !summary.is_empty() => {
+                            agent_bullets.push(format!("- {name}: {summary}"));
+                        }
+                        None => agent_bullets.push(format!("- {name}")),
+                    }
+                } else {
+                    flush_agents(&mut out_lines, &mut agent_bullets);
+                    section = Section::Normal;
+                    if trimmed.starts_with("When you launch multiple agents for independent work") {
+                        out_lines.push(
+                            "Launch independent agents concurrently in one message.".to_owned(),
+                        );
+                    } else {
+                        out_lines.push(raw_line.to_owned());
+                    }
+                }
+            }
+            Section::Skills => {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(bullet) = trimmed.strip_prefix("- ") {
+                    if let Some((name_raw, desc_raw)) = bullet.split_once(':') {
+                        let name = name_raw.trim();
+                        let desc = desc_raw.trim();
+                        if !name.is_empty() {
+                            if desc.is_empty() || desc.eq_ignore_ascii_case("Usage") {
+                                stub_skills.push(name.to_owned());
+                            } else {
+                                let summary = summarize_concise_clause(desc, 110);
+                                skill_bullets.push(format!("- {name}: {summary}"));
+                            }
+                        }
+                    } else if !bullet.trim().is_empty() {
+                        stub_skills.push(bullet.trim().to_owned());
+                    }
+                } else if trimmed.starts_with("Today's date is ")
+                    || trimmed.starts_with("gitStatus:")
+                    || trimmed.starts_with("# ")
+                    || trimmed.starts_with('<')
+                {
+                    flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
+                    section = Section::Normal;
+                    out_lines.push(raw_line.to_owned());
+                }
+                // Multi-line skill body continuations (e.g. `TRIGGER — read FIRST...`) are dropped.
+            }
+            Section::Normal => {
+                out_lines.push(raw_line.to_owned());
+            }
+        }
+    }
+
+    flush_deferred(&mut out_lines, &mut deferred_tools);
+    flush_agents(&mut out_lines, &mut agent_bullets);
+    flush_skills(&mut out_lines, &mut skill_bullets, &mut stub_skills);
+
+    out_lines.join("\n")
+}
+
+fn compact_xml_skills_block_with_tag(inner: &str, tag_name: &str) -> Option<String> {
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(start) = rest.find("<skill") {
@@ -1402,21 +1650,50 @@ fn compact_xml_skills_block(inner: &str) -> Option<String> {
     }
 
     if !entries.is_empty() {
-        let mut out = String::from("<skills>\nRead a skill's `SKILL.md` only when relevant:\n");
+        let mut out = format!("<{tag_name}>\nRead a skill's `SKILL.md` only when relevant:\n");
         for entry in &entries {
             out.push_str(entry);
             out.push('\n');
         }
-        out.push_str("</skills>");
+        out.push_str(&format!("</{tag_name}>"));
         return Some(out);
     }
 
-    if !inner.contains("<skill") && inner.len() < 1_200 {
-        let trimmed = inner.trim();
-        (!trimmed.is_empty()).then(|| format!("<skills>\n{trimmed}\n</skills>"))
-    } else {
-        None
+    if !inner.contains("<skill") {
+        let mut bullet_entries = Vec::new();
+        for raw_line in inner.lines() {
+            let Some(bullet) = raw_line.trim().strip_prefix("- ") else {
+                continue;
+            };
+            if let Some((name_raw, desc_raw)) = bullet.split_once(':') {
+                let name = name_raw.trim();
+                if !name.is_empty() {
+                    let summary = summarize_concise_clause(desc_raw, 110);
+                    if summary.is_empty() {
+                        bullet_entries.push(format!("- {name}"));
+                    } else {
+                        bullet_entries.push(format!("- {name}: {summary}"));
+                    }
+                }
+            }
+        }
+        if !bullet_entries.is_empty() {
+            let mut out = format!("<{tag_name}>\nRead a skill only when relevant:\n");
+            for entry in &bullet_entries {
+                out.push_str(entry);
+                out.push('\n');
+            }
+            out.push_str(&format!("</{tag_name}>"));
+            return Some(out);
+        }
+        if inner.len() < 1_200 {
+            let trimmed = inner.trim();
+            return (!trimmed.is_empty())
+                .then(|| format!("<{tag_name}>\n{trimmed}\n</{tag_name}>"));
+        }
     }
+
+    None
 }
 
 fn compact_collaboration_mode(inner: &str) -> String {
@@ -1446,7 +1723,43 @@ fn extract_instructions_from_tail(raw: &str) -> Option<String> {
             .find("\nInstructions from:")
             .and_then(|i| i.checked_add(1))
     }?;
-    let slice = search_scope.get(pos..)?.trim();
+    let raw_slice = search_scope.get(pos..)?;
+    let mut cleaned = transform_tag_blocks(
+        raw_slice,
+        "<available_skills>",
+        "</available_skills>",
+        |_| None,
+    );
+    cleaned = transform_tag_blocks(&cleaned, "<skills>", "</skills>", |_| None);
+    cleaned = transform_tag_blocks(
+        &cleaned,
+        "<skills_instructions>",
+        "</skills_instructions>",
+        |_| None,
+    );
+    cleaned = transform_tag_blocks(
+        &cleaned,
+        "<claude_background_info>",
+        "</claude_background_info>",
+        |_| None,
+    );
+    let without_git_status = if let Some(gs_idx) = cleaned.find("\ngitStatus:") {
+        cleaned.get(..gs_idx).unwrap_or(&cleaned)
+    } else {
+        &cleaned
+    };
+    let filtered_lines: Vec<&str> = without_git_status
+        .lines()
+        .filter(|line| {
+            !matches!(
+                line.trim(),
+                "Skills provide specialized instructions and workflows for specific tasks."
+                    | "Use the skill tool to load a skill when a task matches its description."
+            )
+        })
+        .collect();
+    let final_str = filtered_lines.join("\n");
+    let slice = final_str.trim();
     (!slice.is_empty()).then(|| slice.to_owned())
 }
 
@@ -2187,5 +2500,105 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
             distill_harness_developer_item(DetectedHarness::Codex, custom_app_ctx).as_deref(),
             Some(custom_app_ctx)
         );
+    }
+
+    #[test]
+    fn distills_claude_code_2_1_env_opencode_available_skills_and_omp_markdown_skills() {
+        // 1. Claude Code 2.1.x+ `role: "system"` `# Environment` item (`~14 KB` in live captures)
+        let cc_env_item = format!(
+            "# Environment\n\
+             You have been invoked in the following environment:\n\
+              - Primary working directory: /workspace/app\n\
+              - Platform: darwin\n\
+             \n\
+             You are powered by the model gemini-4-carbon-high.\n\
+             \n\
+             The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded:\n\
+             CronCreate\n\
+             WebFetch\n\
+             WebSearch\n\
+             \n\
+             Available agent types for the Agent tool:\n\
+             - Explore: Read-only search agent for broad fan-out searches. {} (Tools: All tools except Edit, Write)\n\
+             \n\
+             When you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently.\n\
+             \n\
+             The following skills are available for use with the Skill tool:\n\
+             \n\
+             - claude-api: Reference for the Claude API / Anthropic SDK. {}\n\
+             TRIGGER — read FIRST, before you answer, run grep -rE over the project.\n\
+             SKIP only when another provider is named.\n\
+             - ask: Usage\n\
+             - review: Usage\n\
+             \n\
+             Today's date is 2026-12-01.",
+            "Extra agent prose sentence. ".repeat(25),
+            "Extra skill prose sentence. ".repeat(40)
+        );
+        let cc_compacted =
+            distill_harness_developer_item(DetectedHarness::ClaudeCode, &cc_env_item)
+                .expect("compacted Claude Code 2.1 environment block");
+        assert!(cc_compacted.contains("Primary working directory: /workspace/app"));
+        assert!(!cc_compacted.contains("You are powered by the model"));
+        assert!(cc_compacted.contains("CronCreate, WebFetch, WebSearch"));
+        assert!(cc_compacted.contains("- Explore:"));
+        assert!(cc_compacted.contains("(Tools: All tools except Edit, Write)"));
+        assert!(!cc_compacted.contains("Extra agent prose sentence"));
+        assert!(
+            cc_compacted.contains("- claude-api: Reference for the Claude API / Anthropic SDK.")
+        );
+        assert!(!cc_compacted.contains("TRIGGER — read FIRST"));
+        assert!(!cc_compacted.contains("Extra skill prose sentence"));
+        assert!(cc_compacted.contains("- Slash/stub skills: ask, review"));
+        assert!(cc_compacted.contains("Today's date is 2026-12-01."));
+        assert!(cc_compacted.len() < 1_000);
+
+        // 2. OpenCode 1.19+ `<available_skills>` extraction without leaking raw XML into `Instructions from:`
+        let oc_raw = format!(
+            "You are opencode, an interactive CLI agent specializing in software engineering tasks.\n{}\n\
+             <env>\n  Working directory: /workspace/app\n</env>\n\
+             Instructions from: /workspace/app/AGENTS.md\n\
+             Keep code modular.\n\
+             Skills provide specialized instructions and workflows for specific tasks.\n\
+             Use the skill tool to load a skill when a task matches its description.\n\
+             <available_skills>\n\
+               <skill>\n\
+                 <name>dataviz</name>\n\
+                 <description>{}</description>\n\
+                 <location>/skills/dataviz/SKILL.md</location>\n\
+               </skill>\n\
+             </available_skills>",
+            "OpenCode boilerplate mandate.\n".repeat(90),
+            "Long dataviz skill essay ".repeat(80)
+        );
+        let oc_distilled = distill_harness_base_prompt(DetectedHarness::OpenCode, &oc_raw);
+        assert!(oc_distilled.contains(OPENCODE_DISTILLED_PROMPT));
+        assert!(
+            oc_distilled
+                .contains("Instructions from: /workspace/app/AGENTS.md\nKeep code modular.")
+        );
+        assert!(oc_distilled.contains("<available_skills>"));
+        assert!(oc_distilled.contains("- dataviz: /skills/dataviz/SKILL.md"));
+        assert!(!oc_distilled.contains("Long dataviz skill essay"));
+        assert_eq!(oc_distilled.matches("<available_skills>").count(), 1);
+
+        // 3. Oh My Pi 19.2+ Markdown-bullet `<skills>` block (`> 1,200 B`, no `<skill>` XML tags)
+        let mut omp_bullets = String::new();
+        for idx in 1..=15 {
+            omp_bullets.push_str(&format!(
+                "- skill-{idx}: Build feature {idx} cleanly. {}\n",
+                "Detailed paragraph about skill triggers and edge cases. ".repeat(6)
+            ));
+        }
+        assert!(omp_bullets.len() > 2_500);
+        let omp_raw = format!(
+            "You are omp's trusted coding assistant.\n{}\n<skills>\n{omp_bullets}</skills>",
+            "OMP manual line.\n".repeat(120)
+        );
+        let omp_distilled = distill_harness_base_prompt(DetectedHarness::Omp, &omp_raw);
+        assert!(omp_distilled.contains("<skills>"));
+        assert!(omp_distilled.contains("- skill-1: Build feature 1 cleanly."));
+        assert!(omp_distilled.contains("- skill-15: Build feature 15 cleanly."));
+        assert!(!omp_distilled.contains("Detailed paragraph about skill triggers"));
     }
 }
