@@ -5432,6 +5432,9 @@ async fn handle_get_tool_failures<B: AcpBackend>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
+    if !dashboard_origin_ok(&headers, state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
     if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
         return err.into_openai_response();
     }
@@ -5446,7 +5449,11 @@ async fn handle_get_tool_failures<B: AcpBackend>(
             );
         }
     };
-    Json(state.telemetry.persisted_tool_failures(limit)).into_response()
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.telemetry.persisted_tool_failures(limit)),
+    )
+        .into_response()
 }
 
 async fn handle_clear_tool_failures<B: AcpBackend>(

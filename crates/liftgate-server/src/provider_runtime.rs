@@ -1019,7 +1019,6 @@ fn split_system_and_conversation_messages(
 ) -> (Vec<String>, Vec<CanonicalMessage>) {
     let mut sys_blocks: Vec<String> = Vec::new();
     let mut out_msgs: Vec<CanonicalMessage> = Vec::with_capacity(rendered.len());
-    let workspace_cwd = crate::tool_calls::extract_workspace_cwd(rendered);
     let mut call_args_by_id: HashMap<&str, &str> = HashMap::new();
 
     for (msg_idx, msg) in rendered.iter().enumerate() {
@@ -1063,13 +1062,11 @@ fn split_system_and_conversation_messages(
                     let patch_failed = crate::tool_calls::reports_apply_patch_failure(&cleaned);
                     let cmd_rejected =
                         crate::tool_calls::reports_command_launch_or_rejection(&cleaned);
-                    let final_output =
-                        crate::tool_calls::diagnose_apply_patch_failure_with_context(
-                            &cleaned,
-                            workspace_cwd.as_deref(),
-                            call_args_by_id.get(call_id.as_str()).copied(),
-                        )
-                        .unwrap_or(cleaned);
+                    let final_output = crate::tool_calls::diagnose_apply_patch_failure(
+                        &cleaned,
+                        call_args_by_id.get(call_id.as_str()).copied(),
+                    )
+                    .unwrap_or(cleaned);
                     kept_parts.push(CanonicalPart::ToolResult {
                         call_id: call_id.clone(),
                         output: final_output,
@@ -3455,7 +3452,6 @@ fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<State
     }
 
     let mut prompt_buf = String::with_capacity(1024);
-    let workspace_cwd = crate::tool_calls::extract_workspace_cwd(msgs);
     let mut call_args_by_id: HashMap<&str, &str> = HashMap::new();
     for m in msgs {
         let tag = match m.role {
@@ -3504,9 +3500,8 @@ fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<State
                     let effective_err = *is_error
                         || crate::tool_calls::reports_apply_patch_failure(output)
                         || crate::tool_calls::reports_command_launch_or_rejection(output).is_some();
-                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure_with_context(
+                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(
                         output,
-                        workspace_cwd.as_deref(),
                         call_args_by_id.get(call_id.as_str()).copied(),
                     );
                     let out_ref = compact_out.as_deref().unwrap_or(output.as_str());
@@ -3545,9 +3540,10 @@ fn extract_resumed_tool_outputs(
                     output,
                     is_error,
                 } => {
-                    let effective_err =
-                        *is_error || crate::tool_calls::reports_apply_patch_failure(output);
-                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(output);
+                    let effective_err = *is_error
+                        || crate::tool_calls::reports_apply_patch_failure(output)
+                        || crate::tool_calls::reports_command_launch_or_rejection(output).is_some();
+                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(output, None);
                     let final_out = compact_out.unwrap_or_else(|| output.clone());
                     outputs.push(ResumedToolOutput {
                         call_id: call_id.clone(),

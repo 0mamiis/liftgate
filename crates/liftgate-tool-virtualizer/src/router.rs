@@ -19,10 +19,10 @@ use crate::{
     planner::McpSessionCatalog,
     profile::{HarnessToolProfile, ToolPlacement, V4aPatchContract},
     schema::{
-        McpBridgedTool, code_mode_exec_input_schema, coerce_stringified_container_fields,
-        estimate_wire_tool_bytes, extract_custom_tool_input, extract_schema_metadata,
-        normalize_apply_patch_text, normalize_mcp_object_schema, truncate_utf8_prefix,
-        validate_apply_patch_preflight,
+        McpBridgedTool, code_mode_exec_input_schema, code_mode_js_options_for_tools,
+        coerce_stringified_container_fields, estimate_wire_tool_bytes, extract_custom_tool_input,
+        extract_schema_metadata, normalize_apply_patch_text, normalize_mcp_object_schema,
+        truncate_utf8_prefix, validate_apply_patch_preflight,
     },
 };
 
@@ -158,7 +158,6 @@ pub struct McpRoutingTable {
     hub_names_by_namespace: HashMap<String, String>,
     hubs_by_mcp: HashMap<String, HubNamespaceTable>,
     all_indexed_tools: Vec<IndexedClientTool>,
-    any_tool_declares_tool_summary: bool,
     has_virtualized_dispatch: bool,
     has_context_spill_reader: bool,
     code_mode_enhancements: bool,
@@ -176,7 +175,6 @@ impl Default for McpRoutingTable {
             hub_names_by_namespace: HashMap::new(),
             hubs_by_mcp: HashMap::new(),
             all_indexed_tools: Vec::new(),
-            any_tool_declares_tool_summary: false,
             has_virtualized_dispatch: false,
             has_context_spill_reader: false,
             code_mode_enhancements: true,
@@ -481,9 +479,6 @@ impl McpRoutingTable {
             all_indexed_tools.push(indexed);
         }
 
-        let any_tool_declares_tool_summary =
-            all_indexed_tools.iter().any(|t| t.declares_tool_summary);
-
         Self {
             profile_id: P::ID,
             budget,
@@ -492,7 +487,6 @@ impl McpRoutingTable {
             hub_names_by_namespace,
             hubs_by_mcp,
             all_indexed_tools,
-            any_tool_declares_tool_summary,
             has_virtualized_dispatch,
             has_context_spill_reader,
             code_mode_enhancements: true,
@@ -510,21 +504,8 @@ impl McpRoutingTable {
         &self,
         active_tools: &[CanonicalToolSpec],
     ) -> Option<CodeModeJsOptions> {
-        if !self.code_mode_enhancements {
-            return None;
-        }
-        let declares_summary = self.any_tool_declares_tool_summary
-            || active_tools.iter().any(|spec| match &spec.kind {
-                CanonicalToolKind::Custom { .. } => false,
-                CanonicalToolKind::Function { parameters_json } => {
-                    parameters_json.contains("\"toolSummary\"")
-                        && extract_schema_metadata(Some(parameters_json.as_str()))
-                            .declares_tool_summary
-                }
-            });
-        Some(CodeModeJsOptions {
-            strip_undeclared_tool_summary: !declares_summary,
-        })
+        self.code_mode_enhancements
+            .then(|| code_mode_js_options_for_tools(active_tools))
     }
 
     /// Active [`HarnessToolProfile::ID`] (`"codex"`, `"claude-code"`, `"generic"`, etc.).

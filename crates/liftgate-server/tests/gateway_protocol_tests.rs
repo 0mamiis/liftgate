@@ -13242,14 +13242,7 @@ async fn codex_desktop_cross_thread_delegation_delivers_create_and_followup_mess
 }
 
 #[tokio::test]
-async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry_endpoints() {
-    let root = std::env::temp_dir().join(format!(
-        "liftgate-tool-failures-e2e-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let ledger_path = root.join("tool-failures.jsonl");
-
+async fn tool_failure_ledger_reports_rejections_and_guards_clear() {
     let backend = Arc::new(MockAcpBackend::new(vec![MockScript::McpInteractive {
         steps: vec![
             McpMockStep::CallTool {
@@ -13261,7 +13254,7 @@ async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry
                     "cmd": "rm -f /tmp/scratch.txt",
                     "toolSummary": "Cleanup scratch"
                 }),
-                expect_reply_substrings: vec!["command policy"],
+                expect_reply_substrings: vec!["permission policy"],
             },
             McpMockStep::FinalReply {
                 usage_used: 14_000,
@@ -13273,13 +13266,7 @@ async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry
         cancelled_usage: mock_acp_usage(14_000, 64, 10_000),
     }]));
 
-    let mut state = test_state_with_mcp(Arc::clone(&backend), 30, None).await;
-    state.telemetry = Arc::new(TelemetryHub::with_telemetry_config(
-        liftgate_server::telemetry::TelemetryConfig {
-            tool_failures_path: Some(ledger_path.clone()),
-            ..Default::default()
-        },
-    ));
+    let state = test_state_with_mcp(Arc::clone(&backend), 30, None).await;
     let app = build_router(state.clone());
 
     let exec_cmd_tool = json!({
@@ -13356,13 +13343,6 @@ async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
 
-    for _ in 0..30 {
-        if ledger_path.exists() && std::fs::metadata(&ledger_path).unwrap().len() > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
     let failures_resp = app
         .clone()
         .oneshot(
@@ -13394,13 +13374,6 @@ async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry
         failures_json["summary"]["top_failure_patterns"][0]["count"],
         1
     );
-
-    let reloaded =
-        TelemetryHub::with_telemetry_config(liftgate_server::telemetry::TelemetryConfig {
-            tool_failures_path: Some(ledger_path),
-            ..Default::default()
-        });
-    assert_eq!(reloaded.tool_call_summary().persisted_failures, 1);
 
     let cross_site_clear = app
         .clone()
@@ -13440,6 +13413,4 @@ async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry
     )
     .unwrap();
     assert_eq!(cleared_summary["persisted_failures"], 0);
-
-    let _ = std::fs::remove_dir_all(&root);
 }

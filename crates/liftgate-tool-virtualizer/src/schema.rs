@@ -6,10 +6,27 @@ use std::collections::HashSet;
 pub use liftgate_types::parser::{
     ApplyPatchPreflightError, normalize_apply_patch_text, validate_apply_patch_preflight,
 };
+use liftgate_types::{
+    canonical::{CanonicalToolKind, CanonicalToolSpec},
+    parser::CodeModeJsOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::profile::V4aPatchContract;
+
+/// Policy shared by direct and virtualized Code Mode calls. Preserve all summaries when
+/// the current catalog uses the field, including schemas with nested alternatives.
+#[must_use]
+pub fn code_mode_js_options_for_tools(active_tools: &[CanonicalToolSpec]) -> CodeModeJsOptions {
+    let declared = active_tools.iter().any(|tool| {
+        matches!(&tool.kind, CanonicalToolKind::Function { parameters_json }
+            if parameters_json.contains("\"toolSummary\""))
+    });
+    CodeModeJsOptions {
+        strip_undeclared_tool_summary: !declared,
+    }
+}
 
 /// Wire tool descriptor serialized in MCP `tools/list` responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]

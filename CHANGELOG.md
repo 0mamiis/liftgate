@@ -5,12 +5,14 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Durable tool-failure ledger and recurring signature telemetry** (`liftgate-tool-failures`): non-`ok` tool invocations (including preflight rejections, caller policy rejections, and silent Code Mode child-script syntax/traceback crashes) now persist to an owner-only bounded `~/.liftgate/tool-failures.jsonl` ledger off the async runtime. Normalized failure fingerprints (`<tool>:<error_kind>:<signature>`) and counts surface in `GET /api/telemetry/tool-calls`, `GET /api/telemetry/tool-failures`, `POST /api/telemetry/tool-failures/clear`, and the dashboard's Tool Calls view.
+
+- Failed tool calls are grouped by diagnostic category in the Tool Calls dashboard. The bounded, owner-only ledger survives restarts and is available through `GET /api/telemetry/tool-failures` and `POST /api/telemetry/tool-failures/clear`. The ledger stores metadata and category counts. Existing captures remain available for tool arguments and output.
 
 ### Fixed
-- **Codex Desktop cross-thread delegations (`create_thread` / `send_message_to_thread`) arriving empty**: Codex Desktop sends cross-thread `<codex_delegation>` prompts, `<heartbeat>` automation runs, and `agent.*` UI state updates as `function_call_output` items without a `call_id`. `/v1/responses` normalization now converts `call_id`-less host outputs into standalone user messages (preserving XML blocks verbatim and wrapping untagged host payloads in `<host_tool_output>`), keeping warm `SessionPool` prefix reuse and deferred `mcp__codex_apps__*` activation intact.
-- **V4A `apply_patch` unified-diff hunk conversion duplicating context anchors**: converting `@@ -L,C +L,C @@ <anchor>` headers into `@@ <anchor>` no longer leaves an identical leading context line inside the hunk body, which previously caused `Failed to find context` rejections on later hunks in the same file. `apply_patch` failure diagnostics now also resolve relative paths against `<cwd>`, locate out-of-order `Failed to find context` anchors by line number, and note rolled-back sibling files on atomic multi-file patches.
-- **Code Mode `exec` `toolSummary` leakage and unescaped shell `${...}` interpolations**: `liftgate-codemode-js` now injects an on-demand `globalThis.tools` `Proxy` that strips extraneous MCP `toolSummary` fields when the script passes `toolSummary` to nested `tools.*(...)` calls, and automatically escapes bash/shell parameter expansions (`${var:-default}`, `${#arr[@]}`, `$((...))`, `${1}`) and unbound `for var in` shell loop variables inside backtick command strings while preserving declared JavaScript bindings.
+
+- Codex Desktop cross-thread delegations, automation heartbeats and other host outputs without a `call_id` reach the model as user messages. Delegations continue to reuse warm sessions.
+- V4A conversion avoids repeated anchors from unified diffs. Patch failure diagnostics summarize the caller's hunk and identify files affected by an atomic rollback.
+- Code Mode keeps declared `toolSummary` fields on nested tools and removes the MCP-only field where possible. Repair escapes shell-only expansions such as `${var:-default}` while preserving JavaScript interpolations.
 
 ## [0.3.7] - 2026-12-01
 

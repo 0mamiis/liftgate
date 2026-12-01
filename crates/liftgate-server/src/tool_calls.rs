@@ -7,7 +7,7 @@
 //! and total bytes, evicting the oldest records first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 pub use liftgate_tool_failures::{
     PendingLedgerFlush, ToolFailureEntry, ToolFailureInput, ToolFailureLedger,
@@ -216,352 +216,102 @@ pub fn readable_output(raw: &str) -> (String, bool) {
     (term_clean.into_owned(), changed)
 }
 
-const MAX_LOCAL_PATCH_DIAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Extracts the latest `<cwd>...</cwd>` workspace root declared inside `messages`.
+/// Compacts a verification error using only the caller's patch and output. Paths in those
+/// strings name the caller's workspace and must never be opened on the gateway.
 #[must_use]
-pub fn extract_workspace_cwd(messages: &[CanonicalMessage]) -> Option<PathBuf> {
-    for msg in messages.iter().rev() {
-        for part in msg.parts.iter().rev() {
-            if let CanonicalPart::Text(text) = part
-                && let Some((_, after_open)) = text.rsplit_once("<cwd>")
-                && let Some((cwd_raw, _)) = after_open.split_once("</cwd>")
-            {
-                let trimmed = cwd_raw.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed));
-                }
-            }
-        }
-    }
-    None
-}
-
-fn clip_single_diag_line(line: &str, max_bytes: usize) -> &str {
-    if line.len() <= max_bytes {
-        return line;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    line.get(..end).unwrap_or_default()
-}
-
-/// Compacts Codex's `apply_patch verification failed: Failed to find expected lines in <path>:\n...`
-/// output so the gateway never echoes tens of kilobytes of the model's own raw patch hunk (or
-/// middle-truncates the failure into `spills/`), and instead pinpoints the exact mismatched line
-/// and surrounding lines from `<path>` when accessible locally.
-#[must_use]
-pub fn diagnose_apply_patch_failure(text: &str) -> Option<String> {
-    diagnose_apply_patch_failure_with_context(text, None, None)
-}
-
-/// Like [`diagnose_apply_patch_failure`], resolving relative patch paths against `workspace_cwd`
-/// and listing sibling files rolled back when a multi-file atomic patch fails.
-#[must_use]
-pub fn diagnose_apply_patch_failure_with_context(
-    text: &str,
-    workspace_cwd: Option<&Path>,
-    patch_arguments: Option<&str>,
-) -> Option<String> {
-    let trimmed = text.trim_start();
-    let after_prefix = trimmed
+pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -> Option<String> {
+    let failure = text
+        .trim_start()
         .strip_prefix("apply_patch verification failed:")?
         .trim_start();
-    let sibling_note = patch_arguments
-        .map(extract_patch_target_paths)
-        .filter(|paths| paths.len() > 1)
-        .map(|paths| {
-            format!(
-                "Atomic multi-file rollback: none of the {} files in this patch were modified ({}).\n",
-                paths.len(),
-                paths.join(", ")
-            )
-        });
-
-    let first_line_only = after_prefix.lines().next()?.trim();
-    if let Some(after_ctx_pfx) = first_line_only.strip_prefix("Failed to find context '")
-        && let Some((ctx_anchor, path_part)) = after_ctx_pfx.rsplit_once("' in ")
-    {
-        let path_str = path_part.trim();
-        return Some(diagnose_missing_context_anchor(
-            ctx_anchor,
-            path_str,
-            workspace_cwd,
-            sibling_note.as_deref(),
-        ));
-    }
-
-    let first_newline = after_prefix.find('\n')?;
-    let header_line = after_prefix.get(..first_newline)?.trim();
-    let body_raw = after_prefix.get(first_newline + 1..)?.trim_end();
-    let body = body_raw
-        .split_once("\n[Hint:")
-        .map_or(body_raw, |(before_hint, _)| before_hint.trim_end());
-    let path_str = header_line
-        .strip_prefix("Failed to find expected lines in ")
-        .and_then(|s| s.strip_suffix(':'))
-        .map(str::trim)?;
-    let expected_lines: Vec<&str> = body.lines().collect();
-    if expected_lines.is_empty() {
-        return None;
-    }
-
-    let mut out = format!(
-        "apply_patch verification failed: Failed to find expected lines in {path_str} (atomic: no files were modified; expected hunk had {} line(s)).\n",
-        expected_lines.len()
-    );
-    if let Some(ref note) = sibling_note {
-        out.push_str(note);
-    }
-
-    if let Some(resolved) = resolve_local_diag_path(path_str, workspace_cwd)
-        && let Some(pinpoint) = pinpoint_local_hunk_mismatch(&resolved, &expected_lines)
-    {
-        out.push_str(&pinpoint);
-    } else if expected_lines.len() > 12 {
-        out.push_str("Expected hunk anchor lines (middle omitted to avoid echoing raw patch):\n");
-        for ln in expected_lines.iter().take(5) {
-            out.push_str("  ");
-            out.push_str(clip_single_diag_line(ln, 200));
-            out.push('\n');
-        }
-        out.push_str(&format!(
-            "  ... ({} expected line(s) omitted) ...\n",
-            expected_lines.len().saturating_sub(10)
-        ));
-        let tail_start = expected_lines.len().saturating_sub(5);
-        for ln in expected_lines.get(tail_start..).unwrap_or(&[]) {
-            out.push_str("  ");
-            out.push_str(clip_single_diag_line(ln, 200));
-            out.push('\n');
-        }
+    let (header, body) = failure.split_once('\n').unwrap_or((failure, ""));
+    let header = header.trim();
+    let mut out = if header.starts_with("Failed to find context '") {
+        format!(
+            "apply_patch verification failed: {} (atomic: no files were modified).\n",
+            header.get(..header.floor_char_boundary(400))?
+        )
     } else {
-        for ln in &expected_lines {
-            out.push_str("  ");
-            out.push_str(clip_single_diag_line(ln, 200));
-            out.push('\n');
+        let path = header
+            .strip_prefix("Failed to find expected lines in ")?
+            .strip_suffix(':')?;
+        let expected = body
+            .split_once("\n[Hint:")
+            .map_or(body, |(expected, _)| expected)
+            .trim_end();
+        let count = expected.lines().count();
+        if count == 0 {
+            return None;
         }
-    }
-
-    out.push_str(
-        "[Hint: Do NOT regenerate a large multi-hunk patch — re-read only the target line range if needed and submit a small surgical `@@` hunk (1-3 exact unchanged context lines) for the mismatched section.]",
-    );
-    Some(out)
-}
-
-fn resolve_local_diag_path(path_str: &str, workspace_cwd: Option<&Path>) -> Option<PathBuf> {
-    let candidate = Path::new(path_str);
-    if candidate.is_absolute() {
-        return Some(candidate.to_path_buf());
-    }
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    if let Some(cwd) = workspace_cwd {
-        let joined = cwd.join(candidate);
-        if joined.is_file() {
-            return Some(joined);
-        }
-    }
-    candidate.is_file().then(|| candidate.to_path_buf())
-}
-
-fn extract_patch_target_paths(arguments: &str) -> Vec<String> {
-    let raw_patch = extract_patch_field(arguments);
-    let mut seen: Vec<String> = Vec::new();
-    for line in raw_patch.lines() {
-        let path = line
-            .strip_prefix("*** Update File: ")
-            .or_else(|| line.strip_prefix("*** Add File: "))
-            .or_else(|| line.strip_prefix("*** Delete File: "))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(p) = path
-            && !seen.iter().any(|existing| existing == p)
-        {
-            seen.push(p.to_owned());
-        }
-    }
-    seen
-}
-
-fn diagnose_missing_context_anchor(
-    ctx_anchor: &str,
-    path_str: &str,
-    workspace_cwd: Option<&Path>,
-    sibling_note: Option<&str>,
-) -> String {
-    let mut out = format!(
-        "apply_patch verification failed: Failed to find context '{ctx_anchor}' in {path_str} (atomic: no files were modified).\n"
-    );
-    if let Some(note) = sibling_note {
-        out.push_str(note);
-    }
-    if let Some(resolved) = resolve_local_diag_path(path_str, workspace_cwd)
-        && let Ok(meta) = std::fs::metadata(&resolved)
-        && meta.is_file()
-        && meta.len() <= MAX_LOCAL_PATCH_DIAG_FILE_BYTES
-        && let Ok(content) = std::fs::read_to_string(&resolved)
-    {
-        let anchor_trimmed = ctx_anchor.trim();
-        let matches: Vec<(usize, &str)> = content
-            .lines()
-            .enumerate()
-            .filter(|(_, ln)| !anchor_trimmed.is_empty() && ln.trim().contains(anchor_trimmed))
-            .take(5)
-            .collect();
-        if let Some(&(_, first_line)) = matches.first() {
-            let line_list = matches
-                .iter()
-                .map(|(idx, _)| (idx + 1).to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "Anchor `{}` exists at file line(s) {line_list} (`{}`), which an earlier hunk in this patch likely already advanced past.\n",
-                clip_single_diag_line(anchor_trimmed, 160),
-                clip_single_diag_line(first_line.trim(), 160),
-            ));
+        let path = path.get(..path.floor_char_boundary(200))?;
+        let mut out = format!(
+            "apply_patch verification failed: Failed to find expected lines in {path} (atomic: no files were modified; expected hunk had {count} line(s)).\n"
+        );
+        let mut append_lines = |lines: &mut dyn Iterator<Item = &str>| {
+            for line in lines {
+                out.push_str("  ");
+                out.push_str(
+                    line.get(..line.floor_char_boundary(200))
+                        .unwrap_or_default(),
+                );
+                out.push('\n');
+            }
+        };
+        if count <= 12 {
+            append_lines(&mut expected.lines());
         } else {
+            append_lines(&mut expected.lines().take(5));
             out.push_str(&format!(
-                "Anchor `{}` does not appear anywhere in `{path_str}`.\n",
-                clip_single_diag_line(anchor_trimmed, 160),
+                "  ... ({} expected line(s) omitted) ...\n",
+                count - 10
             ));
+            for line in expected.lines().skip(count - 5) {
+                out.push_str("  ");
+                out.push_str(
+                    line.get(..line.floor_char_boundary(200))
+                        .unwrap_or_default(),
+                );
+                out.push('\n');
+            }
         }
-    }
-    out.push_str(
-        "[Hint: `apply_patch` scans top-to-bottom monotonically. Use bare `@@` (without repeating an outer or previous function name) plus 1-3 exact unchanged surrounding lines at the target edit site.]",
-    );
-    out
-}
+        out
+    };
 
-fn pinpoint_local_hunk_mismatch(path: &Path, expected: &[&str]) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_LOCAL_PATCH_DIAG_FILE_BYTES {
-        return None;
-    }
-    let content = std::fs::read_to_string(path).ok()?;
-    let file_lines: Vec<&str> = content.lines().collect();
-    if file_lines.is_empty() {
-        return None;
-    }
-
-    let exp_len = expected.len();
-    let mut candidate_starts: Vec<usize> = Vec::new();
-    let sample_steps = [
-        0usize,
-        exp_len / 4,
-        exp_len / 2,
-        (exp_len.saturating_mul(3)) / 4,
-        exp_len.saturating_sub(1),
-    ];
-    let mut anchors: Vec<(usize, &str)> = Vec::new();
-    for &base in &sample_steps {
-        for delta in 0..exp_len.min(8) {
-            let idx = (base + delta).min(exp_len.saturating_sub(1));
-            if let Some(&ln) = expected.get(idx) {
-                let t = ln.trim();
-                if t.len() >= 6 && t != "{" && t != "}" && t != "};" {
-                    if !anchors.iter().any(|(i, _)| *i == idx) {
-                        anchors.push((idx, t));
-                    }
+    if let Some(arguments) = patch_arguments {
+        let patch = extract_patch_field(arguments);
+        let mut targets = Vec::new();
+        for path in patch.lines().filter_map(|line| {
+            ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+                .into_iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .map(str::trim)
+        }) {
+            if !path.is_empty() && !targets.contains(&path) {
+                targets.push(path);
+                if targets.len() == 6 {
                     break;
                 }
             }
         }
-    }
-
-    for &(exp_idx, anchor_trimmed) in &anchors {
-        let mut hits_for_anchor = 0usize;
-        for (f_idx, &f_line) in file_lines.iter().enumerate() {
-            if f_line.trim() == anchor_trimmed {
-                let start = f_idx.saturating_sub(exp_idx);
-                candidate_starts.push(start);
-                hits_for_anchor += 1;
-                if hits_for_anchor >= 24 {
-                    break;
+        if targets.len() > 1 {
+            out.push_str("Atomic multi-file rollback: no patch targets were modified (");
+            for (index, path) in targets.iter().take(5).enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
                 }
+                out.push_str(
+                    path.get(..path.floor_char_boundary(140))
+                        .unwrap_or_default(),
+                );
             }
+            if targets.len() == 6 {
+                out.push_str(", …");
+            }
+            out.push_str(").\n");
         }
     }
-    candidate_starts.sort_unstable();
-    candidate_starts.dedup();
-    if candidate_starts.is_empty() {
-        return None;
-    }
-
-    let mut best: Option<(usize, usize)> = None;
-    for start in candidate_starts {
-        let mut score = 0usize;
-        for (offset, &exp_ln) in expected.iter().enumerate() {
-            let Some(&act_ln) = file_lines.get(start + offset) else {
-                break;
-            };
-            if act_ln == exp_ln {
-                score += 3;
-            } else if !exp_ln.trim().is_empty() && act_ln.trim() == exp_ln.trim() {
-                score += 2;
-            }
-        }
-        if best.is_none_or(|(_, best_score)| score > best_score) {
-            best = Some((start, score));
-        }
-    }
-
-    let (best_start, best_score) = best?;
-    if best_score < 3 {
-        return None;
-    }
-
-    let mut exact_matches = 0usize;
-    let mut first_diff_offset: Option<usize> = None;
-    for (offset, &exp_ln) in expected.iter().enumerate() {
-        match file_lines.get(best_start + offset) {
-            Some(&act_ln) if act_ln == exp_ln => {
-                exact_matches += 1;
-            }
-            _ => {
-                if first_diff_offset.is_none() {
-                    first_diff_offset = Some(offset);
-                }
-            }
-        }
-    }
-    let diff_off = first_diff_offset.unwrap_or(0);
-    let mismatch_file_line_1 = best_start + diff_off + 1;
-    let window_end_1 = (best_start + exp_len).min(file_lines.len());
-    let exp_mismatch = expected.get(diff_off).copied().unwrap_or("<end of hunk>");
-    let act_mismatch = file_lines
-        .get(best_start + diff_off)
-        .copied()
-        .unwrap_or("<EOF>");
-
-    let mut diag = format!(
-        "Closest match in file: lines {}..={window_end_1} ({exact_matches}/{exp_len} exact lines; first mismatch at hunk line {} / file line {mismatch_file_line_1}):\n  expected (in patch): `{}`\n  actual   (on disk) : `{}`\nActual file lines around line {mismatch_file_line_1}:\n",
-        best_start + 1,
-        diff_off + 1,
-        clip_single_diag_line(exp_mismatch, 220),
-        clip_single_diag_line(act_mismatch, 220),
-    );
-    let snippet_start = (best_start + diff_off).saturating_sub(3);
-    let snippet_end = (best_start + diff_off + 4).min(file_lines.len());
-    for (idx, &ln) in file_lines
-        .get(snippet_start..snippet_end)
-        .unwrap_or(&[])
-        .iter()
-        .enumerate()
-    {
-        let line_no = snippet_start + idx + 1;
-        diag.push_str(&format!(
-            "  {line_no:>5} | {}\n",
-            clip_single_diag_line(ln, 220)
-        ));
-    }
-    Some(diag)
+    out.push_str("[Hint: Re-read the target in the caller's workspace and use a small V4A hunk with exact unchanged context. V4A searches from the previous hunk's position.]");
+    Some(out)
 }
 
 /// Script language of a CodeMode call when the arguments or tool kind reveal it.
@@ -868,6 +618,7 @@ impl ToolCallStore {
     /// Clears the durable failure ledger and returns an atomic truncation flush if disk-backed.
     pub fn clear_persisted_failures(&mut self) -> Option<(u64, PendingLedgerFlush)> {
         self.revision = self.revision.saturating_add(1);
+        self.latest_failure_flush = None;
         self.failure_ledger.clear().map(|flush| {
             self.failure_seq = self.failure_seq.saturating_add(1);
             (self.failure_seq, flush)
@@ -1117,7 +868,10 @@ impl ToolCallStore {
         let key = call_key(call_id).to_owned();
         let max_field = self.limits.max_field_bytes;
         let revision = self.revision.saturating_add(1);
-        let Some(entry) = self.entry_mut(&key) else {
+        let Some(pos) = self.by_key.get(&key).and_then(|seq| self.position_of(*seq)) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get_mut(pos) else {
             return false;
         };
         let was_pending = entry.record.status == ToolCallStatus::Pending;
@@ -1173,32 +927,33 @@ impl ToolCallStore {
             entry.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
         }
-        let failure_record_snapshot = matches!(
+        let flush = if matches!(
             status,
             ToolCallStatus::Error | ToolCallStatus::PreflightRejected
-        )
-        .then(|| {
-            (
-                entry.record.call_id.clone(),
-                entry.record.task_id.clone(),
-                entry.record.provider_id.clone(),
-                entry.record.model_id.clone(),
-                entry.record.harness_profile.clone(),
-                entry.record.orchestrator_mode.clone(),
-                entry.record.route,
-                entry.record.wire_tool_name.clone(),
-                entry.record.client_tool_name.clone(),
+        ) {
+            let record = &entry.record;
+            let (signature, flush) = self.failure_ledger.record(ToolFailureInput {
+                recorded_at_unix_ms: now_ms,
+                call_id: &record.call_id,
+                task_id: &record.task_id,
+                provider_id: &record.provider_id,
+                model_id: &record.model_id,
+                harness_profile: &record.harness_profile,
+                orchestrator_mode: record.orchestrator_mode.as_deref(),
+                route: record.route,
+                wire_tool_name: &record.wire_tool_name,
+                client_tool_name: record.client_tool_name.as_deref(),
                 status,
-                error_kind.unwrap_or(ToolCallErrorKind::ToolError),
-                entry.record.v4a_auto_repaired,
-                entry.wire_arguments.clone(),
-                entry.client_arguments.clone(),
-                stored_text.clone(),
-            )
-        });
-        if failure_record_snapshot.is_none() {
+                error_kind: error_kind.unwrap_or(ToolCallErrorKind::ToolError),
+                v4a_auto_repaired: record.v4a_auto_repaired,
+                output_text: &stored_text,
+            });
+            entry.record.error_fingerprint = Some(signature.fingerprint);
+            flush
+        } else {
             entry.record.error_fingerprint = None;
-        }
+            None
+        };
         let mut blocks = Vec::with_capacity(1 + images.len());
         if !stored_text.is_empty() || images.is_empty() {
             blocks.push(ToolOutputBlock::Text {
@@ -1225,67 +980,9 @@ impl ToolCallStore {
         if was_pending {
             self.pending = self.pending.saturating_sub(1);
         }
-        if let Some((
-            rec_call_id,
-            task_id,
-            provider_id,
-            model_id,
-            harness_profile,
-            orchestrator_mode,
-            route,
-            wire_tool_name,
-            client_tool_name,
-            rec_status,
-            rec_kind,
-            v4a_auto_repaired,
-            wire_args,
-            client_args,
-            out_text,
-        )) = failure_record_snapshot
-        {
-            let (sig, flush) = self.failure_ledger.record(ToolFailureInput {
-                recorded_at_unix_ms: now_ms,
-                call_id: &rec_call_id,
-                task_id: &task_id,
-                provider_id: &provider_id,
-                model_id: &model_id,
-                harness_profile: &harness_profile,
-                orchestrator_mode: orchestrator_mode.as_deref(),
-                route,
-                wire_tool_name: &wire_tool_name,
-                client_tool_name: client_tool_name.as_deref(),
-                status: rec_status,
-                error_kind: rec_kind,
-                v4a_auto_repaired,
-                wire_arguments: &wire_args,
-                client_arguments: client_args.as_deref(),
-                output_text: &out_text,
-            });
-            if let Some(updated_entry) = self.entry_mut(&key) {
-                let old_fp_len = updated_entry
-                    .record
-                    .error_fingerprint
-                    .as_deref()
-                    .map_or(0, str::len);
-                updated_entry.record.error_fingerprint = Some(sig.fingerprint.clone());
-                updated_entry.retained_bytes = updated_entry
-                    .retained_bytes
-                    .saturating_sub(old_fp_len)
-                    .saturating_add(sig.fingerprint.len());
-                self.stored_bytes = self
-                    .stored_bytes
-                    .saturating_sub(old_fp_len)
-                    .saturating_add(sig.fingerprint.len());
-            }
-            if let Some(next_flush) = flush {
-                self.failure_seq = self.failure_seq.saturating_add(1);
-                let effective_flush = if self.latest_failure_flush.is_some() {
-                    self.failure_ledger.snapshot_flush().unwrap_or(next_flush)
-                } else {
-                    next_flush
-                };
-                self.latest_failure_flush = Some((self.failure_seq, effective_flush));
-            }
+        if let Some(flush) = flush {
+            self.failure_seq = self.failure_seq.saturating_add(1);
+            self.latest_failure_flush = Some((self.failure_seq, flush));
         }
         self.evict_over_budget();
         true

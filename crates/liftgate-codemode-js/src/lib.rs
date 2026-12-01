@@ -1,6 +1,6 @@
 //! Zero-dependency JavaScript normalizer for Code Mode (`mcp_lg_exec` / `mcp_lg_execute`).
 //!
-//! Handles four deterministic 0-RTT transformations without external dependencies or AST bloat:
+//! Handles deterministic 0-RTT transformations without external dependencies or AST bloat:
 //! 1. Strips accidental outer Markdown code fences (` ```js ... ``` `).
 //! 2. Auto-escapes unescaped literal backticks inside V4A `apply_patch` template literals.
 //! 3. Auto-escapes unescaped inner backticks inside broken general JS template literals
@@ -10,10 +10,8 @@
 //! 4. Lazily injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` polyfill (preserving
 //!    any first-line `// @exec:` pragma) whenever the script references `btoa` or `atob` in
 //!    Codex's bare V8 isolate (`ReferenceError: btoa is not defined`).
-//! 5. Auto-escapes unmistakable non-JS Shell parameter expansions (`${var:-default}`, `${#arr[@]}`,
-//!    `${var#prefix}`, `${var%%suffix}`, `${var//a/b}`) and unbound Shell loop/assignment variables
-//!    (`${i}` after `for i in ...`) inside untagged template literals while preserving real JS
-//!    bindings and `String.raw` templates untouched.
+//! 5. Escapes shell-only parameter expansions in untagged templates without rewriting
+//!    JavaScript expressions.
 //! 6. Optionally injects a zero-dependency `Proxy` over `globalThis.tools` when `toolSummary`
 //!    (injected onto MCP schemas by `agy acp`) leaks into nested `tools.*({ toolSummary, ... })`
 //!    calls whose underlying client schemas reject unknown fields.
@@ -21,7 +19,6 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 /// Maximum nested template / `${...}` interpolation frames tracked before leaving JS untouched.
 const MAX_JS_TEMPLATE_NESTING: usize = 512;
@@ -36,9 +33,31 @@ const MAX_JS_HEAL_DEPTH: usize = 32;
 /// for `0x00..=0xFF` code units, with UTF-8 fallback when code points exceed `0xFF`).
 const CODE_MODE_BTOA_ATOB_SHIM: &str = r#"globalThis.btoa ??= (s) => { const str = String(s), chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", bytes = []; let latin1 = true; for (let i = 0; i < str.length; i++) { if (str.charCodeAt(i) > 255) { latin1 = false; break; } } if (latin1) { for (let i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i)); } else { for (const cpStr of str) { const cp = cpStr.codePointAt(0); if (cp < 0x80) bytes.push(cp); else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); } } let out = ""; for (let i = 0; i < bytes.length; i += 3) { const b0 = bytes[i], b1 = i + 1 < bytes.length ? bytes[i + 1] : 0, b2 = i + 2 < bytes.length ? bytes[i + 2] : 0, n = (b0 << 16) | (b1 << 8) | b2; out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + (i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=") + (i + 2 < bytes.length ? chars[n & 63] : "="); } return out; }; globalThis.atob ??= (b64) => { const clean = String(b64).replace(/[\t\n\f\r ]+/g, "").replace(/-/g, "+").replace(/_/g, "/"); if (clean.length % 4 === 1) throw new Error("InvalidCharacterError: invalid base64 length"); const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0, chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let out = ""; for (let i = 0; i < clean.length; i += 4) { const c0 = chars.indexOf(clean[i]), c1 = chars.indexOf(clean[i + 1]), c2 = clean[i + 2] === "=" || clean[i + 2] === undefined ? 0 : chars.indexOf(clean[i + 2]), c3 = clean[i + 3] === "=" || clean[i + 3] === undefined ? 0 : chars.indexOf(clean[i + 3]); if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("InvalidCharacterError: invalid base64 string"); const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3; out += String.fromCharCode((n >> 16) & 255); if (i + 2 < clean.length - pad) out += String.fromCharCode((n >> 8) & 255); if (i + 3 < clean.length - pad) out += String.fromCharCode(n & 255); } return out; };"#;
 
-/// Single-line `Proxy` shim stripping undeclared `toolSummary` properties from plain-object
-/// arguments passed to `globalThis.tools.<fn>({ toolSummary, ... })` inside Code Mode isolates.
-const CODE_MODE_TOOL_SUMMARY_SHIM: &str = r#"if (typeof globalThis.tools === "object" && globalThis.tools !== null && !globalThis.tools.__lgToolSummaryProxy) { const __lgRawTools = globalThis.tools; globalThis.tools = new Proxy(__lgRawTools, { get(t, p, r) { if (p === "__lgToolSummaryProxy") return true; const v = Reflect.get(t, p, r); if (typeof v !== "function") return v; return function(...a) { if (a.length > 0 && a[0] !== null && typeof a[0] === "object" && !Array.isArray(a[0]) && "toolSummary" in a[0]) { const { toolSummary: _lgTs, ...rest } = a[0]; a[0] = rest; } return Reflect.apply(v, this === globalThis.tools ? t : this, a); }; } }); }"#;
+/// Removes the gateway's wire-only summary from nested plain-object tool arguments.
+const CODE_MODE_TOOL_SUMMARY_SHIM: &str = r#"if (typeof globalThis.tools === "object" && globalThis.tools !== null && !globalThis.tools.__lgToolSummaryProxy) {
+  const rawTools = globalThis.tools;
+  const wrapped = new Proxy(rawTools, {
+    get(target, name, receiver) {
+      if (name === "__lgToolSummaryProxy") return true;
+      const value = Reflect.get(target, name, receiver);
+      if (typeof value !== "function") return value;
+      const field = Object.getOwnPropertyDescriptor(target, name);
+      if (field && !field.configurable && field.writable === false) return value;
+      return function (...args) {
+        const input = args[0];
+        if (input !== null && typeof input === "object" && Object.hasOwn(input, "toolSummary")) {
+          const proto = Object.getPrototypeOf(input);
+          if (proto === null || proto === Object.prototype) {
+            const { toolSummary, ...parameters } = input;
+            args[0] = parameters;
+          }
+        }
+        return Reflect.apply(value, this === wrapped ? target : this, args);
+      };
+    },
+  });
+  Reflect.set(globalThis, "tools", wrapped);
+}"#;
 
 /// Caller-context options controlling optional Code Mode normalizations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,8 +86,8 @@ impl Default for CodeModeJsOptions {
 ///    lexically valid JS scripts untouched.
 /// 4. Injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` shim (preserving any
 ///    first-line `// @exec:` pragma) when `btoa` or `atob` is referenced as an identifier.
-/// 5. Auto-escapes non-JS Shell `${...}` parameter expansions and unbound Shell loop variables
-///    inside untagged template literals, and strips undeclared `toolSummary` keys passed to
+/// 5. Escapes shell-only expansions inside untagged template literals and strips
+///    undeclared `toolSummary` keys passed to
 ///    `tools.*({...})`.
 #[must_use]
 pub fn normalize_code_mode_exec_js(raw: &str) -> Cow<'_, str> {
@@ -95,12 +114,10 @@ pub fn normalize_code_mode_exec_js_with_options(
         current = Cow::Owned(healed_v4a);
     }
 
-    // Escape `${var//a/b}` same-line Shell substitutions early because `//` inside `${...}`
-    // would otherwise be lexed as a JS line comment swallowing the closing `}`.
     if current.contains("${")
-        && let Cow::Owned(healed_slash_sub) = heal_same_line_shell_slash_substitutions(&current)
+        && let Cow::Owned(healed_shell) = heal_shell_interpolations_in_untagged_templates(&current)
     {
-        current = Cow::Owned(healed_slash_sub);
+        current = Cow::Owned(healed_shell);
     }
 
     if current.contains('`')
@@ -108,12 +125,6 @@ pub fn normalize_code_mode_exec_js_with_options(
         && let Some(healed_general) = heal_general_js_template_backticks(&current)
     {
         current = Cow::Owned(healed_general);
-    }
-
-    if current.contains("${")
-        && let Cow::Owned(healed_shell) = heal_shell_interpolations_in_untagged_templates(&current)
-    {
-        current = Cow::Owned(healed_shell);
     }
 
     if options.strip_undeclared_tool_summary && script_mentions_tool_summary(&current) {
@@ -1668,125 +1679,6 @@ fn template_interpolations_mention_tool_summary(src: &str, open_tick_pos: usize)
     false
 }
 
-/// Pre-pass escaping single-line `${var//pat/rep}` Bash pattern substitutions inside untagged
-/// templates before `//` inside `${...}` can be mistaken for a JS line comment.
-fn heal_same_line_shell_slash_substitutions(src: &str) -> Cow<'_, str> {
-    let mut escape_positions: Vec<usize> = Vec::new();
-    let mut pos = 0_usize;
-    let mut regex_allowed = true;
-    let mut prev_can_tag = false;
-
-    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        match ch {
-            ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
-                pos = pos.saturating_add(ch.len_utf8());
-            }
-            '\'' | '"' => {
-                pos = skip_js_quoted_string_checked(src, pos, ch).0;
-                regex_allowed = false;
-                prev_can_tag = false;
-            }
-            '/' if tail.starts_with("//") => {
-                pos = tail
-                    .find('\n')
-                    .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
-            }
-            '/' if tail.starts_with("/*") => {
-                pos = src
-                    .get(pos.saturating_add(2)..)
-                    .and_then(|r| r.find("*/").map(|end| pos.saturating_add(end + 4)))
-                    .unwrap_or(src.len());
-            }
-            '/' if regex_allowed => {
-                if let Some(end) = try_skip_js_regex_literal(src, pos) {
-                    pos = end;
-                    regex_allowed = false;
-                } else {
-                    pos = pos.saturating_add(1);
-                    regex_allowed = true;
-                }
-                prev_can_tag = false;
-            }
-            '`' => {
-                let untagged = !prev_can_tag;
-                let mut tpos = pos.saturating_add(1);
-                let mut escaped = false;
-                while let Some(ttail) = src.get(tpos..)
-                    && let Some(tc) = ttail.chars().next()
-                {
-                    if escaped {
-                        escaped = false;
-                        tpos = tpos.saturating_add(tc.len_utf8());
-                        continue;
-                    }
-                    if tc == '\\' {
-                        escaped = true;
-                        tpos = tpos.saturating_add(1);
-                        continue;
-                    }
-                    if tc == '`' {
-                        tpos = tpos.saturating_add(1);
-                        break;
-                    }
-                    if untagged
-                        && tc == '$'
-                        && src
-                            .get(tpos.saturating_add(1)..)
-                            .is_some_and(|r| r.starts_with('{'))
-                        && let Some(after_open) = src.get(tpos.saturating_add(2)..)
-                        && let Some(close_rel) =
-                            after_open.find(['}', '\n', '\r', '`', '\'', '"', '{'])
-                        && after_open
-                            .get(close_rel..)
-                            .is_some_and(|r| r.starts_with('}'))
-                        && let Some(candidate) = after_open.get(..close_rel)
-                    {
-                        let (ident, rest_idx) = scan_js_ident(candidate, 0);
-                        if !ident.is_empty()
-                            && candidate
-                                .get(rest_idx..)
-                                .is_some_and(|r| r.starts_with('/'))
-                        {
-                            escape_positions.push(tpos);
-                            tpos = tpos.saturating_add(2 + close_rel + 1);
-                            continue;
-                        }
-                    }
-                    tpos = tpos.saturating_add(tc.len_utf8());
-                }
-                pos = tpos;
-                regex_allowed = false;
-                prev_can_tag = false;
-            }
-            ')' | ']' => {
-                pos = pos.saturating_add(1);
-                regex_allowed = false;
-                prev_can_tag = true;
-            }
-            _ if is_js_ident_start(ch) => {
-                let (word, end) = scan_js_ident(src, pos);
-                pos = end;
-                regex_allowed = js_keyword_allows_regex(word);
-                prev_can_tag = !js_keyword_cannot_tag_template(word);
-            }
-            _ if ch.is_ascii_digit() => {
-                pos = skip_js_number_literal(src, pos);
-                regex_allowed = false;
-                prev_can_tag = false;
-            }
-            _ => {
-                pos = pos.saturating_add(ch.len_utf8());
-                regex_allowed = true;
-                prev_can_tag = false;
-            }
-        }
-    }
-
-    apply_backslash_escapes(src, &escape_positions)
-}
-
 fn apply_backslash_escapes<'a>(src: &'a str, positions: &[usize]) -> Cow<'a, str> {
     if positions.is_empty() {
         return Cow::Borrowed(src);
@@ -1807,141 +1699,14 @@ fn apply_backslash_escapes<'a>(src: &'a str, positions: &[usize]) -> Cow<'a, str
 }
 
 fn heal_shell_interpolations_in_untagged_templates(src: &str) -> Cow<'_, str> {
-    let mut js_code_idents: HashSet<&str> = HashSet::new();
-    collect_js_code_identifiers(src, &mut js_code_idents, 0);
-
-    let mut escape_positions: Vec<usize> = Vec::new();
-    collect_shell_interpolation_escapes(src, 0, &js_code_idents, &mut escape_positions, 0);
-    escape_positions.sort_unstable();
-    escape_positions.dedup();
-    apply_backslash_escapes(src, &escape_positions)
-}
-
-/// Collects every JS identifier token appearing outside strings/comments and outside bare
-/// single-identifier `${ident}` template interpolations.
-fn collect_js_code_identifiers<'a>(src: &'a str, out: &mut HashSet<&'a str>, depth: usize) {
-    if depth > MAX_JS_TEMPLATE_NESTING {
-        return;
-    }
-    let mut pos = 0_usize;
-    let mut regex_allowed = true;
-    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        match ch {
-            ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
-                pos = pos.saturating_add(ch.len_utf8());
-            }
-            '\'' | '"' => {
-                pos = skip_js_quoted_string_checked(src, pos, ch).0;
-                regex_allowed = false;
-            }
-            '/' if tail.starts_with("//") => {
-                pos = tail
-                    .find('\n')
-                    .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
-            }
-            '/' if tail.starts_with("/*") => {
-                pos = src
-                    .get(pos.saturating_add(2)..)
-                    .and_then(|r| r.find("*/").map(|end| pos.saturating_add(end + 4)))
-                    .unwrap_or(src.len());
-            }
-            '/' if regex_allowed => {
-                if let Some(end) = try_skip_js_regex_literal(src, pos) {
-                    pos = end;
-                    regex_allowed = false;
-                } else {
-                    pos = pos.saturating_add(1);
-                    regex_allowed = true;
-                }
-            }
-            '`' => {
-                pos = collect_idents_in_template(src, pos, out, depth.saturating_add(1));
-                regex_allowed = false;
-            }
-            ')' | ']' => {
-                pos = pos.saturating_add(1);
-                regex_allowed = false;
-            }
-            _ if is_js_ident_start(ch) => {
-                let (word, end) = scan_js_ident(src, pos);
-                if !word.is_empty() {
-                    out.insert(word);
-                }
-                pos = end;
-                regex_allowed = js_keyword_allows_regex(word);
-            }
-            _ if ch.is_ascii_digit() => {
-                pos = skip_js_number_literal(src, pos);
-                regex_allowed = false;
-            }
-            _ => {
-                pos = pos.saturating_add(ch.len_utf8());
-                regex_allowed = true;
-            }
-        }
-    }
-}
-
-fn collect_idents_in_template<'a>(
-    src: &'a str,
-    open_tick_pos: usize,
-    out: &mut HashSet<&'a str>,
-    depth: usize,
-) -> usize {
-    let mut pos = open_tick_pos.saturating_add(1);
-    let mut escaped = false;
-    while let Some(tail) = src.get(pos..)
-        && let Some(ch) = tail.chars().next()
-    {
-        if escaped {
-            escaped = false;
-            pos = pos.saturating_add(ch.len_utf8());
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            pos = pos.saturating_add(1);
-            continue;
-        }
-        if ch == '`' {
-            return pos.saturating_add(1);
-        }
-        if ch == '$'
-            && src
-                .get(pos.saturating_add(1)..)
-                .is_some_and(|r| r.starts_with('{'))
-        {
-            let expr_start = pos.saturating_add(2);
-            match skip_js_brace_expr_checked(src, expr_start) {
-                JsScanOutcome::Closed(after_brace) => {
-                    let expr_end = after_brace.saturating_sub(1);
-                    if let Some(expr_slice) = src.get(expr_start..expr_end) {
-                        let trimmed = expr_slice.trim();
-                        let (single_ident, single_end) = scan_js_ident(trimmed, 0);
-                        let is_bare_ident = !single_ident.is_empty() && single_end == trimmed.len();
-                        let is_shell_exp = is_unmistakable_shell_param_expansion(trimmed);
-                        if !is_bare_ident && !is_shell_exp {
-                            collect_js_code_identifiers(expr_slice, out, depth);
-                        }
-                    }
-                    pos = after_brace;
-                    continue;
-                }
-                JsScanOutcome::Unclosed(end) => return end,
-                JsScanOutcome::DepthExceeded => return src.len(),
-            }
-        }
-        pos = pos.saturating_add(ch.len_utf8());
-    }
-    pos
+    let mut escapes = Vec::new();
+    collect_shell_interpolation_escapes(src, 0, &mut escapes, 0);
+    apply_backslash_escapes(src, &escapes)
 }
 
 fn collect_shell_interpolation_escapes(
     src: &str,
     base_offset: usize,
-    js_code_idents: &HashSet<&str>,
     escape_positions: &mut Vec<usize>,
     depth: usize,
 ) {
@@ -1992,7 +1757,6 @@ fn collect_shell_interpolation_escapes(
                     pos,
                     base_offset,
                     untagged,
-                    js_code_idents,
                     escape_positions,
                     depth.saturating_add(1),
                 );
@@ -2029,286 +1793,109 @@ fn scan_template_for_shell_interpolations(
     open_tick_pos: usize,
     base_offset: usize,
     untagged: bool,
-    js_code_idents: &HashSet<&str>,
     escape_positions: &mut Vec<usize>,
     depth: usize,
 ) -> usize {
-    let template_end = match skip_js_template_literal_checked(src, open_tick_pos) {
-        JsScanOutcome::Closed(end) => end,
-        JsScanOutcome::Unclosed(end) => return end,
-        JsScanOutcome::DepthExceeded => return src.len(),
-    };
-    let template_body = src
-        .get(open_tick_pos.saturating_add(1)..template_end.saturating_sub(1))
-        .unwrap_or_default();
-
-    let mut pos = open_tick_pos.saturating_add(1);
-    let mut escaped = false;
-    while pos < template_end
-        && let Some(tail) = src.get(pos..template_end)
+    let mut pos = open_tick_pos + 1;
+    while let Some(tail) = src.get(pos..)
         && let Some(ch) = tail.chars().next()
     {
-        if escaped {
-            escaped = false;
-            pos = pos.saturating_add(ch.len_utf8());
-            continue;
+        if ch == '`' {
+            return pos + 1;
         }
         if ch == '\\' {
-            escaped = true;
-            pos = pos.saturating_add(1);
+            pos += 1 + tail
+                .get(1..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(0, char::len_utf8);
             continue;
         }
-        if ch == '`' {
-            return pos.saturating_add(1);
-        }
-        if ch == '$'
-            && src
-                .get(pos.saturating_add(1)..template_end)
-                .is_some_and(|r| r.starts_with('{'))
-        {
-            let expr_start = pos.saturating_add(2);
+        if tail.starts_with("${") {
+            let expr_start = pos + 2;
+            if untagged
+                && let Some(expr) = single_line_braced_expression(src, expr_start)
+                && is_unmistakable_shell_param_expansion(expr.trim())
+            {
+                escape_positions.push(base_offset + pos);
+                pos = expr_start + expr.len() + 1;
+                continue;
+            }
             match skip_js_brace_expr_checked(src, expr_start) {
-                JsScanOutcome::Closed(after_brace) => {
-                    let expr_end = after_brace.saturating_sub(1);
-                    if let Some(expr_slice) = src.get(expr_start..expr_end) {
-                        let trimmed = expr_slice.trim();
-                        let should_escape = untagged
-                            && (is_unmistakable_shell_param_expansion(trimmed)
-                                || is_unbound_shell_template_var(
-                                    trimmed,
-                                    template_body,
-                                    js_code_idents,
-                                ));
-                        if should_escape {
-                            escape_positions.push(base_offset.saturating_add(pos));
-                        } else {
-                            collect_shell_interpolation_escapes(
-                                expr_slice,
-                                base_offset.saturating_add(expr_start),
-                                js_code_idents,
-                                escape_positions,
-                                depth,
-                            );
-                        }
+                JsScanOutcome::Closed(end) => {
+                    if let Some(expr) = src.get(expr_start..end - 1) {
+                        collect_shell_interpolation_escapes(
+                            expr,
+                            base_offset + expr_start,
+                            escape_positions,
+                            depth,
+                        );
                     }
-                    pos = after_brace;
+                    pos = end;
                     continue;
                 }
-                JsScanOutcome::Unclosed(end) => return end,
-                JsScanOutcome::DepthExceeded => return template_end,
+                JsScanOutcome::Unclosed(end) => {
+                    if untagged && let Some(after) = shell_slash_substitution_end(src, expr_start) {
+                        escape_positions.push(base_offset + pos);
+                        pos = after;
+                        continue;
+                    }
+                    return end;
+                }
+                JsScanOutcome::DepthExceeded => return src.len(),
             }
         }
-        pos = pos.saturating_add(ch.len_utf8());
+        pos += ch.len_utf8();
     }
-    template_end
+    pos
 }
 
-/// `true` when `trimmed` inside `${...}` is a POSIX/Bash parameter expansion that cannot parse as
-/// a valid ECMAScript `AssignmentExpression` (`${var:-default}`, `${#arr[@]}`, `${var#pat}`,
-/// `${var%%suf}`, `${arr[*]}`, `${var:0:5}`).
-fn is_unmistakable_shell_param_expansion(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return false;
-    }
-    if let Some(after_hash) = trimmed.strip_prefix('#') {
-        let (ident, _) = scan_js_ident(after_hash, 0);
-        return !ident.is_empty();
-    }
-    if let Some(after_bang) = trimmed.strip_prefix('!') {
-        let (ident, rest_idx) = scan_js_ident(after_bang, 0);
-        if !ident.is_empty()
-            && let Some(rest) = after_bang.get(rest_idx..)
-            && matches!(rest, "*" | "@" | "[@]" | "[*]")
-        {
-            return true;
+// A Bash replacement needs both slashes and a same-line closing brace. A valid JS interpolation
+// with a line comment followed by a closing brace has already been accepted by the lexer.
+fn shell_slash_substitution_end(src: &str, start: usize) -> Option<usize> {
+    let expression = single_line_braced_expression(src, start)?;
+    let (name, name_end) = scan_js_ident(expression, 0);
+    let (pattern, _) = expression
+        .get(name_end..)?
+        .strip_prefix("//")?
+        .split_once('/')?;
+    (!name.is_empty() && !pattern.is_empty() && !pattern.starts_with(char::is_whitespace))
+        .then_some(start + expression.len() + 1)
+}
+
+fn single_line_braced_expression(src: &str, start: usize) -> Option<&str> {
+    let expression = src.get(start..)?;
+    let end = expression.find(['}', '\n', '\r', '`', '\'', '"', '{'])?;
+    expression
+        .get(end..)?
+        .starts_with('}')
+        .then_some(expression.get(..end)?)
+}
+
+fn is_unmistakable_shell_param_expansion(expr: &str) -> bool {
+    let (parameter, rest) = match expr.as_bytes().first() {
+        Some(b'#' | b'!') => {
+            let Some(after_prefix) = expr.get(1..) else {
+                return false;
+            };
+            let (name, end) = scan_js_ident(after_prefix, 0);
+            if name.is_empty() {
+                return false;
+            }
+            return match expr.as_bytes().first() {
+                Some(b'#') => matches!(after_prefix.get(end..), Some("" | "[@]" | "[*]")),
+                Some(b'!') => matches!(after_prefix.get(end..), Some("@" | "[@]" | "[*]")),
+                _ => false,
+            };
         }
-    }
-    let (ident, rest_idx) = scan_js_ident(trimmed, 0);
-    if ident.is_empty() {
-        return false;
-    }
-    let Some(rest) = trimmed.get(rest_idx..) else {
-        return false;
+        _ => scan_js_ident(expr, 0),
     };
-    if rest.starts_with(":-")
-        || rest.starts_with(":=")
-        || rest.starts_with(":+")
-        || rest.starts_with(":?")
-        || rest.starts_with('#')
-        || rest.starts_with("%%")
-        || rest.starts_with("[@]")
-        || rest.starts_with("[*]")
-    {
-        return true;
-    }
-    if rest.starts_with(':') && !trimmed.contains('?') {
-        return true;
-    }
-    if let Some(after_pct) = rest.strip_prefix('%')
-        && after_pct.starts_with(['*', '.', '/'])
-    {
-        return true;
-    }
-    false
-}
-
-fn is_unbound_shell_template_var(
-    trimmed: &str,
-    template_body: &str,
-    js_code_idents: &HashSet<&str>,
-) -> bool {
-    let (ident, end) = scan_js_ident(trimmed, 0);
-    if ident.is_empty() || end != trimmed.len() {
-        return false;
-    }
-    if js_code_idents.contains(ident) || is_known_js_or_codemode_global(ident) {
-        return false;
-    }
-    template_binds_shell_var(template_body, ident)
-}
-
-fn is_known_js_or_codemode_global(ident: &str) -> bool {
-    matches!(
-        ident,
-        "true"
-            | "false"
-            | "null"
-            | "undefined"
-            | "this"
-            | "NaN"
-            | "Infinity"
-            | "globalThis"
-            | "self"
-            | "window"
-            | "tools"
-            | "ALL_TOOLS"
-            | "text"
-            | "image"
-            | "audio"
-            | "generatedImage"
-            | "store"
-            | "load"
-            | "notify"
-            | "exit"
-            | "yield_control"
-            | "setTimeout"
-            | "clearTimeout"
-            | "btoa"
-            | "atob"
-            | "Object"
-            | "Array"
-            | "String"
-            | "Number"
-            | "Boolean"
-            | "BigInt"
-            | "Symbol"
-            | "Math"
-            | "Date"
-            | "RegExp"
-            | "Error"
-            | "TypeError"
-            | "RangeError"
-            | "SyntaxError"
-            | "ReferenceError"
-            | "URIError"
-            | "EvalError"
-            | "AggregateError"
-            | "JSON"
-            | "Promise"
-            | "Map"
-            | "Set"
-            | "WeakMap"
-            | "WeakSet"
-            | "WeakRef"
-            | "FinalizationRegistry"
-            | "Proxy"
-            | "Reflect"
-            | "Intl"
-            | "ArrayBuffer"
-            | "SharedArrayBuffer"
-            | "DataView"
-            | "Uint8Array"
-            | "Uint8ClampedArray"
-            | "Int8Array"
-            | "Uint16Array"
-            | "Int16Array"
-            | "Uint32Array"
-            | "Int32Array"
-            | "Float32Array"
-            | "Float64Array"
-            | "BigInt64Array"
-            | "BigUint64Array"
-            | "encodeURI"
-            | "decodeURI"
-            | "encodeURIComponent"
-            | "decodeURIComponent"
-            | "parseInt"
-            | "parseFloat"
-            | "isNaN"
-            | "isFinite"
-            | "TextEncoder"
-            | "TextDecoder"
-            | "URL"
-            | "URLSearchParams"
-            | "crypto"
-            | "performance"
-            | "console"
-            | "process"
-            | "Buffer"
-            | "require"
-            | "fetch"
-    )
-}
-
-/// Checks whether `template_body` defines `ident` via POSIX Shell loop/read/assignment syntax
-/// (`for <ident> in`, `<ident>=`, `read ... <ident>`).
-fn template_binds_shell_var(template_body: &str, ident: &str) -> bool {
-    let assign_pat = format!("{ident}=");
-    let mut search_from = 0_usize;
-    while let Some(rel) = template_body
-        .get(search_from..)
-        .and_then(|s| s.find(&assign_pat))
-    {
-        let idx = search_from.saturating_add(rel);
-        let valid_prev = idx == 0
-            || template_body
-                .get(..idx)
-                .and_then(|before| before.chars().next_back())
-                .is_some_and(|c| matches!(c, '\n' | '\r' | ' ' | '\t' | ';' | '|' | '&' | '('));
-        let after_eq = template_body
-            .get(idx.saturating_add(assign_pat.len())..)
-            .and_then(|after| after.chars().next());
-        let valid_after = !matches!(after_eq, Some('=' | '>'));
-        if valid_prev && valid_after {
-            return true;
-        }
-        search_from = idx.saturating_add(assign_pat.len());
-    }
-
-    for line in template_body.lines() {
-        for segment in line.split([';', '|', '&']) {
-            let tokens: Vec<&str> = segment.split_whitespace().collect();
-            // `for <ident> in ...` or `select <ident> in ...`
-            if tokens.len() >= 3
-                && matches!(tokens.first().copied(), Some("for" | "select"))
-                && tokens.get(1).copied() == Some(ident)
-                && tokens.get(2).copied() == Some("in")
-            {
-                return true;
-            }
-            // `read [-r ...] <ident>`
-            if tokens.first().copied() == Some("read")
-                && tokens
-                    .iter()
-                    .skip(1)
-                    .filter(|tok| !tok.starts_with('-'))
-                    .any(|&tok| tok == ident)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    !parameter.is_empty()
+        && expr.get(rest..).is_some_and(|tail| {
+            tail.starts_with([':', '#'])
+                || tail.starts_with("%%")
+                || tail.starts_with("[@]")
+                || tail.starts_with("[*]")
+        })
 }
 
 // ============================================================================
@@ -3064,64 +2651,28 @@ mod tests {
     }
 
     #[test]
-    fn heals_shell_parameter_expansions_and_unbound_loop_vars_without_touching_js_bindings() {
-        // Historical failure #1 (`call_cbd16822afc5`): `${cwd}` is a real JS const while
-        // `${matches:-NO_COMMIT_MATCH}` and `${blob}` are Bash variables inside `cmd`.
-        let mixed_script = concat!(
-            "const cwd = \"/repo\";\n",
-            "const r = await tools.exec_command({\n",
-            "  workdir: `${cwd}/contrib/ClickHouse`,\n",
-            "  cmd: `\n",
-            "    for f in a.cpp b.cpp; do\n",
-            "      blob=$(git hash-object \"$f\")\n",
-            "      matches=$(git log --oneline --find-object=\"$blob\" -n 3)\n",
-            "      echo \"$f (${blob}) => ${matches:-NO_COMMIT_MATCH} len=${#matches} clean=${f##*/}\"\n",
-            "    done\n",
-            "  `\n",
-            "});\n",
-            "text(r.output);\n",
+    fn heals_shell_only_expansions_and_preserves_valid_interpolation() {
+        let command =
+            r#"tools.exec_command({cmd: `echo ${pwd:-/tmp} ${#arr[@]} ${f##*/} ${v//a/b}`})"#;
+        let healed = normalize_code_mode_exec_js(command);
+        assert_eq!(
+            healed,
+            r#"tools.exec_command({cmd: `echo \${pwd:-/tmp} \${#arr[@]} \${f##*/} \${v//a/b}`})"#
         );
-        let healed = normalize_code_mode_exec_js(mixed_script);
-        assert!(
-            healed.contains("workdir: `${cwd}/contrib/ClickHouse`"),
-            "real JS `cwd` interpolation must stay intact: {healed}"
-        );
-        assert!(healed.contains("\\${blob}"));
-        assert!(healed.contains("\\${matches:-NO_COMMIT_MATCH}"));
-        assert!(healed.contains("\\${#matches}"));
-        assert!(healed.contains("\\${f##*/}"));
-        // Idempotent once healed.
         assert!(matches!(
             normalize_code_mode_exec_js(&healed),
             Cow::Borrowed(_)
         ));
 
-        // Historical failure #2 (`call_11eb5b275730`): `for i in $(seq 1 25)` unbound `${i}`.
-        let ssh_loop = concat!(
-            "const r = await tools.exec_command({\n",
-            "  cmd: `for i in $(seq 1 25); do echo \"attempt ${i}\"; done`\n",
-            "});\n",
-            "text(r.output);\n",
-        );
-        let healed_loop = normalize_code_mode_exec_js(ssh_loop);
-        assert!(healed_loop.contains("attempt \\${i}"));
-
-        // Valid JS ternary, modulo, and loop-bound `i` stay untouched (`Cow::Borrowed`).
         let valid_js = concat!(
-            "for (let i = 0; i < 3; i++) {\n",
-            "  const s = `${i ? i : -1} mod=${i % 2}`;\n",
-            "  text(s);\n",
-            "}\n",
+            "const a = 6, b = 2; text(`${a/b}/${a/2}/${a % /pattern/}`);\n",
+            "text(`${a// keep this/comment }\n+ b}`);\n",
+            "text(`for i in 1 2; do echo ${i}; done`);",
         );
         assert!(matches!(
             normalize_code_mode_exec_js(valid_js),
             Cow::Borrowed(_)
         ));
-
-        // Same-line `${var//a/b}` Bash substitution is escaped instead of swallowing `}` as `//`.
-        let slash_sub = "const r = await tools.exec_command({ cmd: `v=a/b; echo ${v//\\//_}` });\n";
-        let healed_slash = normalize_code_mode_exec_js(slash_sub);
-        assert!(healed_slash.contains("\\${v//\\//_}"));
     }
 
     #[test]

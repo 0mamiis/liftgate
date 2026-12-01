@@ -2178,7 +2178,7 @@ fn codex_exec_strips_undeclared_tool_summary_and_heals_shell_interpolations() {
         } => {
             assert!(is_custom);
             assert!(arguments.contains("__lgToolSummaryProxy"));
-            assert!(arguments.contains("\\${i} \\${v:-0}"));
+            assert!(arguments.contains("${i} \\${v:-0}"));
         }
         other => panic!("expected ForwardToClient, got {other:?}"),
     }

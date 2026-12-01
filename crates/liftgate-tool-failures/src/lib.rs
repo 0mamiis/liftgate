@@ -4,8 +4,8 @@
 //! Decouples long-lived tool-failure observability from both the volatile in-memory
 //! `ToolCallStore` (which resets on daemon restarts) and full-context captures (which retain
 //! multi-megabyte conversation histories under a tight record cap). Every non-`ok` tool call is
-//! classified, fingerprinted with paths/ids/line numbers masked, scrubbed of secret-shaped tokens,
-//! and persisted to an owner-only (`0600`) bounded JSONL ledger compacted atomically on overflow.
+//! classified and summarized in an owner-only (`0600`) bounded JSONL ledger. Raw arguments and
+//! command output stay in the existing capture paths.
 
 #![forbid(unsafe_code)]
 
@@ -13,10 +13,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use liftgate_types::{
-    session_key::{scrub_terminal_control_noise, strip_billing_noise},
-    telemetry::{ToolCallErrorKind, ToolCallRoute, ToolCallStatus, ToolFailurePattern},
+use liftgate_types::telemetry::{
+    ToolCallErrorKind, ToolCallRoute, ToolCallStatus, ToolFailurePattern,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,22 +31,17 @@ pub const DEFAULT_MAX_FAILURE_RECORDS: usize = 2_000;
 /// Default cap on serialized bytes retained in `tool-failures.jsonl` (`8 MiB`).
 pub const DEFAULT_MAX_FAILURE_FILE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default per-field byte cap on stored arguments and output excerpts (`4 KiB`).
-pub const DEFAULT_MAX_FAILURE_FIELD_BYTES: usize = 4 * 1024;
-
 /// Default number of top recurring failure patterns reported in telemetry summaries.
 pub const DEFAULT_TOP_FAILURE_PATTERNS: usize = 10;
 
-const MAX_SIGNATURE_BYTES: usize = 160;
 const MAX_LABEL_BYTES: usize = 128;
-const LEDGER_ENTRY_SCHEMA_VERSION: u32 = 1;
+const LEDGER_ENTRY_SCHEMA_VERSION: u32 = 2;
 
 /// Configurable bounds for [`ToolFailureLedger`]; `max_records == 0` disables retention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolFailureLedgerLimits {
     pub max_records: usize,
     pub max_file_bytes: usize,
-    pub max_field_bytes: usize,
     pub top_patterns_limit: usize,
 }
 
@@ -55,7 +50,6 @@ impl Default for ToolFailureLedgerLimits {
         Self {
             max_records: DEFAULT_MAX_FAILURE_RECORDS,
             max_file_bytes: DEFAULT_MAX_FAILURE_FILE_BYTES,
-            max_field_bytes: DEFAULT_MAX_FAILURE_FIELD_BYTES,
             top_patterns_limit: DEFAULT_TOP_FAILURE_PATTERNS,
         }
     }
@@ -74,14 +68,14 @@ pub enum ToolFailureLedgerError {
     Serialize(#[from] serde_json::Error),
 }
 
-const fn default_schema_version() -> u32 {
-    LEDGER_ENTRY_SCHEMA_VERSION
+const fn legacy_schema_version() -> u32 {
+    1
 }
 
 /// Single bounded, redacted row persisted as one line in `tool-failures.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ToolFailureEntry {
-    #[serde(default = "default_schema_version")]
+    #[serde(default = "legacy_schema_version")]
     pub version: u32,
     pub recorded_at_unix_ms: u64,
     pub call_id: String,
@@ -105,12 +99,6 @@ pub struct ToolFailureEntry {
     pub v4a_auto_repaired: bool,
     pub fingerprint: String,
     pub signature: String,
-    #[serde(default)]
-    pub wire_arguments_excerpt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_arguments_excerpt: Option<String>,
-    #[serde(default)]
-    pub output_excerpt: String,
 }
 
 /// Input fields used to construct a redacted [`ToolFailureEntry`].
@@ -129,8 +117,6 @@ pub struct ToolFailureInput<'a> {
     pub status: ToolCallStatus,
     pub error_kind: ToolCallErrorKind,
     pub v4a_auto_repaired: bool,
-    pub wire_arguments: &'a str,
-    pub client_arguments: Option<&'a str>,
     pub output_text: &'a str,
 }
 
@@ -149,10 +135,7 @@ pub struct ToolFailureSignature {
 #[must_use]
 pub fn reports_script_failure(text: &str) -> bool {
     let head = text.trim_start();
-    head.starts_with("Script failed")
-        || head
-            .get(..utf8_floor(head, 400))
-            .is_some_and(|prefix| prefix.contains("\nScript error:"))
+    head.starts_with("Script failed") || clip_utf8(head, 400).contains("\nScript error:")
 }
 
 /// `true` when an `apply_patch` result payload reports verification or parse failure even if the
@@ -181,7 +164,7 @@ pub fn reports_apply_patch_failure(text: &str) -> bool {
 #[must_use]
 pub fn reports_command_launch_or_rejection(text: &str) -> Option<ToolCallErrorKind> {
     let head = text.trim_start();
-    let prefix = head.get(..utf8_floor(head, 600)).unwrap_or(head);
+    let prefix = clip_utf8(head, 600);
     if prefix.starts_with("exec_command failed:")
         || prefix.starts_with("shell_command failed:")
         || prefix.starts_with("local_shell failed:")
@@ -250,7 +233,7 @@ pub fn reports_silent_orchestrator_subprocess_error(text: &str) -> bool {
 /// `true` when output text begins with an unhandled exception header.
 #[must_use]
 pub fn looks_like_exception(text: &str) -> bool {
-    let head = text.get(..utf8_floor(text, 2_000)).unwrap_or(text);
+    let head = clip_utf8(text, 2_000);
     head.contains("Traceback (most recent call last)")
         || head.lines().take(6).any(|line| {
             let line = line.trim_start();
@@ -277,7 +260,7 @@ pub fn classify_client_tool_output(
     if reports_apply_patch_failure(cleaned_text) {
         return (ToolCallStatus::Error, Some(ToolCallErrorKind::ToolError));
     }
-    if reports_silent_orchestrator_subprocess_error(cleaned_text) {
+    if is_orchestrator && reports_silent_orchestrator_subprocess_error(cleaned_text) {
         return (
             ToolCallStatus::Error,
             Some(ToolCallErrorKind::SubprocessError),
@@ -298,7 +281,7 @@ pub fn classify_client_tool_output(
 // 2. Deterministic Error Fingerprinting & Secret Redaction
 // ============================================================================
 
-/// Computes a stable, privacy-safe failure signature masking paths, line numbers, and dynamic ids.
+/// Computes a stable diagnostic category without retaining the error text.
 #[must_use]
 pub fn fingerprint_tool_failure(
     tool_name: &str,
@@ -308,8 +291,7 @@ pub fn fingerprint_tool_failure(
 ) -> ToolFailureSignature {
     let clean_tool = sanitize_slug(tool_name);
     let kind_slug = error_kind_slug(error_kind);
-    let raw_sig = extract_core_error_signature(output_text, error_kind, v4a_auto_repaired);
-    let signature = clip_utf8(&raw_sig, MAX_SIGNATURE_BYTES).to_owned();
+    let signature = classify_signature(output_text, error_kind, v4a_auto_repaired).to_owned();
     let fingerprint = format!("{clean_tool}:{kind_slug}:{signature}");
     ToolFailureSignature {
         fingerprint,
@@ -329,271 +311,83 @@ const fn error_kind_slug(kind: ToolCallErrorKind) -> &'static str {
     }
 }
 
-fn extract_core_error_signature(
-    output_text: &str,
-    error_kind: ToolCallErrorKind,
+// Persist only known diagnostics. Arbitrary exception text can include keys, stdout and paths.
+fn classify_signature(
+    text: &str,
+    kind: ToolCallErrorKind,
     v4a_auto_repaired: bool,
-) -> String {
-    let trimmed = output_text.trim();
-    if trimmed.is_empty() {
-        return error_kind_slug(error_kind).to_owned();
-    }
-
-    if let Some(after_patch) = trimmed.strip_prefix("apply_patch verification failed:") {
-        let first_line = after_patch.lines().next().unwrap_or_default().trim();
-        let base = if first_line.starts_with("Failed to find context ") {
-            "apply_patch: Failed to find context '<ctx>'"
-        } else if first_line.starts_with("Failed to find expected lines") {
-            "apply_patch: Failed to find expected lines"
-        } else {
-            "apply_patch: verification failed"
-        };
-        return if v4a_auto_repaired {
-            format!("{base} [v4a_repaired]")
-        } else {
-            base.to_owned()
+) -> &'static str {
+    let text = text.trim_start();
+    if let Some(patch) = text.strip_prefix("apply_patch verification failed:") {
+        return match (patch.trim_start(), v4a_auto_repaired) {
+            (details, true) if details.starts_with("Failed to find context") => {
+                "patch_anchor_missing_after_repair"
+            }
+            (details, _) if details.starts_with("Failed to find context") => "patch_anchor_missing",
+            (_, true) => "patch_context_mismatch_after_repair",
+            (_, false) => "patch_context_mismatch",
         };
     }
-
-    if error_kind == ToolCallErrorKind::SandboxRejected
-        || trimmed.contains("CreateProcess { message: \"Rejected(")
-    {
-        if let Some((_, after_rej)) = trimmed.rsplit_once("rejected:") {
-            let reason = after_rej
-                .trim()
-                .trim_end_matches(['"', ')', '}', ' '])
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim();
-            if !reason.is_empty() {
-                return format!("Rejected: {}", normalize_dynamic_tokens(reason));
-            }
+    if kind == ToolCallErrorKind::SandboxRejected {
+        return "command_policy_rejection";
+    }
+    let sample = clip_utf8(text, 4096);
+    if reports_command_launch_or_rejection(sample).is_some() {
+        return "command_launch_failed";
+    }
+    for (pattern, signature) in [
+        ("unknown field `toolSummary`", "unknown_tool_summary"),
+        ("Buffer is not defined", "node_buffer_undefined"),
+        ("ReferenceError:", "reference_error"),
+        ("SyntaxError:", "syntax_error"),
+        ("IndentationError:", "indentation_error"),
+        ("TabError:", "indentation_error"),
+        ("TypeError:", "type_error"),
+        ("NameError:", "name_error"),
+        ("ValueError:", "value_error"),
+        ("syntax error", "syntax_error"),
+        ("parse error", "syntax_error"),
+        ("Traceback (most recent call last)", "subprocess_traceback"),
+    ] {
+        if sample.contains(pattern) {
+            return signature;
         }
-        return "Rejected by caller command policy".to_owned();
     }
-
-    if let Some((_, after_script_err)) = trimmed.split_once("Script error:")
-        && let Some(first_err_line) = after_script_err
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-    {
-        return normalize_exception_line(first_err_line);
-    }
-
-    if error_kind == ToolCallErrorKind::SubprocessError
-        && let Some(err_line) = trimmed.lines().map(str::trim).find(|l| {
-            l.starts_with("SyntaxError:")
-                || l.starts_with("IndentationError:")
-                || l.starts_with("TabError:")
-                || l.starts_with("NameError:")
-                || l.starts_with("TypeError:")
-                || l.starts_with("ValueError:")
-                || l.contains("syntax error")
-                || l.contains("parse error")
-        })
-    {
-        return normalize_exception_line(err_line);
-    }
-
-    let first_line = trimmed
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(trimmed);
-    normalize_exception_line(first_line)
+    error_kind_slug(kind)
 }
 
-fn normalize_exception_line(line: &str) -> String {
-    if let Some(rest) = line.strip_prefix("ReferenceError:") {
-        let msg = rest.trim();
-        if let Some(ident) = msg.strip_suffix(" is not defined") {
-            let trimmed_ident = ident.trim();
-            let known_node_global = matches!(
-                trimmed_ident,
-                "Buffer"
-                    | "require"
-                    | "process"
-                    | "console"
-                    | "fs"
-                    | "path"
-                    | "__dirname"
-                    | "__filename"
-                    | "btoa"
-                    | "atob"
-                    | "fetch"
-            );
-            if known_node_global {
-                return format!("ReferenceError: {trimmed_ident} is not defined");
-            }
-            return "ReferenceError: <ident> is not defined".to_owned();
-        }
-    }
-    normalize_dynamic_tokens(line)
-}
-
-/// Masks filesystem paths, line/column suffixes, and long hex identifiers inside diagnostic text.
-fn normalize_dynamic_tokens(raw: &str) -> String {
-    let without_line_col = if let Some((before_at_line, _)) = raw.split_once(" at line ") {
-        format!("{before_at_line} at <loc>")
-    } else if let Some((before_det, _)) = raw.split_once(" (detected at line ") {
-        format!("{before_det} (detected at <loc>)")
-    } else {
-        raw.to_owned()
-    };
-
-    let mut out = String::with_capacity(without_line_col.len());
-    for word in without_line_col.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let clean_word = word.trim_matches(['`', '\'', '"', '(', ')', '[', ']', ',', ';']);
-        if looks_like_filesystem_path(clean_word) {
-            out.push_str("<path>");
-        } else if looks_like_hex_or_prefixed_id(clean_word) {
-            out.push_str("<id>");
-        } else {
-            out.push_str(word);
-        }
-    }
-    redact_sensitive_tokens(&out)
-}
-
-fn looks_like_filesystem_path(token: &str) -> bool {
-    token.starts_with("/Users/")
-        || token.starts_with("/home/")
-        || token.starts_with("/tmp/")
-        || token.starts_with("/private/")
-        || token.starts_with("/var/")
-        || token.starts_with("C:\\")
-        || token.starts_with("D:\\")
-        || (token.contains('/')
-            && (token.ends_with(".rs")
-                || token.ends_with(".py")
-                || token.ends_with(".ts")
-                || token.ends_with(".tsx")
-                || token.ends_with(".js")
-                || token.ends_with(".json")))
-}
-
-fn looks_like_hex_or_prefixed_id(token: &str) -> bool {
-    if token.starts_with("call_") || token.starts_with("resp_") || token.starts_with("toolu_") {
-        return true;
-    }
-    token.len() >= 12 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-}
-
-/// Redacts secret-shaped tokens (`sk-*`, `ghp_*`, `gho_*`, `AIza*`, `Bearer ...`) before writing
-/// excerpts to `tool-failures.jsonl`.
-#[must_use]
-pub fn redact_sensitive_tokens(input: &str) -> String {
-    const SECRET_PREFIXES: [&str; 10] = [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "AIza",
-        "ya29.",
-    ];
-
-    let mut current = strip_billing_noise(input);
-    current = scrub_terminal_control_noise(&current).into_owned();
-
-    // Mask `Bearer <token>`
-    let mut out = String::with_capacity(current.len());
-    let mut pos = 0_usize;
-    while let Some(tail) = current.get(pos..)
-        && !tail.is_empty()
-    {
-        if let Some(after_bearer) = tail
-            .strip_prefix("Bearer ")
-            .or_else(|| tail.strip_prefix("bearer "))
-        {
-            let tok_len = after_bearer
-                .bytes()
-                .take_while(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/')
-                })
-                .count();
-            if tok_len >= 8 {
-                out.push_str("Bearer <redacted>");
-                pos = pos.saturating_add(7 + tok_len);
-                continue;
-            }
-        }
-
-        let mut matched_prefix: Option<&str> = None;
-        for pfx in SECRET_PREFIXES {
-            if tail.starts_with(pfx) {
-                matched_prefix = Some(pfx);
-                break;
-            }
-        }
-        if let Some(pfx) = matched_prefix
-            && let Some(after_pfx) = tail.get(pfx.len()..)
-        {
-            let tok_len = after_pfx
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                .count();
-            if tok_len >= 8 {
-                out.push_str(pfx);
-                out.push_str("<redacted>");
-                pos = pos.saturating_add(pfx.len() + tok_len);
-                continue;
-            }
-        }
-
-        if let Some(ch) = tail.chars().next() {
-            out.push(ch);
-            pos = pos.saturating_add(ch.len_utf8());
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-// ============================================================================
-// 3. Bounded Durable JSONL Failure Ledger (`~/.liftgate/tool-failures.jsonl`)
-// ============================================================================
-
-/// Disk write action produced by [`ToolFailureLedger::record`], executable off the async workers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PendingLedgerFlush {
-    /// Fast-path single JSONL line append when within record and byte caps.
-    AppendLine { path: PathBuf, line: Vec<u8> },
-    /// Atomic full-file rewrite after evicting older entries to stay within quota.
-    RewriteAll { path: PathBuf, bytes: Vec<u8> },
+/// A cumulative, immutable ledger snapshot. A single-line append is safe only when
+/// the writer has already saved the immediately preceding sequence.
+#[derive(Clone, Debug)]
+pub struct PendingLedgerFlush {
+    path: PathBuf,
+    rows: Vec<Arc<[u8]>>,
+    append_last: bool,
 }
 
 impl PendingLedgerFlush {
-    /// Target ledger file path on disk.
     #[must_use]
     pub fn path(&self) -> &Path {
-        match self {
-            Self::AppendLine { path, .. } | Self::RewriteAll { path, .. } => path.as_path(),
-        }
+        &self.path
     }
 
-    /// Executes the disk write synchronously with owner-only (`0600`) file permissions.
-    pub fn flush(&self) -> Result<(), ToolFailureLedgerError> {
-        match self {
-            Self::AppendLine { path, line } => append_private_line(path, line),
-            Self::RewriteAll { path, bytes } => write_private_bytes_atomic(path, bytes),
+    /// Writes the snapshot, with an append fast path when its exact predecessor is durable.
+    pub fn flush(&self, predecessor_written: bool) -> Result<(), ToolFailureLedgerError> {
+        if predecessor_written
+            && self.append_last
+            && let Some(last) = self.rows.last()
+            && append_private_line(&self.path, last).is_ok()
+        {
+            return Ok(());
         }
+        write_private_rows_atomic(&self.path, &self.rows)
     }
 }
 
 #[derive(Clone)]
 struct StoredFailureRow {
     entry: ToolFailureEntry,
-    serialized_line: Vec<u8>,
+    serialized_line: Arc<[u8]>,
 }
 
 /// Bounded, owner-only JSONL ledger retaining failed tool-call diagnostics across restarts.
@@ -636,18 +430,28 @@ impl ToolFailureLedger {
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(entry) = serde_json::from_str::<ToolFailureEntry>(trimmed) else {
+            let Ok(mut entry) = serde_json::from_str::<ToolFailureEntry>(trimmed) else {
                 continue;
             };
-            let mut serialized = trimmed.as_bytes().to_vec();
-            serialized.push(b'\n');
-            ledger.total_bytes = ledger.total_bytes.saturating_add(serialized.len());
-            ledger.rows.push_back(StoredFailureRow {
-                entry,
-                serialized_line: serialized,
-            });
+            if entry.version < LEDGER_ENTRY_SCHEMA_VERSION {
+                let sig = fingerprint_tool_failure(
+                    entry
+                        .client_tool_name
+                        .as_deref()
+                        .unwrap_or(&entry.wire_tool_name),
+                    entry.error_kind,
+                    entry.v4a_auto_repaired,
+                    &entry.signature,
+                );
+                entry.version = LEDGER_ENTRY_SCHEMA_VERSION;
+                entry.signature = sig.signature;
+                entry.fingerprint = sig.fingerprint;
+            }
+            if let Some(row) = serialize_failure(entry) {
+                ledger.push_row(row);
+                ledger.evict_over_budget();
+            }
         }
-        let _ = ledger.evict_over_budget();
         ledger
     }
 
@@ -738,14 +542,6 @@ impl ToolFailureLedger {
             return (sig, None);
         }
 
-        let max_field = self.limits.max_field_bytes;
-        let wire_excerpt = clip_and_redact(input.wire_arguments, max_field);
-        let client_excerpt = input
-            .client_arguments
-            .filter(|c| *c != input.wire_arguments)
-            .map(|c| clip_and_redact(c, max_field));
-        let output_excerpt = clip_and_redact(input.output_text, max_field);
-
         let entry = ToolFailureEntry {
             version: LEDGER_ENTRY_SCHEMA_VERSION,
             recorded_at_unix_ms: input.recorded_at_unix_ms,
@@ -767,22 +563,19 @@ impl ToolFailureLedger {
             v4a_auto_repaired: input.v4a_auto_repaired,
             fingerprint: sig.fingerprint.clone(),
             signature: sig.signature.clone(),
-            wire_arguments_excerpt: wire_excerpt,
-            client_arguments_excerpt: client_excerpt,
-            output_excerpt,
         };
 
-        let Ok(mut serialized) = serde_json::to_vec(&entry) else {
+        let Some(row) = serialize_failure(entry) else {
             return (sig, None);
         };
-        serialized.push(b'\n');
+        if row.serialized_line.len() > self.limits.max_file_bytes {
+            return (sig, None);
+        }
 
         let mut replaced_existing = false;
-        if let Some(pos) = self
-            .rows
-            .iter()
-            .rposition(|r| r.entry.call_id == entry.call_id)
-            && let Some(removed) = self.rows.remove(pos)
+        if let Some(pos) = self.rows.iter().rposition(|r| {
+            r.entry.call_id == row.entry.call_id && r.entry.task_id == row.entry.task_id
+        }) && let Some(removed) = self.rows.remove(pos)
         {
             self.total_bytes = self
                 .total_bytes
@@ -790,56 +583,39 @@ impl ToolFailureLedger {
             replaced_existing = true;
         }
 
-        self.total_bytes = self.total_bytes.saturating_add(serialized.len());
-        self.rows.push_back(StoredFailureRow {
-            entry,
-            serialized_line: serialized.clone(),
-        });
+        self.push_row(row);
         let evicted = self.evict_over_budget();
-
-        let flush = self.path.as_ref().map(|path| {
-            if replaced_existing || evicted {
-                PendingLedgerFlush::RewriteAll {
-                    path: path.clone(),
-                    bytes: self.serialize_all(),
-                }
-            } else {
-                PendingLedgerFlush::AppendLine {
-                    path: path.clone(),
-                    line: serialized,
-                }
-            }
-        });
-        (sig, flush)
+        (sig, self.snapshot(!replaced_existing && !evicted))
     }
 
-    /// Clears all retained records in memory and returns an atomic truncation flush if backed by disk.
+    /// Clears all retained records and returns a snapshot when backed by disk.
     pub fn clear(&mut self) -> Option<PendingLedgerFlush> {
         self.rows.clear();
         self.total_bytes = 0;
-        self.path
-            .as_ref()
-            .map(|path| PendingLedgerFlush::RewriteAll {
-                path: path.clone(),
-                bytes: Vec::new(),
-            })
+        self.snapshot(false)
     }
 
-    /// Builds an atomic full-file [`PendingLedgerFlush::RewriteAll`] for the current in-memory rows.
-    #[must_use]
-    pub fn snapshot_flush(&self) -> Option<PendingLedgerFlush> {
-        self.path
-            .as_ref()
-            .map(|path| PendingLedgerFlush::RewriteAll {
-                path: path.clone(),
-                bytes: self.serialize_all(),
-            })
+    fn push_row(&mut self, row: StoredFailureRow) {
+        self.total_bytes = self.total_bytes.saturating_add(row.serialized_line.len());
+        self.rows.push_back(row);
+    }
+
+    fn snapshot(&self, append_last: bool) -> Option<PendingLedgerFlush> {
+        Some(PendingLedgerFlush {
+            path: self.path.clone()?,
+            rows: self
+                .rows
+                .iter()
+                .map(|row| Arc::clone(&row.serialized_line))
+                .collect(),
+            append_last,
+        })
     }
 
     fn evict_over_budget(&mut self) -> bool {
         let mut evicted = false;
         while self.rows.len() > self.limits.max_records
-            || (self.total_bytes > self.limits.max_file_bytes && self.rows.len() > 1)
+            || self.total_bytes > self.limits.max_file_bytes
         {
             let Some(old) = self.rows.pop_front() else {
                 break;
@@ -849,23 +625,15 @@ impl ToolFailureLedger {
         }
         evicted
     }
-
-    fn serialize_all(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.total_bytes);
-        for row in &self.rows {
-            out.extend_from_slice(&row.serialized_line);
-        }
-        out
-    }
 }
 
-fn clip_and_redact(raw: &str, max_bytes: usize) -> String {
-    let redacted = redact_sensitive_tokens(raw);
-    if redacted.len() <= max_bytes {
-        return redacted;
-    }
-    let clipped = clip_utf8(&redacted, max_bytes);
-    format!("{clipped}…")
+fn serialize_failure(entry: ToolFailureEntry) -> Option<StoredFailureRow> {
+    let mut line = serde_json::to_vec(&entry).ok()?;
+    line.push(b'\n');
+    Some(StoredFailureRow {
+        entry,
+        serialized_line: line.into(),
+    })
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -885,18 +653,8 @@ fn sanitize_slug(raw: &str) -> String {
 }
 
 fn clip_utf8(s: &str, max_bytes: usize) -> &str {
-    s.get(..utf8_floor(s, max_bytes)).unwrap_or_default()
-}
-
-fn utf8_floor(s: &str, max_bytes: usize) -> usize {
-    if s.len() <= max_bytes {
-        return s.len();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
+    s.get(..s.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 struct TempFileCleanup<'a> {
@@ -924,30 +682,16 @@ fn ensure_parent_dir(target: &Path) -> Result<(), ToolFailureLedgerError> {
     Ok(())
 }
 
-fn append_private_line(target: &Path, line: &[u8]) -> Result<(), ToolFailureLedgerError> {
-    ensure_parent_dir(target)?;
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(target)
-        .map_err(|source| ToolFailureLedgerError::Io {
-            path: target.to_path_buf(),
-            source,
-        })?;
-    file.write_all(line)
-        .map_err(|source| ToolFailureLedgerError::Io {
-            path: target.to_path_buf(),
-            source,
-        })?;
-    Ok(())
+fn append_private_line(target: &Path, line: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).open(target)?;
+    file.write_all(line)?;
+    file.sync_data()
 }
 
-fn write_private_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolFailureLedgerError> {
+fn write_private_rows_atomic(
+    target: &Path,
+    rows: &[Arc<[u8]>],
+) -> Result<(), ToolFailureLedgerError> {
     ensure_parent_dir(target)?;
     let file_name = target
         .file_name()
@@ -974,11 +718,16 @@ fn write_private_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), ToolFai
             path: tmp_path.clone(),
             source,
         })?;
-    file.write_all(bytes)
-        .map_err(|source| ToolFailureLedgerError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
+    {
+        let mut writer = io::BufWriter::new(&mut file);
+        rows.iter()
+            .try_for_each(|row| writer.write_all(row))
+            .and_then(|()| writer.flush())
+            .map_err(|source| ToolFailureLedgerError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+    }
     file.sync_all()
         .map_err(|source| ToolFailureLedgerError::Io {
             path: tmp_path.clone(),
@@ -1039,60 +788,27 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_normalize_paths_lines_and_vars_and_redact_secrets() {
-        let s1 = fingerprint_tool_failure(
-            "exec",
-            ToolCallErrorKind::ScriptException,
-            false,
-            "Script failed\nOutput:\nScript error:\nReferenceError: i is not defined\n    at exec_main.mjs:22:34",
-        );
-        let s2 = fingerprint_tool_failure(
-            "exec",
-            ToolCallErrorKind::ScriptException,
-            false,
-            "Script failed\nOutput:\nScript error:\nReferenceError: matches is not defined\n    at exec_main.mjs:9:10",
-        );
-        assert_eq!(s1.fingerprint, s2.fingerprint);
-        assert_eq!(s1.signature, "ReferenceError: <ident> is not defined");
-
-        // Known Node globals stay distinct from arbitrary Bash loop variables.
-        let s_buf = fingerprint_tool_failure(
-            "exec",
-            ToolCallErrorKind::ScriptException,
-            false,
-            "Script failed\nOutput:\nScript error:\nReferenceError: Buffer is not defined",
-        );
-        assert_eq!(s_buf.signature, "ReferenceError: Buffer is not defined");
-
-        let s_patch = fingerprint_tool_failure(
-            "apply_patch",
-            ToolCallErrorKind::ToolError,
-            true,
-            "apply_patch verification failed: Failed to find context 'def do_test_query_scroll():' in /Users/demo/repo/test.py",
-        );
-        assert_eq!(
-            s_patch.signature,
-            "apply_patch: Failed to find context '<ctx>' [v4a_repaired]"
-        );
-
-        let redacted = redact_sensitive_tokens(
-            "Authorization: Bearer sk-live1234567890abcdef and gho_9876543210abcdef",
-        );
-        assert!(!redacted.contains("live1234567890abcdef"));
-        assert!(!redacted.contains("9876543210abcdef"));
-        assert!(redacted.contains("Bearer <redacted>"));
-        assert!(redacted.contains("gho_<redacted>"));
+    fn fingerprints_group_diagnostics_without_retaining_input() {
+        for secret in ["bare-password", "unrecognized-token"] {
+            let code = format!("Script error:\nReferenceError: {secret} is not defined");
+            let signature =
+                fingerprint_tool_failure("exec", ToolCallErrorKind::ScriptException, false, &code);
+            assert_eq!(
+                signature.fingerprint,
+                "exec:script_exception:reference_error"
+            );
+        }
     }
 
     #[test]
-    fn ledger_persists_reloads_deduplicates_and_compacts_atomically() {
+    fn ledger_compacts_to_budget_without_retaining_command_output()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir =
             std::env::temp_dir().join(format!("lg-failure-ledger-{}", Uuid::new_v4().simple()));
         let path = dir.join(TOOL_FAILURES_FILE_NAME);
         let limits = ToolFailureLedgerLimits {
             max_records: 3,
             max_file_bytes: 64 * 1024,
-            max_field_bytes: 256,
             top_patterns_limit: 5,
         };
 
@@ -1113,12 +829,10 @@ mod tests {
                 status: ToolCallStatus::Error,
                 error_kind: ToolCallErrorKind::ScriptException,
                 v4a_auto_repaired: false,
-                wire_arguments: "{\"code\":\"await tools.update_plan({toolSummary:'x'})\",\"token\":\"sk-secret1234567890\"}",
-                client_arguments: None,
-                output_text: "Script failed\nOutput:\nScript error:\nfailed to parse function arguments: unknown field `toolSummary` at line 1 column 14",
+                output_text: "Script failed\nOutput:\nScript error:\nfailed to parse function arguments: unknown field `toolSummary` containing test-password",
             });
             if let Some(f) = flush {
-                f.flush().expect("flush in temp dir must succeed");
+                f.flush(idx != 0)?;
             }
         }
         assert_eq!(ledger.len(), 3);
@@ -1130,12 +844,8 @@ mod tests {
         assert_eq!(patterns.first().map(|p| p.count), Some(3));
         let entries = reopened.entries_newest_first(10);
         assert_eq!(entries.first().map(|e| e.call_id.as_str()), Some("call_3"));
-        assert!(
-            entries
-                .iter()
-                .all(|e| !e.wire_arguments_excerpt.contains("secret1234567890"))
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!fs::read_to_string(&path)?.contains("test-password"));
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

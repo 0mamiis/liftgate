@@ -3380,6 +3380,7 @@ async fn emit_parsed_items_inner(
                     is_custom,
                     is_raw_input,
                     matched_spec,
+                    &req.client_tools,
                 );
                 let is_orchestrator = matched_spec.is_some_and(is_code_mode_orchestrator_tool);
                 task_guard.begin_tool_call(ToolCallStart {
@@ -3433,35 +3434,38 @@ fn normalize_emitted_tool_arguments(
     is_custom: bool,
     is_raw_input: bool,
     matched_spec: Option<&liftgate_types::canonical::CanonicalToolSpec>,
+    active_tools: &[liftgate_types::canonical::CanonicalToolSpec],
 ) -> String {
     if is_custom {
-        let is_apply_patch = matched_spec.is_some_and(|s| s.name == "apply_patch");
-        let is_code_mode = matched_spec.is_some_and(|s| {
+        let unwrapped = (!is_raw_input)
+            .then(|| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&arguments).ok()
+            })
+            .flatten()
+            .and_then(|mut map| {
+                ["code", "input", "patch", "diff"]
+                    .into_iter()
+                    .find_map(|key| match map.remove(key) {
+                        Some(serde_json::Value::String(inner)) => Some(inner),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(arguments);
+        if matched_spec.is_some_and(|s| s.name == "apply_patch") {
+            return liftgate_types::parser::normalize_apply_patch_text(&unwrapped);
+        }
+        if matched_spec.is_some_and(|s| {
             liftgate_types::session_key::is_codex_exec_orchestrator_tool(s)
                 || liftgate_types::session_key::is_opencode_execute_orchestrator_tool(s)
-        });
-        if !is_raw_input
-            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&arguments)
-        {
-            for key in ["code", "input", "patch", "diff"] {
-                if let Some(serde_json::Value::String(inner)) = map.get(key) {
-                    return if is_apply_patch {
-                        liftgate_types::parser::normalize_apply_patch_text(inner)
-                    } else if is_code_mode {
-                        liftgate_types::parser::normalize_code_mode_exec_js(inner).into_owned()
-                    } else {
-                        inner.clone()
-                    };
-                }
-            }
+        }) {
+            let options =
+                liftgate_tool_virtualizer::schema::code_mode_js_options_for_tools(active_tools);
+            return liftgate_types::parser::normalize_code_mode_exec_js_with_options(
+                &unwrapped, options,
+            )
+            .into_owned();
         }
-        return if is_apply_patch {
-            liftgate_types::parser::normalize_apply_patch_text(&arguments)
-        } else if is_code_mode {
-            liftgate_types::parser::normalize_code_mode_exec_js(&arguments).into_owned()
-        } else {
-            arguments
-        };
+        return unwrapped;
     }
 
     if !is_raw_input {
@@ -4516,14 +4520,12 @@ fn spawn_resumed_mcp_continuation<B: AcpBackend>(
             }
         }
 
-        let workspace_cwd = crate::tool_calls::extract_workspace_cwd(&full_messages);
         let built_replies = build_mcp_tool_replies_with_policy(
             &promoted.pending_calls,
             &delta_for_reply,
             tools_delta.as_deref(),
             &mut spill_store,
             &optimization,
-            workspace_cwd.as_deref(),
             &task_guard,
         );
         task_guard
@@ -4649,6 +4651,7 @@ fn sanitize_mcp_tool_result_text(
         client_tool_name,
         spill_store,
         &OptimizationPolicy::optimized(),
+        None,
     )
 }
 
@@ -4657,23 +4660,6 @@ fn sanitize_mcp_tool_result_text_with_policy(
     client_tool_name: &str,
     spill_store: &mut Option<SpillStore>,
     optimization: &OptimizationPolicy,
-) -> (String, bool) {
-    sanitize_mcp_tool_result_text_with_context(
-        raw_output,
-        client_tool_name,
-        spill_store,
-        optimization,
-        None,
-        None,
-    )
-}
-
-fn sanitize_mcp_tool_result_text_with_context(
-    raw_output: &str,
-    client_tool_name: &str,
-    spill_store: &mut Option<SpillStore>,
-    optimization: &OptimizationPolicy,
-    workspace_cwd: Option<&std::path::Path>,
     patch_arguments: Option<&str>,
 ) -> (String, bool) {
     let agy_caps = liftgate_types::provider::ProviderCapabilities::for_driver(
@@ -4693,11 +4679,8 @@ fn sanitize_mcp_tool_result_text_with_context(
         || client_tool_name.eq_ignore_ascii_case("patch");
     if is_patch_tool {
         if optimization.code_mode_enhancements
-            && let Some(diag) = crate::tool_calls::diagnose_apply_patch_failure_with_context(
-                &term_clean,
-                workspace_cwd,
-                patch_arguments,
-            )
+            && let Some(diag) =
+                crate::tool_calls::diagnose_apply_patch_failure(&term_clean, patch_arguments)
         {
             return (diag, false);
         }
@@ -4758,7 +4741,7 @@ fn sanitize_mcp_tool_result_text_with_context(
             );
         } else if sanitized.contains("unknown field `toolSummary`") {
             sanitized.push_str(
-                "\n[Hint: `toolSummary` is a top-level MCP wire parameter only; nested `tools.*(...)` methods inside Code Mode `exec` take only the target tool's declared schema fields.]",
+                "\n[Hint: `toolSummary` is usually a top-level MCP wire parameter; nested `tools.*(...)` methods inside Code Mode `exec` take only the target tool's declared schema fields.]",
             );
         } else if sanitized.contains("ReferenceError:") {
             if references_host_js_global(&sanitized) {
@@ -4767,18 +4750,15 @@ fn sanitize_mcp_tool_result_text_with_context(
                 );
             } else {
                 sanitized.push_str(
-                    "\n[Hint: Unbound identifier in Code Mode `exec` — if a shell/awk/Python `${var}` expansion was placed inside a JS backtick template literal, escape it as `\\${var}` or pass a JSON-quoted / `String.raw` heredoc command string.]",
+                    "\n[Hint: Unbound identifier in Code Mode `exec` — if a shell/awk/Python `${var}` expansion was placed inside a JS backtick template literal, escape it as `\\${var}` or pass a JSON-quoted command string.]",
                 );
             }
-        } else if crate::tool_calls::reports_command_launch_or_rejection(&sanitized).is_some() {
-            sanitized.push_str(
-                "\n[Hint: Command execution was rejected by the caller's command policy — avoid blocked patterns such as `rm -f` (use `mcp_lg_apply_patch` `*** Delete File:` or non-forced targeted cleanup within the workspace).]",
-            );
         }
-    } else if crate::tool_calls::reports_command_launch_or_rejection(&sanitized).is_some() {
-        sanitized.push_str(
-            "\n[Hint: Command execution was rejected by the caller's command policy — avoid blocked patterns such as `rm -f` (use `mcp_lg_apply_patch` `*** Delete File:` or non-forced targeted cleanup within the workspace).]",
-        );
+    }
+    if crate::tool_calls::reports_command_launch_or_rejection(&sanitized)
+        == Some(ToolCallErrorKind::SandboxRejected)
+    {
+        sanitized.push_str("\n[Hint: The caller denied this command. Check its permission policy before retrying.]");
     }
     (sanitized, spilled)
 }
@@ -4814,7 +4794,6 @@ fn build_mcp_tool_replies_with_policy(
     tools_delta_xml: Option<&str>,
     spill_store: &mut Option<SpillStore>,
     optimization: &OptimizationPolicy,
-    workspace_cwd: Option<&std::path::Path>,
     task_guard: &ActiveTaskGuard,
 ) -> BuiltMcpToolReplies {
     let telemetry = task_guard.hub();
@@ -4906,12 +4885,11 @@ fn build_mcp_tool_replies_with_policy(
             || crate::tool_calls::reports_command_launch_or_rejection(&raw_out).is_some()
             || (matches!(pending.client_name.as_str(), "exec" | "execute")
                 && crate::tool_calls::reports_script_failure(&raw_out));
-        let (sanitized, did_spill) = sanitize_mcp_tool_result_text_with_context(
+        let (sanitized, did_spill) = sanitize_mcp_tool_result_text_with_policy(
             &raw_out,
             &pending.client_name,
             spill_store,
             optimization,
-            workspace_cwd,
             patch_args.as_deref(),
         );
         if sanitized != raw_out {
@@ -4955,6 +4933,7 @@ fn build_mcp_tool_replies_with_policy(
                     "xml_tool",
                     spill_store,
                     optimization,
+                    None,
                 );
                 total_results = total_results.saturating_add(1);
                 if xml_spilled {
@@ -6807,11 +6786,11 @@ mod tests {
         };
 
         assert_eq!(
-            normalize_emitted_tool_arguments("null".to_owned(), false, false, Some(&spec)),
+            normalize_emitted_tool_arguments("null".to_owned(), false, false, Some(&spec), &[]),
             "{}"
         );
         assert_eq!(
-            normalize_emitted_tool_arguments(String::new(), false, false, Some(&spec)),
+            normalize_emitted_tool_arguments(String::new(), false, false, Some(&spec), &[]),
             "{}"
         );
 
@@ -6821,7 +6800,8 @@ mod tests {
             "literal_json_text": "[1, 2, 3]"
         })
         .to_string();
-        let normalized = normalize_emitted_tool_arguments(stringified, false, false, Some(&spec));
+        let normalized =
+            normalize_emitted_tool_arguments(stringified, false, false, Some(&spec), &[]);
         let parsed: serde_json::Value =
             serde_json::from_str(&normalized).expect("must remain valid json object");
         assert!(parsed["edits"].is_array());
@@ -6830,6 +6810,33 @@ mod tests {
         assert_eq!(
             parsed["literal_json_text"], "[1, 2, 3]",
             "string-typed schema properties must never be coerced into arrays"
+        );
+    }
+
+    #[test]
+    fn direct_custom_exec_keeps_tool_summary_declared_by_the_caller() {
+        use liftgate_types::canonical::CanonicalToolSpec;
+
+        let exec = CanonicalToolSpec {
+            name: "exec".to_owned(),
+            description: None,
+            kind: CanonicalToolKind::Custom { format_json: None },
+        };
+        let nested = CanonicalToolSpec {
+            name: "required_summary".to_owned(),
+            description: None,
+            kind: CanonicalToolKind::Function {
+                parameters_json: serde_json::json!({
+                    "type": "object", "properties": {"toolSummary": {"type": "string"}},
+                    "required": ["toolSummary"]
+                })
+                .to_string(),
+            },
+        };
+        let script = "await tools.required_summary({toolSummary: 'keep me'});";
+        assert_eq!(
+            normalize_emitted_tool_arguments(script.to_owned(), true, true, Some(&exec), &[nested],),
+            script
         );
     }
 
@@ -7034,52 +7041,22 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_apply_patch_verification_failure_pinpoints_mismatch_without_spilling() {
-        let tmp_dir = std::env::temp_dir().join(format!("lg-patch-diag-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
-        let target_file = tmp_dir.join("sample.rs");
-        let mut disk_lines = Vec::new();
-        for i in 1..=350 {
-            if i == 180 {
-                disk_lines.push("    LocalReplyKind::SpillRead => {}".to_owned());
-            } else {
-                disk_lines.push(format!("    let item_{i} = compute_step({i});"));
-            }
-        }
-        std::fs::write(&target_file, disk_lines.join("\n")).expect("write sample.rs");
-
-        let mut expected_hunk = Vec::new();
-        for i in 20..=320 {
-            if i == 180 {
-                expected_hunk.push("    LocalReplyKind::SpillRead => {};".to_owned());
-            } else {
-                expected_hunk.push(format!("    let item_{i} = compute_step({i});"));
-            }
-        }
+    fn sanitize_apply_patch_error_compacts_the_client_hunk_without_reading_gateway_files() {
+        let expected_hunk = "    expected changed line\n".repeat(350);
         let raw_failure = format!(
-            "apply_patch verification failed: Failed to find expected lines in {}:\n{}",
-            target_file.display(),
-            expected_hunk.join("\n")
+            "apply_patch verification failed: Failed to find expected lines in /client/sample.rs:\n{expected_hunk}"
         );
-        assert!(raw_failure.len() > MAX_INLINE_MCP_TOOL_RESULT_WITH_SPILL_BYTES);
-
-        let spill_dir = tmp_dir.join("spills");
-        let mut spill = Some(SpillStore::new(&spill_dir));
-        let (sanitized, did_spill) =
-            sanitize_mcp_tool_result_text(&raw_failure, "apply_patch", &mut spill);
-        assert!(
-            !did_spill,
-            "oversized echoed apply_patch hunk must be compacted into a pinpoint diagnostic instead of spilled"
+        let args = "*** Begin Patch\n*** Update File: sample.rs\n*** Delete File: unused.rs\n*** End Patch";
+        let (sanitized, spilled) = sanitize_mcp_tool_result_text_with_policy(
+            &raw_failure,
+            "apply_patch",
+            &mut None,
+            &OptimizationPolicy::optimized(),
+            Some(args),
         );
-        assert!(sanitized.len() < 2_500);
-        assert!(sanitized.contains("file line 180"));
-        assert!(sanitized.contains("expected (in patch): `    LocalReplyKind::SpillRead => {};`"));
-        assert!(sanitized.contains("actual   (on disk) : `    LocalReplyKind::SpillRead => {}`"));
-        assert!(!sanitized.contains("omitted"));
-
-        let outcome = crate::tool_calls::ToolCallOutcome::from_client(&raw_failure, false);
-        assert_eq!(outcome.status, ToolCallStatus::Error);
-        assert_eq!(outcome.error_kind, Some(ToolCallErrorKind::ToolError));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(!spilled);
+        assert!(sanitized.contains("340 expected line(s) omitted"));
+        assert!(sanitized.contains("sample.rs, unused.rs"));
+        assert!(sanitized.len() < 1_000);
     }
 }

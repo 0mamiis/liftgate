@@ -2006,44 +2006,42 @@ fn parse_unified_hunk_header_trailing(line: &str) -> Option<&str> {
 /// file's earlier anchors/old-lines or matches the hunk's own first old-line, we collapse the
 /// unified header to bare `@@` and rely on the hunk's explicit context lines.
 fn normalize_update_hunk_headers(lines: &mut [String]) {
-    let mut seen_old_or_anchors: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    if !lines
+        .iter()
+        .any(|line| parse_unified_hunk_header_trailing(line).is_some())
+    {
+        return;
+    }
+    let mut seen_old_or_anchors = std::collections::HashSet::new();
     for idx in 0..lines.len() {
-        let first_old_in_hunk = lines
-            .get(idx.saturating_add(1)..)
-            .unwrap_or(&[])
-            .iter()
-            .take_while(|l| *l != "@@" && !l.starts_with("@@ ") && !l.starts_with("*** "))
-            .find(|l| l.starts_with(' ') || l.starts_with('-'))
-            .and_then(|l| l.get(1..))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let Some(line) = lines.get_mut(idx) else {
-            continue;
+        let Some((line, following)) = lines.get_mut(idx..).and_then(<[String]>::split_first_mut)
+        else {
+            break;
         };
         if let Some(trailing) = parse_unified_hunk_header_trailing(line) {
             let drop_anchor = trailing.is_empty()
                 || seen_old_or_anchors.contains(trailing)
-                || first_old_in_hunk.as_deref() == Some(trailing);
+                || following
+                    .iter()
+                    .take_while(|line| {
+                        *line != "@@" && !line.starts_with("@@ ") && !line.starts_with("*** ")
+                    })
+                    .find_map(|line| line.strip_prefix([' ', '-']))
+                    .is_some_and(|old| old.trim() == trailing);
             if drop_anchor {
                 *line = "@@".to_owned();
             } else {
-                let owned = trailing.to_owned();
-                seen_old_or_anchors.insert(owned.clone());
-                *line = format!("@@ {owned}");
+                seen_old_or_anchors.insert(trailing.to_owned());
+                *line = format!("@@ {trailing}");
             }
-        } else if let Some(native_ctx) = line.strip_prefix("@@ ") {
-            let trimmed = native_ctx.trim();
-            if !trimmed.is_empty() {
-                seen_old_or_anchors.insert(trimmed.to_owned());
-            }
-        } else if (line.starts_with(' ') || line.starts_with('-'))
-            && let Some(old_body) = line.get(1..).map(str::trim)
-            && !old_body.is_empty()
+        } else if let Some(anchor) = line
+            .strip_prefix("@@ ")
+            .or_else(|| line.strip_prefix([' ', '-']))
         {
-            seen_old_or_anchors.insert(old_body.to_owned());
+            let anchor = anchor.trim();
+            if !anchor.is_empty() {
+                seen_old_or_anchors.insert(anchor.to_owned());
+            }
         }
     }
 }
@@ -2929,72 +2927,8 @@ mod tests {
     }
 
     #[test]
-    fn normalize_code_mode_exec_js_heals_unescaped_backticks_in_v4a_templates_and_fences() {
-        // 1. Plain JS without V4A patches stays borrowed with trailing whitespace preserved.
-        let plain =
-            "const r = await tools.exec_command({ cmd: `echo ${1 + 1}` });\ntext(r.output);\n";
-        assert!(matches!(
-            normalize_code_mode_exec_js(plain),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 2. Accidental outer markdown fence is stripped cleanly.
-        let fenced = "```javascript\ntext('ok');\n```";
-        assert_eq!(normalize_code_mode_exec_js(fenced).as_ref(), "text('ok');");
-
-        // 3. Unescaped backticks inside a V4A template literal are escaped while `${wt}` and
-        //    already-escaped `\`exec\`` remain intact, across multi-patch arrays too.
-        let broken = "const patches = [\n  `*** Begin Patch\n*** Update File: ${wt}/CHANGELOG.md\n@@\n+- **Codex `exec` `JSON.parse` fix**: keep \\`escaped\\` intact\n*** End Patch`,\n  `*** Begin Patch\n*** Update File: ${wt}/README.md\n@@\n+- Run `lg cx`\n*** End Patch`\n];\nawait Promise.allSettled(patches.map(p => tools.apply_patch(p)));";
-        let expected = "const patches = [\n  `*** Begin Patch\n*** Update File: ${wt}/CHANGELOG.md\n@@\n+- **Codex \\`exec\\` \\`JSON.parse\\` fix**: keep \\`escaped\\` intact\n*** End Patch`,\n  `*** Begin Patch\n*** Update File: ${wt}/README.md\n@@\n+- Run \\`lg cx\\`\n*** End Patch`\n];\nawait Promise.allSettled(patches.map(p => tools.apply_patch(p)));";
-        let healed = normalize_code_mode_exec_js(broken);
-        assert_eq!(healed.as_ref(), expected);
-        // Idempotent when already valid.
-        assert!(matches!(
-            normalize_code_mode_exec_js(expected),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 4. Valid concatenated, array-joined, `.concat(...)`, and tagged template expressions
-        //    must stay untouched (`Cow::Borrowed`).
-        let valid_concat = "const p = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(p);";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_mid_concat = "const p = `*** Begin Patch\\n*** Update File: ` + path + `\\n@@\\n-old\\n+new\\n*** End Patch`;";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_mid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_paren_mid_concat = "if (ok) {\n  const p = (`*** Begin Patch\\n*** Update File: ` + path) + `\\n@@\\n-old\\n+new\\n*** End Patch`;\n  await tools.apply_patch(p);\n}";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_paren_mid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_array_join = "const p = [\n  `*** Begin Patch\\n*** Update File: a.txt`,\n  `@@\\n-old\\n+new\\n*** End Patch`,\n].join('\\n');";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_array_join),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_method_concat = "const p = `*** Begin Patch\\n*** Update File: a.txt\\n`.concat(`@@\\n-old\\n+new\\n*** End Patch`);";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_method_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_raw_tag = "const p = String.raw`*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch`;";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_raw_tag),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 5. Mixed script containing a valid concatenated patch, a regex literal with an
-        //    unescaped backtick, a separate header template, AND a broken V4A patch heals ONLY
-        //    the broken V4A patch.
-        let mixed = "const clean = s.replace(/`/g, '\\\\`');\nconst hdr = `*** Begin Patch\\n`;\nconst ok = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: b.md\n@@\n+- Path `/api/v1` and\n+```rust\n+fn f() {}\n+```\n*** End Patch`);";
-        let mixed_expected = "const clean = s.replace(/`/g, '\\\\`');\nconst hdr = `*** Begin Patch\\n`;\nconst ok = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: b.md\n@@\n+- Path \\`/api/v1\\` and\n+\\`\\`\\`rust\n+fn f() {}\n+\\`\\`\\`\n*** End Patch`);";
-        assert_eq!(normalize_code_mode_exec_js(mixed).as_ref(), mixed_expected);
-
-        // 6. Pathologically deep nested `${`${...}`}` template interpolations never recurse on
+    fn code_mode_js_keeps_pathologically_nested_templates_unchanged() {
+        // Pathologically deep nested `${`${...}`}` template interpolations never recurse on
         //    the call stack and return the input unchanged (`Cow::Borrowed`) once depth exceeds
         //    `MAX_JS_TEMPLATE_NESTING`.
         let depth = 5_000_usize;

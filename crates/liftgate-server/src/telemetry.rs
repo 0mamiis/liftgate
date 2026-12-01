@@ -693,41 +693,46 @@ fn sync_settings_json_cache_fields(
     }
 }
 
-/// Writes usage ledger snapshots off the async runtime, one at a time. Only the newest snapshot
-/// waits behind a running write, so a slow disk never piles up copies of the ledger, and an older
-/// snapshot never replaces a newer file.
-#[derive(Debug, Default)]
-struct UsageWriter {
-    state: Mutex<UsageWriterState>,
+/// Serializes cumulative ledger snapshots off the async runtime, holding one pending snapshot.
+struct SnapshotWriter<T> {
+    state: Mutex<SnapshotWriterState<T>>,
+    write: fn(T, bool) -> bool,
 }
 
-#[derive(Debug, Default)]
-struct UsageWriterState {
-    waiting: Option<PreparedLedger>,
+struct SnapshotWriterState<T> {
+    waiting: Option<(u64, T)>,
     running: bool,
-    written_seq: u64,
+    newest_seq: u64,
+    durable_seq: Option<u64>,
 }
 
-impl UsageWriter {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, UsageWriterState> {
-        match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+impl<T: Send + 'static> SnapshotWriter<T> {
+    fn new(write: fn(T, bool) -> bool) -> Self {
+        Self {
+            state: Mutex::new(SnapshotWriterState {
+                waiting: None,
+                running: false,
+                newest_seq: 0,
+                durable_seq: None,
+            }),
+            write,
         }
     }
 
-    fn submit(self: &Arc<Self>, prepared: PreparedLedger) {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SnapshotWriterState<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn submit(self: &Arc<Self>, seq: u64, snapshot: T) {
         {
             let mut state = self.lock_state();
-            if prepared.seq <= state.written_seq
-                || state
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|waiting| waiting.seq > prepared.seq)
-            {
+            if seq <= state.newest_seq {
                 return;
             }
-            state.waiting = Some(prepared);
+            state.newest_seq = seq;
+            state.waiting = Some((seq, snapshot));
             if state.running {
                 return;
             }
@@ -743,118 +748,49 @@ impl UsageWriter {
 
     fn drain(&self) {
         loop {
-            let next = {
+            let (seq, next, predecessor_written) = {
                 let mut state = self.lock_state();
-                match state.waiting.take() {
-                    Some(next) if next.seq > state.written_seq => next,
-                    Some(_) => continue,
-                    None => {
-                        state.running = false;
-                        return;
-                    }
-                }
+                let Some((seq, next)) = state.waiting.take() else {
+                    state.running = false;
+                    return;
+                };
+                (
+                    seq,
+                    next,
+                    state
+                        .durable_seq
+                        .is_some_and(|last| last.checked_add(1) == Some(seq)),
+                )
             };
-            let written = match next.to_bytes() {
-                Ok(bytes) => match write_bytes_atomic_private(&next.path, &bytes) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %next.path.display(),
-                            error = ?err,
-                            "failed to persist usage ledger"
-                        );
-                        false
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(error = ?err, "failed to serialize usage ledger");
-                    false
-                }
-            };
-            if written {
-                let mut state = self.lock_state();
-                state.written_seq = state.written_seq.max(next.seq);
-            }
+            let written = (self.write)(next, predecessor_written);
+            // A failed append may leave a partial line. The next write must replace the file.
+            self.lock_state().durable_seq = written.then_some(seq);
         }
     }
 }
 
-/// Writes `tool-failures.jsonl` snapshots off the async runtime, coalescing rapid bursts so only
-/// the newest ledger snapshot waits behind an in-flight write.
-#[derive(Debug, Default)]
-struct ToolFailureWriter {
-    state: Mutex<ToolFailureWriterState>,
-}
-
-#[derive(Debug, Default)]
-struct ToolFailureWriterState {
-    queue: VecDeque<(u64, PendingLedgerFlush)>,
-    running: bool,
-    written_seq: u64,
-}
-
-impl ToolFailureWriter {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ToolFailureWriterState> {
-        match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+fn write_usage_snapshot(next: PreparedLedger, _: bool) -> bool {
+    match next.to_bytes() {
+        Ok(bytes) => match write_bytes_atomic_private(&next.path, &bytes) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(path = %next.path.display(), error = ?err, "failed to persist usage ledger");
+                false
+            }
+        },
+        Err(err) => {
+            tracing::warn!(error = ?err, "failed to serialize usage ledger");
+            false
         }
     }
+}
 
-    fn submit(self: &Arc<Self>, seq: u64, flush: PendingLedgerFlush) {
-        {
-            let mut state = self.lock_state();
-            if seq <= state.written_seq
-                || state
-                    .queue
-                    .back()
-                    .is_some_and(|(waiting_seq, _)| *waiting_seq >= seq)
-            {
-                return;
-            }
-            if matches!(flush, PendingLedgerFlush::RewriteAll { .. }) {
-                state.queue.clear();
-            }
-            state.queue.push_back((seq, flush));
-            if state.running {
-                return;
-            }
-            state.running = true;
-        }
-        let writer = Arc::clone(self);
-        let job = move || writer.drain();
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn_blocking(job)),
-            Err(_) => job(),
-        }
-    }
-
-    fn drain(&self) {
-        loop {
-            let (seq, next) = {
-                let mut state = self.lock_state();
-                match state.queue.pop_front() {
-                    Some((seq, next)) if seq > state.written_seq => (seq, next),
-                    Some(_) => continue,
-                    None => {
-                        state.running = false;
-                        return;
-                    }
-                }
-            };
-            match next.flush() {
-                Ok(()) => {
-                    let mut state = self.lock_state();
-                    state.written_seq = state.written_seq.max(seq);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %next.path().display(),
-                        error = ?err,
-                        "failed to persist tool-failures.jsonl ledger"
-                    );
-                }
-            }
+fn write_tool_failure_snapshot(next: PendingLedgerFlush, predecessor_written: bool) -> bool {
+    match next.flush(predecessor_written) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path = %next.path().display(), error = ?err, "failed to persist tool-failures.jsonl ledger");
+            false
         }
     }
 }
@@ -873,8 +809,8 @@ pub struct TelemetryHub {
     persist_lock: Mutex<u64>,
     context_persist_lock: Mutex<u64>,
     pricing_persist_lock: Mutex<u64>,
-    usage_writer: Arc<UsageWriter>,
-    tool_failure_writer: Arc<ToolFailureWriter>,
+    usage_writer: Arc<SnapshotWriter<PreparedLedger>>,
+    tool_failure_writer: Arc<SnapshotWriter<PendingLedgerFlush>>,
     /// One permit per full-context capture allowed to wait for, or be in, its disk write.
     context_write_slots: Arc<Semaphore>,
     settings_path: Option<PathBuf>,
@@ -970,8 +906,8 @@ impl TelemetryHub {
             persist_lock: Mutex::new(0),
             context_persist_lock: Mutex::new(0),
             pricing_persist_lock: Mutex::new(0),
-            usage_writer: Arc::new(UsageWriter::default()),
-            tool_failure_writer: Arc::new(ToolFailureWriter::default()),
+            usage_writer: Arc::new(SnapshotWriter::new(write_usage_snapshot)),
+            tool_failure_writer: Arc::new(SnapshotWriter::new(write_tool_failure_snapshot)),
             context_write_slots,
             settings_path,
             notify_tx,
@@ -1035,7 +971,7 @@ impl TelemetryHub {
     /// Hands a usage ledger snapshot to the background writer.
     fn persist_usage(&self, prepared: Option<PreparedLedger>) {
         if let Some(prepared) = prepared {
-            self.usage_writer.submit(prepared);
+            self.usage_writer.submit(prepared.seq, prepared);
         }
     }
 
@@ -4308,7 +4244,65 @@ fn prune_orphan_payload_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liftgate_types::telemetry::TaskProtocol;
+    use liftgate_tool_failures::{ToolFailureInput, ToolFailureLedger};
+    use liftgate_types::telemetry::{
+        TaskProtocol, ToolCallErrorKind, ToolCallRoute, ToolCallStatus,
+    };
+
+    #[test]
+    fn newer_failure_snapshot_preserves_earlier_rows_and_supersedes_clear()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("lg-failure-writer-{}", uuid::Uuid::new_v4()));
+        let path = root.join(liftgate_tool_failures::TOOL_FAILURES_FILE_NAME);
+        let mut ledger = ToolFailureLedger::open(Some(path.clone()), Default::default());
+        let mut record = |call_id| {
+            ledger
+                .record(ToolFailureInput {
+                    recorded_at_unix_ms: 100,
+                    call_id,
+                    task_id: "turn",
+                    provider_id: "agy",
+                    model_id: "gemini",
+                    harness_profile: "codex",
+                    orchestrator_mode: None,
+                    route: ToolCallRoute::ClientRoundtrip,
+                    wire_tool_name: "exec_command",
+                    client_tool_name: None,
+                    status: ToolCallStatus::Error,
+                    error_kind: ToolCallErrorKind::ToolError,
+                    v4a_auto_repaired: false,
+                    output_text: "exec_command failed: missing executable",
+                })
+                .1
+                .ok_or("expected disk-backed failure snapshot")
+        };
+        let earlier = record("call_earlier")?;
+        let later = record("call_later")?;
+        let writer = Arc::new(SnapshotWriter::new(write_tool_failure_snapshot));
+        writer.submit(2, later.clone());
+        writer.submit(1, earlier);
+
+        let loaded = ToolFailureLedger::open(Some(path.clone()), Default::default());
+        let entries = loaded.entries_newest_first(10);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|row| row.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["call_later", "call_earlier"]
+        );
+
+        writer.submit(
+            3,
+            ledger
+                .clear()
+                .ok_or("expected disk-backed clear snapshot")?,
+        );
+        writer.submit(2, later);
+        assert!(ToolFailureLedger::open(Some(path), Default::default()).is_empty());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn set_tool_context_attributes_harness_to_active_and_recent_task() {

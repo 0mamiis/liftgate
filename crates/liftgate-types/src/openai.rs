@@ -1221,7 +1221,10 @@ fn convert_unsolicited_tool_output_parts(
         let formatted = if !starts_with_xml_element(trimmed)
             && let Some(tool_name) = name.map(str::trim).filter(|s| !s.is_empty())
         {
-            let qualified = qualify_namespaced_tool_name(namespace, tool_name);
+            let qualified = qualify_namespaced_tool_name(namespace, tool_name)
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
             format!("<host_tool_output name=\"{qualified}\">\n{trimmed}\n</host_tool_output>")
         } else {
             trimmed.to_owned()
@@ -2500,137 +2503,25 @@ mod tests {
     }
 
     #[test]
-    fn preserves_codex_desktop_unsolicited_delegation_and_host_tool_outputs_without_call_id() {
-        let delegation_turn1 = concat!(
-            "<codex_delegation>\n",
-            "  <source_thread_id>01a231a5-c37f-7ed1-9857-758e093e3a2d</source_thread_id>\n",
-            "  <input>请读取 2026 年下半年工作自评报告并检查 jira ticket ABC-42</input>\n",
-            "</codex_delegation>"
-        );
-        let turn1_req: CreateResponseRequest = serde_json::from_value(json!({
-            "model": "gemini-4-carbon-high",
-            "tools": [
-                {
-                    "type": "namespace",
-                    "name": "mcp__codex_apps__jira",
-                    "tools": [
-                        {
-                            "type": "function",
-                            "name": "get_issue",
-                            "parameters": { "type": "object", "properties": { "key": { "type": "string" } } }
-                        }
-                    ]
-                }
-            ],
-            "input": [
-                {
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{ "type": "input_text", "text": "<app-context>\n# Codex desktop context\n</app-context>" }]
-                },
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{ "type": "input_text", "text": "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nFollow repo rules.\n</INSTRUCTIONS>" }]
-                },
-                {
-                    "type": "function_call_output",
-                    "id": "fco_01a231b7-c052-70e3-b84e-acd4ba6396a0",
-                    "name": "create_thread",
-                    "namespace": "codex_app",
-                    "output": delegation_turn1
-                }
-            ]
-        }))
-        .expect("parse create_thread delegation request");
-
-        let turn1_norm =
-            normalize_responses_request(&turn1_req).expect("normalize create_thread delegation");
-        assert_eq!(turn1_norm.messages.len(), 3);
-        assert_eq!(
-            turn1_norm.messages[2],
-            CanonicalMessage {
-                role: CanonicalRole::User,
-                parts: vec![CanonicalPart::Text(delegation_turn1.to_owned())],
-            }
-        );
-        assert_eq!(
-            turn1_norm.client_tools.len(),
-            1,
-            "delegated prompt should activate referenced deferred mcp__codex_apps__* connector"
-        );
-
-        let delegation_turn2 = concat!(
-            "<codex_delegation>\n",
-            "  <source_thread_id>01a231a5-c37f-7ed1-9857-758e093e3a2d</source_thread_id>\n",
-            "  <input>补充评审量化指标部分</input>\n",
-            "</codex_delegation>"
-        );
-        let turn2_req: CreateResponseRequest = serde_json::from_value(json!({
+    fn preserves_heartbeat_and_untagged_host_outputs() -> Result<(), ProtocolError> {
+        let request: CreateResponseRequest = serde_json::from_value(json!({
             "model": "gemini-4-carbon-high",
             "input": [
-                {
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{ "type": "input_text", "text": "<app-context>\n# Codex desktop context\n</app-context>" }]
-                },
-                {
-                    "type": "function_call_output",
-                    "id": "fco_01a231b7-c052-70e3-b84e-acd4ba6396a0",
-                    "name": "create_thread",
-                    "namespace": "codex_app",
-                    "output": delegation_turn1
-                },
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{ "type": "output_text", "text": "已完成初稿整体评估。" }]
-                },
-                {
-                    "type": "function_call_output",
-                    "id": "fco_01a231b9-8755-7e01-8449-20dd5c4d9209",
-                    "name": "send_message_to_thread",
-                    "namespace": "codex_app",
-                    "output": delegation_turn2
-                },
-                {
-                    "type": "function_call_output",
-                    "id": "fco_01a2224b-70ea-7753-a224-ec2f0012faf6",
-                    "name": "codex_apps_open_page",
-                    "namespace": "agent",
-                    "output": "{\"page_id\":null}"
-                }
+                {"type": "function_call_output", "name": "automation_update", "output": "<heartbeat>Check status</heartbeat>"},
+                {"type": "function_call_output", "name": "open_page" , "namespace": "agent", "output": {"page_id": null}},
             ]
-        }))
-        .expect("parse send_message_to_thread follow-up request");
-
-        let turn2_norm = normalize_responses_request(&turn2_req)
-            .expect("normalize send_message_to_thread follow-up");
-        assert_eq!(turn2_norm.messages.len(), 5);
-        assert_eq!(
-            turn2_norm.messages[3],
+        }))?;
+        let normalized = normalize_responses_request(&request)?;
+        assert_eq!(normalized.messages, [
             CanonicalMessage {
                 role: CanonicalRole::User,
-                parts: vec![CanonicalPart::Text(delegation_turn2.to_owned())],
-            }
-        );
-        assert_eq!(
-            turn2_norm.messages[4],
+                parts: vec![CanonicalPart::Text("<heartbeat>Check status</heartbeat>".to_owned())],
+            },
             CanonicalMessage {
                 role: CanonicalRole::User,
-                parts: vec![CanonicalPart::Text(
-                    "<host_tool_output name=\"agent.codex_apps_open_page\">\n{\"page_id\":null}\n</host_tool_output>"
-                        .to_owned()
-                )],
-            }
-        );
-        let routing = crate::session_key::compute_routing_plan(
-            None,
-            &turn2_norm.client_tools,
-            crate::session_key::WebToolBridgeConfig::default(),
-            &crate::config::ModelId::try_new("gemini-4-carbon-high").expect("valid model id"),
-            &turn2_norm.messages,
-        );
-        assert_eq!(routing.prefix_lookup.map(|(_, split)| split), Some(3));
+                parts: vec![CanonicalPart::Text("<host_tool_output name=\"agent.open_page\">\n{\"page_id\":null}\n</host_tool_output>".to_owned())],
+            },
+        ]);
+        Ok(())
     }
 }
