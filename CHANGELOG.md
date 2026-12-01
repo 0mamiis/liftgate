@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-02
+
+### Changed
+
+- Extracted shared Desktop model selection, HTTP/SSE transport, process supervision, ACP banner filtering, V4A patch handling and TypeScript tool declaration compaction into workspace crates. The existing public entry points remain available.
+
+### Fixed
+
+- `lg cd` writes a Claude Desktop 6.x gateway profile, groups model variants under one Effort selector, and pins picker slots across catalog refreshes. Existing encoded Desktop routes remain supported.
+- Claude Desktop title requests use the configured title model. Turning thinking off selects the low model tier when available and preserves the caller's choice on native providers.
+
 ## [0.3.9] - 2026-12-02
 
 ### Changed

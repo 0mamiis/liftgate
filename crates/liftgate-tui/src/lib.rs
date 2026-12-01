@@ -2,11 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-#[path = "render.rs"]
 pub(crate) mod render;
-#[path = "tui.rs"]
 pub(crate) mod tui;
-#[path = "ui.rs"]
 pub(crate) mod ui;
 
 use std::ffi::OsString;

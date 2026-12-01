@@ -74,7 +74,7 @@ pub fn resolve_model_id(
     default_model: &ModelId,
 ) -> ModelId {
     let Some(raw_input) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
-        return apply_effort_to_base(default_model.as_str(), effort_hint, available)
+        return resolve_effort_family(default_model.as_str(), effort_hint, available)
             .unwrap_or_else(|| default_model.clone());
     };
     let raw_stripped = strip_context_window_tag(raw_input);
@@ -106,7 +106,7 @@ pub fn resolve_model_id(
     }
 
     // 2. Prefix + effort match (e.g. `gemini-4-carbon` or `claude-sonnet-5-5` + effort)
-    if let Some(id) = apply_effort_to_base(raw, effort_hint, available) {
+    if let Some(id) = resolve_effort_family(raw, effort_hint, available) {
         return id;
     }
 
@@ -163,7 +163,7 @@ pub fn resolve_model_id(
     }
 
     // 5. Fallback to default model (applying caller's effort hint if possible)
-    apply_effort_to_base(default_model.as_str(), effort_hint, available)
+    resolve_effort_family(default_model.as_str(), effort_hint, available)
         .unwrap_or_else(|| default_model.clone())
 }
 
@@ -304,7 +304,7 @@ fn select_claude_family_model(
     }
 
     let (_, best_base) = best_version?;
-    if let Some(id) = apply_effort_to_base(
+    if let Some(id) = resolve_effort_family(
         best_base,
         Some(effort_hint.unwrap_or(ReasoningEffort::High)),
         available,
@@ -336,7 +336,9 @@ fn select_claude_family_model(
     ModelId::try_new(&chosen.model_id).ok()
 }
 
-fn apply_effort_to_base(
+/// Selects a variant within one model family without applying harness aliases.
+#[must_use]
+pub fn resolve_effort_family(
     base_or_full: &str,
     effort: Option<ReasoningEffort>,
     available: &[AvailableModel],
@@ -344,10 +346,10 @@ fn apply_effort_to_base(
     let base = strip_known_effort_suffix(base_or_full);
     let target_efforts: &[&str] = match effort {
         Some(ReasoningEffort::XHigh) => &["xhigh", "high", "medium", "low"],
-        Some(ReasoningEffort::High) => &["high", "medium", "low"],
-        Some(ReasoningEffort::Medium) => &["medium", "high", "low"],
-        Some(ReasoningEffort::Low) => &["low", "medium", "high"],
-        None => &["high", "medium", "low"],
+        Some(ReasoningEffort::High) => &["high", "medium", "low", "xhigh"],
+        Some(ReasoningEffort::Medium) => &["medium", "high", "low", "xhigh"],
+        Some(ReasoningEffort::Low) => &["low", "medium", "high", "xhigh"],
+        None => &["high", "medium", "low", "xhigh"],
     };
 
     for suffix in target_efforts {
@@ -410,7 +412,7 @@ pub fn strip_model_effort_and_window_tags(
     (std::borrow::Cow::Borrowed(base), effort)
 }
 
-fn strip_context_window_tag(model: &str) -> &str {
+pub fn strip_context_window_tag(model: &str) -> &str {
     for suffix in [
         "[1m]", "[1M]", "[500k]", "[500K]", "[280k]", "[280K]", "[200k]", "[200K]", "[128k]",
         "[128K]",

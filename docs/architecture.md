@@ -170,7 +170,13 @@ working directory.
 | Path | Owns |
 | --- | --- |
 | `crates/liftgate-codemode-js` | zero-dependency Code Mode JavaScript healer (template literals, V4A patches) and the bare-V8 `btoa`/`atob` polyfill |
-| `crates/liftgate-prompt-compact` | zero-dependency structural prompt, XML `<skills>`/`<docs>` catalog, and lossless TypeScript SDK compaction primitives |
+| `crates/liftgate-prompt-compact` | structural prompt and XML skills/docs catalog compaction |
+| `crates/liftgate-ts-sdk-compact` | lossless TypeScript tool declaration compaction |
+| `crates/liftgate-v4a` | validation and repair shared by native and streamed patch tools |
+| `crates/liftgate-desktop-catalog` | immutable Claude Desktop slot plans, picker metadata and gateway profile generation |
+| `crates/liftgate-acp-banners` | streaming ACP banner classification for direct and suspended turns |
+| `crates/liftgate-process-group` | shared child-process supervision on Unix and Windows |
+| `crates/liftgate-http-transport` | bounded HTTP and SSE transport shared by the native provider codecs |
 | `crates/liftgate-tool-parser` | streaming `<agy_tool_call>` parser and V4A `apply_patch` validator, unified-diff converter and repairer |
 | `crates/liftgate-types` | protocol, wire, provider and config types (`ProviderCapabilities`, `OptimizationPolicy`, route specs): no async runtime, HTTP or I/O |
 | `crates/liftgate-tool-virtualizer` | zero-cost, trait-driven (`HarnessToolProfile`) 3-tier tool virtualizer for loopback MCP (`mcp_lg_*`) and native API tools, slack-slot backfill, 0-RTT search index and preflight validator: no async runtime, HTTP or I/O |
@@ -204,7 +210,12 @@ liftgate-server            -> liftgate-provider-registry, liftgate-provider-http
                               liftgate-tool-virtualizer, liftgate-tool-failures,
                               liftgate-usage-ledger, liftgate-context-capture,
                               liftgate-media-retention
-liftgate-provider-http     -> liftgate-provider-stateful (process supervision)
+liftgate-provider-http     -> liftgate-http-transport, liftgate-provider-stateful
+liftgate-http-transport, liftgate-provider-stateful -> liftgate-process-group
+liftgate-core, liftgate-server -> liftgate-desktop-catalog -> liftgate-types
+liftgate-server -> liftgate-acp-banners
+liftgate-tool-parser -> liftgate-v4a
+liftgate-prompt-compact -> liftgate-ts-sdk-compact
 liftgate-provider-quota    -> liftgate-provider-stateful (process supervision, JSON-RPC)
 all of the above           -> liftgate-types -> liftgate-tool-parser,
                               liftgate-prompt-compact, liftgate-codemode-js
