@@ -763,6 +763,9 @@ pub fn extract_header_session_keys(headers: &HeaderMap) -> Vec<String> {
         ("x-opencode-session-id", "sess:id:"),
         ("x-omp-session", "sess:id:"),
         ("x-omp-session-id", "sess:id:"),
+        ("x-pi-session-id", "sess:id:"),
+        ("x-dsh-session-id", "sess:id:"),
+        ("x-session-affinity", "sess:id:"),
         ("x-claude-session-id", "sess:id:"),
         ("x-session-id", "sess:id:"),
         ("conversation-id", "sess:id:"),
@@ -805,6 +808,8 @@ fn compute_conversation_anchor_from_pair(
         Some(liftgate_types::harness_prompt::DetectedHarness::ClaudeCode) => "anchor-claude",
         Some(liftgate_types::harness_prompt::DetectedHarness::OpenCode) => "anchor-opencode",
         Some(liftgate_types::harness_prompt::DetectedHarness::Omp) => "anchor-omp",
+        Some(liftgate_types::harness_prompt::DetectedHarness::Pi) => "anchor-pi",
+        Some(liftgate_types::harness_prompt::DetectedHarness::Dsh) => "anchor-dsh",
         Some(liftgate_types::harness_prompt::DetectedHarness::Generic) | None => "anchor-generic",
     };
     let tag_model = ModelId::try_new(harness_tag).ok()?;

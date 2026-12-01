@@ -1,11 +1,13 @@
 //! Async child-process and terminal-window launchers for supported coding harnesses
-//! (`lg cc`, `lg cx`, `lg oc`, `lg omp`), delegating synchronous command discovery,
-//! config generation, and CLI flag classification to `liftgate-harness`.
+//! (`lg cc`, `lg cx`, `lg oc`, `lg omp`, `lg pi`, `lg dsh`), delegating synchronous command
+//! discovery, config generation, and CLI flag classification to `liftgate-harness`.
 
 mod claude;
 mod codex;
+mod dsh;
 mod omp;
 mod opencode;
+mod pi;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -21,10 +23,12 @@ use crate::terminal::TerminalLaunchSpec;
 
 pub use claude::{prepare_claude_terminal_spec, run_claude};
 pub use codex::{prepare_codex_terminal_spec, run_codex};
+pub use dsh::{prepare_dsh_terminal_spec, run_dsh};
 pub use liftgate_harness::ResolvedCommand;
 pub(crate) use liftgate_harness::codex::toml_inline_string;
 pub use omp::{prepare_omp_terminal_spec, run_omp};
 pub use opencode::{prepare_opencode_terminal_spec, run_opencode};
+pub use pi::{prepare_pi_terminal_spec, run_pi};
 
 pub(super) const DEFAULT_REQUEST_TIMEOUT_MS: u64 = DEFAULT_TURN_TIMEOUT_SECS * 1_000;
 
@@ -44,6 +48,14 @@ pub fn resolve_opencode_command(explicit: Option<&Path>) -> Result<ResolvedComma
 
 pub fn resolve_omp_command(explicit: Option<&Path>) -> Result<ResolvedCommand, CliError> {
     Ok(liftgate_harness::omp::resolve_omp_command(explicit)?)
+}
+
+pub fn resolve_pi_command(explicit: Option<&Path>) -> Result<ResolvedCommand, CliError> {
+    Ok(liftgate_harness::pi::resolve_pi_command(explicit)?)
+}
+
+pub fn resolve_dsh_command(explicit: Option<&Path>) -> Result<ResolvedCommand, CliError> {
+    Ok(liftgate_harness::dsh::resolve_dsh_command(explicit)?)
 }
 
 pub(super) fn command_from_terminal_spec(spec: &TerminalLaunchSpec) -> Command {

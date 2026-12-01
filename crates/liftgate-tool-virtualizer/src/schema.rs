@@ -72,6 +72,21 @@ pub fn code_mode_exec_input_schema() -> Value {
     })
 }
 
+/// Input JSON Schema synthesized for Pi (`@earendil-works/pi-coding-agent`) freeform `codemode` tools.
+#[must_use]
+pub fn pi_codemode_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": "Raw JavaScript source code to execute in Pi's QuickJS codemode sandbox (do not wrap in markdown code fences; supports top-level `await` and `return`, `await tools.<name>(args)`, `ALL_TOOLS`, `searchTools(query)`, `await describeTool(name)`, `text(value)`, `image(...)`, `exit()`, `store(key, value)` / `load(key)`, `btoa`/`atob`, and optional first-line `// @options: {\"max_output_tokens\": 2000, \"timeout_ms\": 60000}`; no Node `fs`/`process`/`Buffer`/timers)."
+            }
+        },
+        "required": ["code"]
+    })
+}
+
 /// Input JSON Schema synthesized for freeform `apply_patch` tools exposed natively over JSON MCP.
 #[must_use]
 pub fn apply_patch_input_schema() -> Value {

@@ -1972,6 +1972,28 @@ pub fn build_native_api_bridge_rules(
                     "- OMP Polyglot Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{mcp_name}` cell (js: `await Promise.all([tool.read(...), tool.grep(...), sh(...)])`; py: `await tool.<name>(args)` / `sh(...)`), print only what you need (<= 8 KB) and keep raw state in kernel variables. Call top-level tools directly only for a single step, or for `edit`/`write` after reading the target lines via `tool.read` inside `{mcp_name}`.\n"
                 ));
             }
+            McpOrchestratorContract::PiCodemode {
+                mcp_name,
+                only_mode,
+            } => {
+                out.push_str(&format!(
+                    "- Pi Code Mode (`{mcp_name}`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{mcp_name}` QuickJS script (`await Promise.all([tools.read(...), tools.bash(...), ...])`, `text(...)` / `return`, `store`/`load`, optional line-1 `// @options: {{\"max_output_tokens\": 2000, \"timeout_ms\": 60000}}`) without markdown fences, keeping output <= 8 KB."
+                ));
+                if only_mode {
+                    out.push_str(&format!(
+                        " Direct workspace tools are hidden under `codemode.mode = \"only\"`; reach `tools.read`, `tools.bash`, `tools.edit`, `tools.write`, and MCP tools inside `{mcp_name}`.\n"
+                    ));
+                } else {
+                    out.push_str(
+                        " Call top-level `edit`/`write` directly for surgical 1-2 file mutations, or single-step calls.\n",
+                    );
+                }
+            }
+            McpOrchestratorContract::DshRunCode { mcp_name } => {
+                out.push_str(&format!(
+                    "- DeepSeek Harness PTC Code Mode (`{mcp_name}`) is the default for workspace work: pass erasable TypeScript statements in `{{\"code\": \"...\", \"description\": \"...\"}}` (no markdown fences, no `console.*`, no top-level `return`), fan out parallel-safe `await tools.<name>(args)` calls with `Promise.all(...)`, reuse persistent top-level bindings, and emit <= 8 KB via `inspect(...values)`.\n"
+                ));
+            }
         }
     }
     if has_virtualized_dispatch {
@@ -2157,6 +2179,24 @@ pub fn build_grok_acp_bridge_rules(
             McpOrchestratorContract::OmpPolyglotEval { .. } => {
                 out.push_str(&format!(
                     "- OMP Polyglot Code Mode (`{prefix}eval` via `use_tool`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{prefix}eval` cell (`await Promise.all([tool.read(...), tool.grep(...), sh(...)])`), printing only what you need; call other `{prefix}*` tools directly only for a single step or for edits.\n"
+                ));
+            }
+            McpOrchestratorContract::PiCodemode {
+                mcp_name,
+                only_mode,
+            } => {
+                out.push_str(&format!(
+                    "- Pi Code Mode (`{prefix}{mcp_name}` via `use_tool`) is the default for workspace work: run any step that needs 2+ reads, searches, or shell commands as ONE `{prefix}{mcp_name}` QuickJS script (`await Promise.all([tools.read(...), tools.bash(...), ...])` in `tool_input.code` without markdown fences), returning <= 8 KB{}.\n",
+                    if only_mode {
+                        " (`codemode.mode = \"only\"` hides direct workspace tools; reach them via `tools.*`)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            McpOrchestratorContract::DshRunCode { mcp_name } => {
+                out.push_str(&format!(
+                    "- DeepSeek Harness PTC Code Mode (`{prefix}{mcp_name}` via `use_tool`) is the default for workspace work: pass erasable TypeScript statements in `tool_input` (`code` + `description`, no markdown fences, no `console.*`, no top-level `return`), call `await tools.<name>(args)`, and emit <= 8 KB via `inspect(...values)`.\n"
                 ));
             }
         }

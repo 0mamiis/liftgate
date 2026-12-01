@@ -24,8 +24,9 @@ use crate::canonical::{
     ProtocolDeveloperSlotKind,
 };
 use crate::session_key::{
-    is_code_mode_custom_exec, is_codex_exec_orchestrator_tool, is_omp_eval_orchestrator_tool,
-    is_opencode_execute_orchestrator_tool, strip_billing_noise, wrap_developer_instructions_block,
+    is_code_mode_custom_exec, is_codex_exec_orchestrator_tool, is_dsh_run_code_orchestrator_tool,
+    is_omp_eval_orchestrator_tool, is_opencode_execute_orchestrator_tool,
+    is_pi_codemode_orchestrator_tool, strip_billing_noise, wrap_developer_instructions_block,
 };
 
 /// Minimum UTF-8 byte length above which a harness's primary `system` / `instructions` slot is
@@ -72,6 +73,22 @@ Workspace & response contract (be terse, accurate, and evidence-first):
 - When using `omp`'s `edit` tool with hashline anchors, always copy exact `LINE#TAG` anchors returned by `read` (never invent tags).
 - Reference code as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
 
+/// Persona-neutral Pi (`pi` / `@earendil-works/pi-coding-agent`) workspace contract (`< 550B`).
+pub const PI_DISTILLED_PROMPT: &str = "\
+Workspace & response contract (be concise, direct, and accurate):
+- Inspect files before editing, keep changes minimal and idiomatic, verify with targeted checks, and never commit or push unless asked.
+- Honor `<project_context>`, `<project_instructions>`, `<addendum>`, `AGENTS.md`, `CLAUDE.md`, and active skills.
+- When calling `edit`, pass exact literal `edits: [{ oldText, newText }]` slices from the current file.
+- Format replies in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
+
+/// Persona-neutral DeepSeek Harness (`dsh` / `@deepseek-ai/dsh`) workspace contract (`< 600B`).
+pub const DSH_DISTILLED_PROMPT: &str = "\
+Workspace & response contract (be direct, accurate, and concise):
+- Inspect workspace files before editing, fix root causes cleanly within scope, verify with targeted checks, and never commit or push unless asked.
+- Honor `<system-reminder>` workspace instructions (`AGENTS.md` / `CLAUDE.md`), active goals, and Plan Mode (`exit_plan_mode`) rules.
+- Prefer `apply_patch` (`*** Begin Patch` ... `*** End Patch` in `input`) for multi-hunk/multi-file edits and `edit` (`file_path`, `old_string`, `new_string`) for single replacements.
+- Format replies in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
+
 const LEGACY_DISTILLED_PROMPTS: &[&str] = &[
     "\
 You are a coding agent running in the Codex CLI. Be precise, safe, and concise.
@@ -116,6 +133,8 @@ pub enum DetectedHarness {
     ClaudeCode,
     OpenCode,
     Omp,
+    Pi,
+    Dsh,
     Generic,
 }
 
@@ -128,6 +147,8 @@ impl DetectedHarness {
             Self::ClaudeCode => "claude-code",
             Self::OpenCode => "opencode",
             Self::Omp => "omp",
+            Self::Pi => "pi",
+            Self::Dsh => "dsh",
             Self::Generic => "generic",
         }
     }
@@ -142,6 +163,8 @@ pub const fn distilled_harness_system_prompt(harness: DetectedHarness) -> Option
         DetectedHarness::ClaudeCode => Some(CLAUDE_CODE_DISTILLED_PROMPT),
         DetectedHarness::OpenCode => Some(OPENCODE_DISTILLED_PROMPT),
         DetectedHarness::Omp => Some(OMP_DISTILLED_PROMPT),
+        DetectedHarness::Pi => Some(PI_DISTILLED_PROMPT),
+        DetectedHarness::Dsh => Some(DSH_DISTILLED_PROMPT),
         DetectedHarness::Generic => None,
     }
 }
@@ -283,9 +306,11 @@ fn is_opencode_string_shell_spec(spec: &CanonicalToolSpec) -> bool {
 enum FileToolConvention {
     /// OpenCode's camelCase `filePath` / `oldString`.
     OpenCode,
-    /// Another harness's naming: dsh's `file_path` / `old_string`, or pi's
-    /// `edits: [{ oldText, newText }]`.
-    Foreign,
+    /// Pi (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-coding-agent`):
+    /// `path` plus `edits: [{ oldText, newText }]` (or `oldText`).
+    Pi,
+    /// DeepSeek Harness (`@deepseek-ai/dsh`) or snake_case file tools: `file_path` / `old_string`.
+    Dsh,
 }
 
 /// Classifies a lowercase file tool by its parameter names; `None` when the tool is not a file
@@ -302,11 +327,19 @@ fn file_tool_convention(spec: &CanonicalToolSpec) -> Option<FileToolConvention> 
     let props = schema.get("properties")?.as_object()?;
     if props.contains_key("filePath") || props.contains_key("oldString") {
         Some(FileToolConvention::OpenCode)
-    } else if ["file_path", "old_string", "oldText", "edits"]
-        .into_iter()
-        .any(|key| props.contains_key(key))
+    } else if props.contains_key("oldText")
+        || props.get("edits").is_some_and(|edits| {
+            edits
+                .get("items")
+                .and_then(|items| items.get("properties"))
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|ep| ep.contains_key("oldText") || ep.contains_key("newText"))
+                || edits.get("type").and_then(serde_json::Value::as_str) == Some("array")
+        })
     {
-        Some(FileToolConvention::Foreign)
+        Some(FileToolConvention::Pi)
+    } else if props.contains_key("file_path") || props.contains_key("old_string") {
+        Some(FileToolConvention::Dsh)
     } else {
         None
     }
@@ -343,14 +376,34 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
     let mut omp_primary_score: u32 = 0;
     let mut omp_secondary_score: u32 = 0;
 
+    let mut has_pi_strong_identity = false;
+    let mut has_pi_file_schema = false;
+    let mut pi_score: u32 = 0;
+
+    let mut has_dsh_strong_identity = false;
+    let mut has_dsh_file_schema = false;
+    let mut has_dsh_distinct_companion = false;
+    let mut dsh_companion_count: u32 = 0;
+    let mut dsh_score: u32 = 0;
+
     for spec in client_tools {
         let name = spec.name.as_str();
         match file_tool_convention(spec) {
             Some(FileToolConvention::OpenCode) => has_opencode_file_schema = true,
-            Some(FileToolConvention::Foreign) => has_foreign_file_schema = true,
+            Some(FileToolConvention::Pi) => {
+                has_pi_file_schema = true;
+                has_pi_strong_identity = true;
+                has_foreign_file_schema = true;
+                pi_score = pi_score.saturating_add(5);
+            }
+            Some(FileToolConvention::Dsh) => {
+                has_dsh_file_schema = true;
+                has_foreign_file_schema = true;
+                dsh_score = dsh_score.saturating_add(2);
+            }
             None => {}
         }
-        if (is_code_mode_custom_exec(spec) && name != "execute")
+        if (is_code_mode_custom_exec(spec) && !matches!(name, "execute" | "codemode"))
             || is_codex_exec_orchestrator_tool(spec)
             || matches!(
                 name,
@@ -553,10 +606,138 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
         {
             omp_secondary_score = omp_secondary_score.saturating_add(2);
         }
+
+        if is_pi_codemode_orchestrator_tool(spec)
+            || spec.description.as_deref().is_some_and(|d| {
+                d.contains("PI_SESSION_ID")
+                    || d.contains("PI_CODING_AGENT")
+                    || d.contains("https://pi.dev/")
+            })
+        {
+            has_pi_strong_identity = true;
+            pi_score = pi_score.saturating_add(5);
+        } else if matches!(
+            name,
+            "read"
+                | "bash"
+                | "powershell"
+                | "edit"
+                | "write"
+                | "grep"
+                | "find"
+                | "ls"
+                | "tool_search"
+        ) {
+            pi_score = pi_score.saturating_add(2);
+        }
+
+        if is_dsh_run_code_orchestrator_tool(spec)
+            || matches!(
+                name,
+                "cordis_inspect"
+                    | "plugin_manager"
+                    | "plugin_market"
+                    | "list_subagent_models"
+                    | "subagent_oar"
+                    | "session_event_read"
+                    | "session_event_search"
+                    | "session_event_trace"
+                    | "load_workspace_dependencies"
+                    | "user_terminal_list"
+                    | "user_terminal_read"
+                    | "str_replace_editor"
+                    | "ralph"
+            )
+            || name.starts_with("stagehand_")
+            || name.starts_with("im_")
+        {
+            has_dsh_strong_identity = true;
+            dsh_score = dsh_score.saturating_add(5);
+        } else if matches!(
+            name,
+            "pwsh"
+                | "read_image"
+                | "todo_write"
+                | "ask_user_question"
+                | "exit_plan_mode"
+                | "job_list"
+                | "job_output"
+                | "job_kill"
+                | "present"
+                | "interrupt_agent"
+                | "list_agents"
+                | "create_goal"
+                | "get_goal"
+                | "update_goal"
+                | "schedule_create"
+                | "schedule_edit"
+                | "schedule_list"
+                | "schedule_view"
+                | "team_task_create"
+                | "team_task_get"
+                | "team_task_list"
+                | "team_task_update"
+                | "terminal_open"
+                | "terminal_read"
+                | "terminal_send"
+                | "terminal_close"
+                | "terminal_list"
+                | "terminal_signal"
+                | "list_session"
+                | "list_workspace"
+                | "session_search"
+                | "session_trace"
+                | "session_send_message"
+                | "enter_worktree"
+                | "exit_worktree"
+                | "document_convert"
+                | "document_recalculate"
+                | "document_render"
+        ) {
+            has_dsh_distinct_companion = true;
+            dsh_companion_count = dsh_companion_count.saturating_add(1);
+            dsh_score = dsh_score.saturating_add(3);
+        } else if matches!(
+            name,
+            "read"
+                | "write"
+                | "edit"
+                | "apply_patch"
+                | "glob"
+                | "grep"
+                | "bash"
+                | "lsp"
+                | "skill"
+                | "subagent"
+                | "send_message"
+                | "wait_agent"
+                | "web_search"
+                | "web_fetch"
+                | "workflow"
+        ) {
+            dsh_companion_count = dsh_companion_count.saturating_add(1);
+            dsh_score = dsh_score.saturating_add(1);
+        }
     }
 
     let omp_effective = if has_omp_identity {
         omp_primary_score.saturating_add(omp_secondary_score)
+    } else {
+        0
+    };
+    let pi_effective = if !has_omp_identity && !has_dsh_file_schema && has_pi_strong_identity {
+        pi_score
+    } else {
+        0
+    };
+    let dsh_effective = if !has_omp_identity
+        && !has_claude_strong_identity
+        && (has_dsh_strong_identity
+            || (has_dsh_file_schema
+                && !has_pi_file_schema
+                && (has_dsh_distinct_companion || dsh_companion_count >= 5)))
+    {
+        dsh_score
     } else {
         0
     };
@@ -582,29 +763,21 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
         0
     };
 
-    if omp_effective > codex_effective
-        && omp_effective > claude_effective
-        && omp_effective > opencode_effective
-    {
-        return Some(DetectedHarness::Omp);
+    let candidates = [
+        (omp_effective, DetectedHarness::Omp),
+        (pi_effective, DetectedHarness::Pi),
+        (dsh_effective, DetectedHarness::Dsh),
+        (opencode_effective, DetectedHarness::OpenCode),
+        (codex_effective, DetectedHarness::Codex),
+        (claude_effective, DetectedHarness::ClaudeCode),
+    ];
+    let mut winner: Option<(u32, DetectedHarness)> = None;
+    for (score, harness) in candidates {
+        if score > 0 && winner.is_none_or(|(best, _)| score > best) {
+            winner = Some((score, harness));
+        }
     }
-    if opencode_effective > codex_effective && opencode_effective > claude_effective {
-        return Some(DetectedHarness::OpenCode);
-    }
-    if codex_effective > claude_effective
-        && codex_effective >= opencode_effective
-        && codex_effective > 0
-    {
-        return Some(DetectedHarness::Codex);
-    }
-    if claude_effective > codex_effective
-        && claude_effective >= opencode_effective
-        && claude_effective > 0
-    {
-        return Some(DetectedHarness::ClaudeCode);
-    }
-
-    None
+    winner.map(|(_, harness)| harness)
 }
 
 /// Detects the active caller harness from tool signatures, falling back to `hint` for MCP tool
@@ -966,6 +1139,11 @@ fn is_exact_identity_banner(text: &str) -> bool {
         )
         || normalized.eq_ignore_ascii_case("You are omp's trusted coding assistant")
         || normalized.eq_ignore_ascii_case(
+            "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code",
+        )
+        || (normalized.starts_with("You are a coding agent powered by the ")
+            && normalized.ends_with(" model"))
+        || normalized.eq_ignore_ascii_case(
             "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful",
         )
 }
@@ -993,6 +1171,8 @@ fn looks_like_standalone_base_prompt(inner: &str) -> bool {
             CLAUDE_CODE_DISTILLED_PROMPT,
             OPENCODE_DISTILLED_PROMPT,
             OMP_DISTILLED_PROMPT,
+            PI_DISTILLED_PROMPT,
+            DSH_DISTILLED_PROMPT,
         ]
         .into_iter()
         .any(|distilled| inner_trimmed.starts_with(distilled))
@@ -1013,6 +1193,11 @@ fn looks_like_standalone_base_prompt(inner: &str) -> bool {
         && !inner_trimmed.starts_with("<permissions instructions>")
         && !inner_trimmed.starts_with("<collaboration_mode>")
         && !inner_trimmed.starts_with("<project-context>")
+        && !inner_trimmed.starts_with("<project_context>")
+        && !inner_trimmed.starts_with("<project_instructions")
+        && !inner_trimmed.starts_with("<addendum>")
+        && !inner_trimmed.starts_with("<cwd>")
+        && !inner_trimmed.starts_with("<system-reminder>")
         && !inner_trimmed.starts_with("<INSTRUCTIONS>")
         && !inner_trimmed.starts_with("<env>")
         && !inner_trimmed.starts_with("<environment_context>")
@@ -1045,6 +1230,10 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         ("<env>", "</env>"),
         ("<environment_context>", "</environment_context>"),
         ("<project-context>", "</project-context>"),
+        ("<project_context>", "</project_context>"),
+        ("<addendum>", "</addendum>"),
+        ("<cwd>", "</cwd>"),
+        ("<system-reminder>", "</system-reminder>"),
         ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
         ("<permissions instructions>", "</permissions instructions>"),
     ] {
@@ -1053,6 +1242,22 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         }
         outside_containers =
             transform_tag_blocks(&outside_containers, open_tag, close_tag, |_| None);
+    }
+
+    if !raw.contains("<project_context>") {
+        for block in extract_all_tag_blocks(
+            &outside_containers,
+            "<project_instructions",
+            "</project_instructions>",
+        ) {
+            sections.push(block.trim().to_owned());
+        }
+        outside_containers = transform_tag_blocks(
+            &outside_containers,
+            "<project_instructions",
+            "</project_instructions>",
+            |_| None,
+        );
     }
 
     for app_inner in extract_all_tag_inners(raw, "<app-context>", "</app-context>") {
@@ -1148,6 +1353,15 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
 
     if let Some(inst_from) = extract_instructions_from_tail(raw) {
         sections.push(inst_from);
+    }
+    if let Some(plan_idx) = outside_containers
+        .find("You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode")
+        && let Some(tail) = outside_containers.get(plan_idx..)
+    {
+        let trimmed_plan = tail.trim();
+        if !trimmed_plan.is_empty() {
+            sections.push(trimmed_plan.to_owned());
+        }
     }
     if let Some(git_status) = extract_bounded_git_status(raw) {
         sections.push(git_status);
@@ -2044,6 +2258,14 @@ mod tests {
         ];
         assert_eq!(detect_harness_by_tools(&bare), None);
 
+        let generic_snake_case = vec![
+            tool("read", &["file_path"]),
+            tool("write", &["file_path", "content"]),
+            tool("edit", &["file_path", "old_string", "new_string"]),
+            tool("bash", &["command"]),
+        ];
+        assert_eq!(detect_harness_by_tools(&generic_snake_case), None);
+
         // pi (`@mariozechner/pi-coding-agent`): `path` plus `edits: [{ oldText, newText }]`.
         let pi = vec![
             tool("read", &["path", "offset", "limit"]),
@@ -2060,7 +2282,7 @@ mod tests {
             ),
             tool("write", &["path", "content"]),
         ];
-        assert_eq!(detect_harness_by_tools(&pi), None);
+        assert_eq!(detect_harness_by_tools(&pi), Some(DetectedHarness::Pi));
 
         // dsh (`@deepseek-ai/dsh`): snake_case file tools, `skill`, `subagent`, and the alpha
         // build's `apply_patch` + `wait_agent` that would otherwise read as Codex companions.
@@ -2081,14 +2303,14 @@ mod tests {
             tool("job_list", &[]),
             tool("present", &["path"]),
         ];
-        assert_eq!(detect_harness_by_tools(&dsh), None);
+        assert_eq!(detect_harness_by_tools(&dsh), Some(DetectedHarness::Dsh));
         dsh.extend([
             tool("apply_patch", &["input"]),
             tool("wait_agent", &["id"]),
             tool("read_image", &["file_path"]),
             tool("list_subagent_models", &[]),
         ]);
-        assert_eq!(detect_harness_by_tools(&dsh), None);
+        assert_eq!(detect_harness_by_tools(&dsh), Some(DetectedHarness::Dsh));
 
         // OpenCode v1 (camelCase `filePath` / `oldString`) and v2 (`path` + `oldString` with a
         // string `shell`) stay recognized even without their strong companion tools.
@@ -2487,5 +2709,123 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
             )
         );
         assert!(!omp_distilled.contains("Detailed paragraph about skill triggers"));
+    }
+
+    #[test]
+    fn detects_pi_and_dsh_without_misidentifying_generic_four_tool_callers_and_preserves_context() {
+        // Bare 4-tool snake_case caller without harness-specific companions must remain `None`.
+        let bare_snake = vec![
+            fn_spec(
+                "read",
+                "Read file",
+                json!({"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}}}),
+            ),
+            fn_spec(
+                "write",
+                "Write file",
+                json!({"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}),
+            ),
+            fn_spec(
+                "edit",
+                "Edit file",
+                json!({"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}}}),
+            ),
+            fn_spec(
+                "bash",
+                "Run shell",
+                json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}),
+            ),
+        ];
+        assert_eq!(detect_harness_by_tools(&bare_snake), None);
+
+        // Pi positive signature: `edit` with `edits: [{ oldText, newText }]` + `path`.
+        let pi_tools = vec![
+            fn_spec(
+                "read",
+                "Read file",
+                json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}}}),
+            ),
+            fn_spec(
+                "bash",
+                "Run bash",
+                json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}),
+            ),
+            fn_spec(
+                "edit",
+                "Edit file with oldText/newText replacements",
+                json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}}}),
+            ),
+            fn_spec(
+                "write",
+                "Write file",
+                json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}),
+            ),
+            fn_spec(
+                "codemode",
+                "QuickJS Code Mode",
+                json!({"type":"object","properties":{"code":{"type":"string"}}}),
+            ),
+        ];
+        assert_eq!(
+            detect_harness_by_tools(&pi_tools),
+            Some(DetectedHarness::Pi)
+        );
+
+        // DSH positive signature: snake_case file tools + DSH companions (`todo_write`, `subagent`, `run_code`).
+        let mut dsh_tools = bare_snake;
+        dsh_tools.push(fn_spec(
+            "todo_write",
+            "Write todos",
+            json!({"type":"object","properties":{"todos":{"type":"array"}}}),
+        ));
+        dsh_tools.push(fn_spec(
+            "subagent",
+            "Run subagent",
+            json!({"type":"object","properties":{"prompt":{"type":"string"}}}),
+        ));
+        dsh_tools.push(fn_spec(
+            "run_code",
+            "PTC TypeScript REPL",
+            json!({"type":"object","properties":{"code":{"type":"string"},"description":{"type":"string"}}}),
+        ));
+        assert_eq!(
+            detect_harness_by_tools(&dsh_tools),
+            Some(DetectedHarness::Dsh)
+        );
+
+        // Pi prompt distillation preserves `<project_context>`, `<addendum>`, and `<cwd>`.
+        let pi_raw = format!(
+            "You are an expert coding assistant operating inside pi, a coding agent harness.\n\
+             <tools>\n{}\n</tools>\n\
+             <rules>\n{}\n</rules>\n\
+             <addendum>\nAlways run targeted tests before answering.\n</addendum>\n\
+             <project_context>\n<project_instructions path=\"/repo/AGENTS.md\">\nUse snake_case.\n</project_instructions>\n</project_context>\n\
+             <cwd>/repo</cwd>",
+            "Verbose tool manual line.\n".repeat(40),
+            "Verbose rule line.\n".repeat(40),
+        );
+        let pi_distilled = distill_harness_base_prompt(DetectedHarness::Pi, &pi_raw);
+        assert!(pi_distilled.contains(PI_DISTILLED_PROMPT));
+        assert!(
+            pi_distilled
+                .contains("<addendum>\nAlways run targeted tests before answering.\n</addendum>")
+        );
+        assert!(pi_distilled.contains("<project_instructions path=\"/repo/AGENTS.md\">"));
+        assert!(pi_distilled.contains("Use snake_case."));
+        assert!(pi_distilled.contains("<cwd>/repo</cwd>"));
+        assert!(!pi_distilled.contains("Verbose tool manual line."));
+
+        // DSH prompt distillation preserves `<system-reminder>` and active Plan Mode (`exit_plan_mode`).
+        let dsh_raw = format!(
+            "You are an interactive coding agent.\n{}\n\
+             # Plan Mode\nExplore read-only and call `exit_plan_mode` once the plan is ready.\n\
+             <system-reminder>\nProject CLAUDE.md: prefer small workspace crates.\n</system-reminder>",
+            "Boilerplate DSH section.\n".repeat(60),
+        );
+        let dsh_distilled = distill_harness_base_prompt(DetectedHarness::Dsh, &dsh_raw);
+        assert!(dsh_distilled.contains(DSH_DISTILLED_PROMPT));
+        assert!(dsh_distilled.contains("exit_plan_mode"));
+        assert!(dsh_distilled.contains("Project CLAUDE.md: prefer small workspace crates."));
+        assert!(!dsh_distilled.contains("Boilerplate DSH section."));
     }
 }

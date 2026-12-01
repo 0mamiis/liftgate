@@ -1,4 +1,5 @@
-//! Synchronous harness adapters for Claude Code, OpenAI Codex, OpenCode, and Oh My Pi (`omp`).
+//! Synchronous harness adapters for Claude Code, OpenAI Codex, OpenCode, Oh My Pi (`omp`),
+//! Pi (`pi`), and DeepSeek Harness (`dsh`).
 //!
 //! Owns configuration schemas, structure-preserving YAML/TOML/JSON surgical editors, displaced
 //! provider/setting ledgers, and cross-platform executable & Windows shim discovery with zero
@@ -7,11 +8,13 @@
 pub mod args_util;
 pub mod claude;
 pub mod codex;
+pub mod dsh;
 pub mod error;
 pub mod fs_util;
 pub mod ledger;
 pub mod omp;
 pub mod opencode;
+pub mod pi;
 pub mod resolve;
 pub mod yaml_edit;
 

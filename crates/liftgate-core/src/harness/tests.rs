@@ -17,10 +17,12 @@ use liftgate_harness::opencode::{
 use super::*;
 use super::{
     codex::build_codex_invocation,
+    dsh::build_dsh_invocation,
     omp::build_omp_invocation,
     opencode::{apply_opencode_runtime_env_flags, build_opencode_invocation},
+    pi::build_pi_invocation,
 };
-use crate::cli::{CodexArgs, OmpArgs, OpencodeArgs};
+use crate::cli::{CodexArgs, DshArgs, OmpArgs, OpencodeArgs, PiArgs};
 use crate::state::StatePaths;
 
 #[test]
@@ -508,5 +510,162 @@ fn stale_pwd_override_replaces_only_mismatched_pwd() -> Result<(), std::io::Erro
         Some(nested.clone())
     );
     std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_and_dsh_invocations_handle_direct_passthrough_and_ephemeral_gateway_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let unused_state = StatePaths::resolve(Some(PathBuf::from("unused-pi-dsh-passthrough")))?;
+    for pi_direct in [
+        vec!["auth".to_owned(), "status".to_owned()],
+        vec!["--version".to_owned()],
+    ] {
+        let args = PiArgs {
+            pi_bin: Some(std::env::current_exe()?),
+            passthrough_args: pi_direct.clone(),
+            ..PiArgs::default_interactive()
+        };
+        let (spec, guards) = build_pi_invocation(&unused_state, &args, None, false).await?;
+        assert!(guards.is_empty());
+        assert_eq!(
+            spec.args,
+            pi_direct
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    for dsh_direct in [
+        vec!["plugin".to_owned(), "list".to_owned()],
+        vec!["--dump-config".to_owned()],
+        vec!["web".to_owned(), "--help".to_owned()],
+    ] {
+        let args = DshArgs {
+            dsh_bin: Some(std::env::current_exe()?),
+            passthrough_args: dsh_direct.clone(),
+            ..DshArgs::default_interactive()
+        };
+        let (spec, guards) = build_dsh_invocation(&unused_state, &args, None, false).await?;
+        assert!(guards.is_empty());
+        assert_eq!(
+            spec.args,
+            dsh_direct
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Live session invocations: `--models '*carbon*'` on Pi still receives `--provider agy --model <primary>`,
+    // and DSH places `--profile` + user `--patch` + ephemeral `--patch` strictly before `<app-args...>`.
+    let state_paths = StatePaths::resolve(Some(
+        std::env::temp_dir().join(format!("liftgate-pi-dsh-{}", uuid::Uuid::new_v4())),
+    ))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+
+    let pi_args = PiArgs {
+        listen: Some(addr),
+        api_key: Some("pi-ephemeral-key".into()),
+        model: Some("gemini-4-carbon-high".into()),
+        pi_bin: Some(std::env::current_exe()?),
+        passthrough_args: vec![
+            "--models".into(),
+            "*carbon*".into(),
+            "-p".into(),
+            "hello".into(),
+        ],
+        ..PiArgs::default_interactive()
+    };
+    let dsh_args = DshArgs {
+        listen: Some(addr),
+        api_key: Some("dsh-ephemeral-key".into()),
+        model: Some("gemini-4-carbon-high".into()),
+        dsh_bin: Some(std::env::current_exe()?),
+        passthrough_args: vec![
+            "headless".into(),
+            "--patch".into(),
+            "user.patch.yml".into(),
+            "-p".into(),
+            "audit".into(),
+        ],
+        ..DshArgs::default_interactive()
+    };
+
+    let serve_gateway = async {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await?;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+
+    let (pi_spec, dsh_spec, served) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (pi_res, dsh_res, srv_res) = tokio::join!(
+                prepare_pi_terminal_spec(&state_paths, &pi_args, None, false),
+                prepare_dsh_terminal_spec(&state_paths, &dsh_args, None, false),
+                serve_gateway,
+            );
+            Ok::<_, CliError>((pi_res?, dsh_res?, srv_res))
+        })
+        .await??;
+    served?;
+
+    let pi_strs: Vec<String> = pi_spec
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(pi_strs.first().map(String::as_str), Some("-e"));
+    assert!(pi_strs.windows(2).any(|w| w == ["--provider", "agy"]));
+    assert!(
+        pi_strs
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-4-carbon-high"])
+    );
+    assert!(pi_strs.windows(2).any(|w| w == ["--tools", "+codemode"]));
+    assert!(pi_strs.ends_with(&[
+        "--models".to_owned(),
+        "*carbon*".to_owned(),
+        "-p".to_owned(),
+        "hello".to_owned(),
+    ]));
+    assert!(pi_spec.env_set.iter().any(|(k, v)| {
+        k == liftgate_harness::pi::PI_EPHEMERAL_API_KEY_ENV && v == "pi-ephemeral-key"
+    }));
+
+    let dsh_strs: Vec<String> = dsh_spec
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        &dsh_strs[0..4],
+        &["--profile", "headless", "--patch", "user.patch.yml"]
+    );
+    assert_eq!(dsh_strs.get(4).map(String::as_str), Some("--patch"));
+    assert_eq!(&dsh_strs[6..8], &["-p", "audit"]);
+    assert!(dsh_spec.env_set.iter().any(|(k, v)| {
+        k == liftgate_harness::dsh::DSH_EPHEMERAL_API_KEY_ENV && v == "dsh-ephemeral-key"
+    }));
+
+    for path in pi_spec
+        .cleanup_files
+        .into_iter()
+        .chain(dsh_spec.cleanup_files)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(state_paths.root());
     Ok(())
 }

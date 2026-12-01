@@ -1,6 +1,6 @@
 //! Idle fleet auto-update scheduler, persistent state ledger, cached version probes,
 //! and supervised coding-harness updaters for Liftgate (`lg`, `agy`, `codex`, `claude`,
-//! `opencode`, and `omp`).
+//! `opencode`, `omp`, `pi`, and `dsh`).
 //!
 //! Safety invariants:
 //! - Periodic background checks **and** binary updates run strictly when zero sessions are active
@@ -72,7 +72,9 @@ impl AutoUpdateCliOverrides {
             AutoUpdateTarget::Codex
             | AutoUpdateTarget::Claude
             | AutoUpdateTarget::Opencode
-            | AutoUpdateTarget::Omp => switches.is_enabled(target),
+            | AutoUpdateTarget::Omp
+            | AutoUpdateTarget::Pi
+            | AutoUpdateTarget::Dsh => switches.is_enabled(target),
         }
     }
 }
@@ -193,7 +195,7 @@ pub struct ProbedTargetInfo {
 /// Cached binary version probes reused across TUI refresh ticks to avoid spawning `--version`
 /// subprocesses on every UI poll.
 #[derive(Clone, Debug, Default)]
-pub struct AutoUpdateProbeCache(Option<[ProbedTargetInfo; 6]>);
+pub struct AutoUpdateProbeCache(Option<[ProbedTargetInfo; AutoUpdateTarget::ALL.len()]>);
 
 impl AutoUpdateProbeCache {
     /// Returns the cached probe array, populating it with `probe_fn` when empty or `force_reprobe` is set.
@@ -201,10 +203,10 @@ impl AutoUpdateProbeCache {
         &mut self,
         force_reprobe: bool,
         probe_fn: F,
-    ) -> &[ProbedTargetInfo; 6]
+    ) -> &[ProbedTargetInfo; AutoUpdateTarget::ALL.len()]
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = [ProbedTargetInfo; 6]>,
+        Fut: Future<Output = [ProbedTargetInfo; AutoUpdateTarget::ALL.len()]>,
     {
         if force_reprobe || self.0.is_none() {
             self.0 = Some(probe_fn().await);
@@ -222,8 +224,16 @@ impl AutoUpdateProbeCache {
     }
 }
 
-fn unreachable_empty_probe_ref() -> &'static [ProbedTargetInfo; 6] {
-    static EMPTY: [ProbedTargetInfo; 6] = [
+fn unreachable_empty_probe_ref() -> &'static [ProbedTargetInfo; AutoUpdateTarget::ALL.len()] {
+    static EMPTY: [ProbedTargetInfo; AutoUpdateTarget::ALL.len()] = [
+        ProbedTargetInfo {
+            binary_path: None,
+            installed_version: None,
+        },
+        ProbedTargetInfo {
+            binary_path: None,
+            installed_version: None,
+        },
         ProbedTargetInfo {
             binary_path: None,
             installed_version: None,
@@ -255,11 +265,13 @@ fn unreachable_empty_probe_ref() -> &'static [ProbedTargetInfo; 6] {
 /// Error returned when parsing user-supplied target names in `lg auto-update`.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum TargetSelectionError {
-    #[error("specify at least one target (lg, agy, codex, claude, opencode, omp) or pass `--all`")]
+    #[error(
+        "specify at least one target (lg, agy, codex, claude, opencode, omp, pi, dsh) or pass `--all`"
+    )]
     EmptySelection,
 
     #[error(
-        "unknown auto-update target `{name}` (expected: lg, agy, codex, claude, opencode, omp, or --all)"
+        "unknown auto-update target `{name}` (expected: lg, agy, codex, claude, opencode, omp, pi, dsh, or --all)"
     )]
     UnknownTarget { name: String },
 }
@@ -297,7 +309,7 @@ pub fn parse_target_selection(
     Ok(out)
 }
 
-/// Fixed index in the 6-element probe cache corresponding to `target`.
+/// Fixed index in the 8-element probe cache corresponding to `target`.
 #[must_use]
 pub const fn target_slot_index(target: AutoUpdateTarget) -> usize {
     match target {
@@ -307,12 +319,14 @@ pub const fn target_slot_index(target: AutoUpdateTarget) -> usize {
         AutoUpdateTarget::Claude => 3,
         AutoUpdateTarget::Opencode => 4,
         AutoUpdateTarget::Omp => 5,
+        AutoUpdateTarget::Pi => 6,
+        AutoUpdateTarget::Dsh => 7,
     }
 }
 
 /// Updates the cached installed version for `target` after a successful upgrade.
 pub fn update_probed_version(
-    probed: &mut [ProbedTargetInfo; 6],
+    probed: &mut [ProbedTargetInfo; AutoUpdateTarget::ALL.len()],
     target: AutoUpdateTarget,
     new_version: String,
 ) {
@@ -321,12 +335,12 @@ pub fn update_probed_version(
     }
 }
 
-/// Probes `lg`, `agy`, and all 4 coding harnesses concurrently.
+/// Probes `lg`, `agy`, and all 6 coding harnesses concurrently.
 pub async fn probe_all_targets_concurrently<F>(
     lg_info: ProbedTargetInfo,
     agy_fut: F,
     supervisor: &dyn ChildGroupSupervisor,
-) -> [ProbedTargetInfo; 6]
+) -> [ProbedTargetInfo; AutoUpdateTarget::ALL.len()]
 where
     F: Future<Output = ProbedTargetInfo>,
 {
@@ -334,10 +348,21 @@ where
     let claude_fut = probe_harness_info(AutoUpdateTarget::Claude, supervisor);
     let opencode_fut = probe_harness_info(AutoUpdateTarget::Opencode, supervisor);
     let omp_fut = probe_harness_info(AutoUpdateTarget::Omp, supervisor);
+    let pi_fut = probe_harness_info(AutoUpdateTarget::Pi, supervisor);
+    let dsh_fut = probe_harness_info(AutoUpdateTarget::Dsh, supervisor);
 
-    let (agy_i, codex_i, claude_i, opencode_i, omp_i) =
-        tokio::join!(agy_fut, codex_fut, claude_fut, opencode_fut, omp_fut);
-    [lg_info, agy_i, codex_i, claude_i, opencode_i, omp_i]
+    let (agy_i, codex_i, claude_i, opencode_i, omp_i, pi_i, dsh_i) = tokio::join!(
+        agy_fut,
+        codex_fut,
+        claude_fut,
+        opencode_fut,
+        omp_fut,
+        pi_fut,
+        dsh_fut
+    );
+    [
+        lg_info, agy_i, codex_i, claude_i, opencode_i, omp_i, pi_i, dsh_i,
+    ]
 }
 
 /// Host integration boundary implemented by `liftgate-core` so [`run_idle_fleet_scheduler`] stays
@@ -556,7 +581,9 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
                 AutoUpdateTarget::Codex
                 | AutoUpdateTarget::Claude
                 | AutoUpdateTarget::Opencode
-                | AutoUpdateTarget::Omp => (
+                | AutoUpdateTarget::Omp
+                | AutoUpdateTarget::Pi
+                | AutoUpdateTarget::Dsh => (
                     run_harness_target_pass(target, false, backend.child_supervisor(), &stop_rx)
                         .await,
                     None,
@@ -628,7 +655,7 @@ fn publish_backend_summary<B: FleetUpdateBackend>(
     backend: &B,
     switches: FleetSwitchSnapshot,
     ledger: &AutoUpdateLedger,
-    probed: &[ProbedTargetInfo; 6],
+    probed: &[ProbedTargetInfo; AutoUpdateTarget::ALL.len()],
     cli_overrides: AutoUpdateCliOverrides,
     opts: &FleetAutoUpdateOptions,
     sweep_in_progress: bool,
@@ -736,19 +763,29 @@ mod tests {
 
     #[test]
     fn parse_target_selection_resolves_aliases_and_rejects_unknown_names() {
-        let parsed =
-            parse_target_selection(&["lg".to_owned(), "cx".to_owned(), "omp".to_owned()], false)
-                .unwrap();
+        let parsed = parse_target_selection(
+            &[
+                "lg".to_owned(),
+                "cx".to_owned(),
+                "omp".to_owned(),
+                "pi-agent".to_owned(),
+                "deepseek-harness".to_owned(),
+            ],
+            false,
+        )
+        .unwrap();
         assert_eq!(
             parsed,
             vec![
                 AutoUpdateTarget::Liftgate,
                 AutoUpdateTarget::Codex,
-                AutoUpdateTarget::Omp
+                AutoUpdateTarget::Omp,
+                AutoUpdateTarget::Pi,
+                AutoUpdateTarget::Dsh,
             ]
         );
         let all = parse_target_selection(&[], true).unwrap();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 8);
         assert!(parse_target_selection(&["nonexistent".to_owned()], false).is_err());
         assert_eq!(
             parse_target_selection(&[], false),

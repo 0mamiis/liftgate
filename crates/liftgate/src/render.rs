@@ -24,9 +24,9 @@ use liftgate_core::{
     cli::{
         AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AgyUpdateArgs, AliasArgs,
         AutoUpdateArgs, AutoUpdateCommand, ClaudeArgs, ClaudeDesktopArgs, CodexAppArgs, CodexArgs,
-        ConfigArgs, DoctorArgs, LogsArgs, ModelsArgs, OmpArgs, OpencodeArgs, ProviderArgs,
-        ProviderCommand, ProxyArgs, RemoteArgs, RestartArgs, ServeArgs, StartArgs, StatusArgs,
-        UiArgs, UpgradeArgs, invoked_bin_name,
+        ConfigArgs, DoctorArgs, DshArgs, LogsArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs,
+        ProviderArgs, ProviderCommand, ProxyArgs, RemoteArgs, RestartArgs, ServeArgs, StartArgs,
+        StatusArgs, UiArgs, UpgradeArgs, invoked_bin_name,
     },
     client::GatewayClient,
     config_sync::execute_config_sync,
@@ -825,6 +825,14 @@ pub async fn run_omp_cli(state_paths: &StatePaths, args: OmpArgs) -> Result<i32,
     harness::run_omp(state_paths, args).await
 }
 
+pub async fn run_pi_cli(state_paths: &StatePaths, args: PiArgs) -> Result<i32, CliError> {
+    harness::run_pi(state_paths, args).await
+}
+
+pub async fn run_dsh_cli(state_paths: &StatePaths, args: DshArgs) -> Result<i32, CliError> {
+    harness::run_dsh(state_paths, args).await
+}
+
 pub async fn run_claude_desktop_cli(
     state_paths: &StatePaths,
     args: ClaudeDesktopArgs,
@@ -902,7 +910,7 @@ pub async fn run_config(state_paths: &StatePaths, args: ConfigArgs) -> Result<()
                     ),
                 );
             }
-            "noop" => {
+            "noop" | "not_present" => {
                 ui::headline(
                     Tone::Muted,
                     &format!(
@@ -918,20 +926,28 @@ pub async fn run_config(state_paths: &StatePaths, args: ConfigArgs) -> Result<()
                     "codex" => "Updated Codex CLI configuration",
                     "opencode" => "Updated OpenCode configuration",
                     "omp" => "Updated Oh My Pi (omp) configuration",
+                    "pi" => "Updated Pi (pi) configuration",
+                    "dsh" => "Updated DeepSeek Harness (dsh) configuration",
                     _ => "Updated harness configuration",
                 };
                 ui::headline(Tone::Ok, label);
                 ui::kv_accent("Config File", &item.config_path.display().to_string());
                 if let Some(cat) = &item.catalog_path {
-                    let aux_label = if item.target == "omp" {
-                        "Provider File"
-                    } else {
-                        "Model Catalog"
+                    let aux_label = match item.target {
+                        "omp" | "pi" => "Provider File",
+                        "dsh" => "Credentials File",
+                        _ => "Model Catalog",
                     };
                     ui::kv(aux_label, &cat.display().to_string());
                 }
                 if let (Some(p), Some(f)) = (&item.primary_model, &item.fast_model) {
                     ui::kv("Model Routing", &format!("primary={p} · fast={f}"));
+                }
+                if !out.global && item.target == "dsh" {
+                    ui::note(
+                        Tone::Info,
+                        "Tip: pass `dsh --profile web --patch .dsh/liftgate.patch.yml` (or run `lg dsh`, or `lg config dsh --global`).",
+                    );
                 }
                 if item.project_untrusted_codex_note {
                     ui::note(

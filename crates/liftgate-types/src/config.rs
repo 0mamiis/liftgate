@@ -716,31 +716,39 @@ pub enum AutoUpdateTarget {
     Opencode,
     /// Oh My Pi CLI (`omp`); disabled by default.
     Omp,
+    /// Pi coding agent CLI (`pi`); disabled by default.
+    Pi,
+    /// DeepSeek Harness CLI (`dsh`); disabled by default.
+    Dsh,
 }
 
 impl AutoUpdateTarget {
     /// Canonical display order shown in TUI tables, status reports, and JSON payloads.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Liftgate,
         Self::Agy,
         Self::Codex,
         Self::Claude,
         Self::Opencode,
         Self::Omp,
+        Self::Pi,
+        Self::Dsh,
     ];
 
     /// Safe execution order for an idle update sweep (`Liftgate` runs last because a
     /// self-upgrade hands off to a freshly spawned daemon process).
-    pub const SWEEP_ORDER: [Self; 6] = [
+    pub const SWEEP_ORDER: [Self; 8] = [
         Self::Agy,
         Self::Codex,
         Self::Claude,
         Self::Opencode,
         Self::Omp,
+        Self::Pi,
+        Self::Dsh,
         Self::Liftgate,
     ];
 
-    /// Canonical CLI/wire identifier (`lg`, `agy`, `codex`, `claude`, `opencode`, `omp`).
+    /// Canonical CLI/wire identifier (`lg`, `agy`, `codex`, `claude`, `opencode`, `omp`, `pi`, `dsh`).
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
@@ -750,6 +758,8 @@ impl AutoUpdateTarget {
             Self::Claude => "claude",
             Self::Opencode => "opencode",
             Self::Omp => "omp",
+            Self::Pi => "pi",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -763,6 +773,8 @@ impl AutoUpdateTarget {
             Self::Claude => "Claude Code (claude)",
             Self::Opencode => "OpenCode (opencode)",
             Self::Omp => "Oh My Pi (omp)",
+            Self::Pi => "Pi (pi)",
+            Self::Dsh => "DeepSeek Harness (dsh)",
         }
     }
 
@@ -776,6 +788,8 @@ impl AutoUpdateTarget {
             Self::Claude => "claude update (native & package-manager aware)",
             Self::Opencode => "opencode upgrade (curl / brew / npm / bun / pnpm aware)",
             Self::Omp => "omp update (built-in release updater)",
+            Self::Pi => "pi update (with npm / bun / pnpm package-manager fallback)",
+            Self::Dsh => "package-manager upgrade (@deepseek-ai/dsh via npm / pnpm / bun)",
         }
     }
 
@@ -785,11 +799,11 @@ impl AutoUpdateTarget {
     pub const fn default_enabled(self) -> bool {
         match self {
             Self::Liftgate | Self::Agy => true,
-            Self::Codex | Self::Claude | Self::Opencode | Self::Omp => false,
+            Self::Codex | Self::Claude | Self::Opencode | Self::Omp | Self::Pi | Self::Dsh => false,
         }
     }
 
-    /// Parses a CLI target name or common shorthand alias (`lg`, `liftgate`, `cx`, `cc`, `oc`, `omp`).
+    /// Parses a CLI target name or common shorthand alias (`lg`, `liftgate`, `cx`, `cc`, `oc`, `omp`, `pi`, `dsh`).
     #[must_use]
     pub fn from_slug(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -799,6 +813,8 @@ impl AutoUpdateTarget {
             "claude" | "cc" | "claude-code" => Some(Self::Claude),
             "opencode" | "oc" | "open-code" => Some(Self::Opencode),
             "omp" | "oh-my-pi" => Some(Self::Omp),
+            "pi" | "pi-agent" | "pi-coding-agent" => Some(Self::Pi),
+            "dsh" | "deepseek-harness" => Some(Self::Dsh),
             _ => None,
         }
     }

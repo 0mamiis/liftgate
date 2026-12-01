@@ -64,7 +64,7 @@ pub trait AutoUpdateTuiController: Clone + Send + Sync + 'static {
     /// Steps the periodic check interval backward (`forward = false`) or forward (`forward = true`).
     fn step_interval(&self, forward: bool) -> Result<FleetSwitchSnapshot, String>;
 
-    /// Enables idle auto-update for all 6 components (`lg`, `agy`, and all 4 coding harnesses).
+    /// Enables idle auto-update for all 8 components (`lg`, `agy`, and all 6 coding harnesses).
     fn enable_all(&self) -> Result<FleetSwitchSnapshot, String>;
 
     /// Resets auto-update switches to defaults (`lg` & `agy` ON; coding harnesses OFF).
@@ -362,7 +362,7 @@ fn handle_auto_update_events<C: AutoUpdateTuiController>(
                     app.selected = (app.selected + 1) % app.rows.len();
                 }
             }
-            KeyCode::Char(d @ '1'..='6') => {
+            KeyCode::Char(d @ '1'..='8') => {
                 let idx = (d as usize).saturating_sub('1' as usize);
                 if idx < app.rows.len() {
                     app.selected = idx;
@@ -419,7 +419,7 @@ fn handle_auto_update_events<C: AutoUpdateTuiController>(
             KeyCode::Char('a') => match controller.enable_all() {
                 Ok(switches) => {
                     app.sync_switches(switches);
-                    app.set_toast("Enabled idle auto-update for all 6 components", true);
+                    app.set_toast("Enabled idle auto-update for all 8 components", true);
                     trigger_refresh(refresh_tx, false);
                 }
                 Err(err) => app.set_toast(err, false),
@@ -872,7 +872,7 @@ fn draw_auto_update_help_modal(frame: &mut Frame<'_>) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("Select component (or press 1..6)"),
+            Span::raw("Select component (or press 1..8)"),
         ]),
         Line::from(vec![
             Span::styled(

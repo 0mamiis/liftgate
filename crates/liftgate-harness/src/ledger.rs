@@ -18,6 +18,68 @@ pub struct ConfigSyncLedger {
     pub opencode: BTreeMap<String, OpenCodeManagedRecord>,
     #[serde(default)]
     pub omp: BTreeMap<String, OmpManagedRecord>,
+    #[serde(default)]
+    pub pi: BTreeMap<String, PiManagedRecord>,
+    #[serde(default)]
+    pub dsh: BTreeMap<String, DshManagedRecord>,
+}
+
+/// Per-target installation record for Pi (`lg config pi`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PiManagedRecord {
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub settings_existed_before_sync: bool,
+    #[serde(default)]
+    pub aux_existed_before_sync: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_default_provider: Option<Value>,
+    #[serde(default)]
+    pub wrote_default_provider: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_default_model: Option<Value>,
+    #[serde(default)]
+    pub wrote_default_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_default_tools: Option<Value>,
+    #[serde(default)]
+    pub wrote_default_tools: Option<Value>,
+    #[serde(default)]
+    pub models_providers_was_absent: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_provider_agy: Option<Value>,
+}
+
+/// Per-target installation record for DeepSeek Harness (`lg config dsh`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DshManagedRecord {
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub patch_existed_before_sync: bool,
+    #[serde(default)]
+    pub previous_patch_text: Option<String>,
+    #[serde(default)]
+    pub credentials_existed_before_sync: bool,
+    #[serde(default)]
+    pub previous_credentials_text: Option<String>,
 }
 
 /// Per-target installation record for Oh My Pi (`lg config omp`).
@@ -167,7 +229,11 @@ pub fn write_config_sync_ledger(
     ledger_path: &Path,
     ledger: &ConfigSyncLedger,
 ) -> Result<(), HarnessError> {
-    if ledger.opencode.is_empty() && ledger.omp.is_empty() {
+    if ledger.opencode.is_empty()
+        && ledger.omp.is_empty()
+        && ledger.pi.is_empty()
+        && ledger.dsh.is_empty()
+    {
         match fs::remove_file(ledger_path) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),

@@ -170,6 +170,29 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
             }
             out.push('\n');
         }
+        McpOrchestratorContract::PiCodemode {
+            mcp_name,
+            only_mode,
+        } => {
+            out.push_str(&format!(
+                "- Pi Code Mode (`mcp_lg_{mcp_name}`): invoke native `mcp_lg_{mcp_name}` with concise raw JavaScript in `{{\"code\": \"...\"}}` (no markdown fences; QuickJS sandbox supporting top-level `await` and `return`, `text(...)`, `image(...)`, `exit()`, `store(key, value)` / `load(key)`, `ALL_TOOLS`, `searchTools(query)`, `await describeTool(name)`, `btoa`/`atob`, and optional line-1 `// @options: {{\"max_output_tokens\": 2000, \"timeout_ms\": 60000}}`; no Node `fs`/`process`/`Buffer`/timers). Inside `codemode` scripts call nested tools via `await tools.<name>(args)` using their unprefixed client names (never `mcp_lg_*`), fan out independent reads/searches/commands with `await Promise.all(...)`, and bound emitted output to `<= 8 KB`."
+            ));
+            if only_mode {
+                out.push_str(&format!(
+                    " Direct workspace tools are hidden under `codemode.mode = \"only\"`; reach `tools.read`, `tools.bash`, `tools.edit`, `tools.write`, and MCP tools inside `mcp_lg_{mcp_name}`."
+                ));
+            } else {
+                out.push_str(
+                    " Call top-level `mcp_lg_edit` / `mcp_lg_write` directly for surgical 1-2 file mutations, and batch 2+ reads, searches, or shell checks into one `codemode` script.",
+                );
+            }
+            out.push('\n');
+        }
+        McpOrchestratorContract::DshRunCode { mcp_name } => {
+            out.push_str(&format!(
+                "- DeepSeek Harness PTC Code Mode (`mcp_lg_{mcp_name}`): invoke native `mcp_lg_{mcp_name}` with `{{\"code\": \"...\", \"description\": \"...\"}}` containing erasable TypeScript REPL statements (no markdown fences, no `enum`/`namespace`, no top-level `return`, and NEVER `console.*`). Call nested tools via `await tools.<name>(args)` using their unprefixed client names (never `mcp_lg_*`), fan out parallel-safe reads/searches with `await Promise.all(...)`, emit bounded output (`<= 8 KB`) exclusively via `inspect(...values)`, and reuse persistent top-level `const`/`let`/`function` bindings across calls.\n"
+            ));
+        }
     }
     out
 }
@@ -228,6 +251,12 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         ),
         Some(McpOrchestratorContract::OmpPolyglotEval { mcp_name, .. }) => format!(
             "Top-level `mcp_lg_*` calls execute sequentially; batch multi-step reads, searches, and shell inspections inside a SINGLE `mcp_lg_{mcp_name}` Code Mode cell, filtering printed output to <= 8 KB and caching raw state in persistent kernel variables."
+        ),
+        Some(McpOrchestratorContract::PiCodemode { mcp_name, .. }) => format!(
+            "Top-level `mcp_lg_*` calls execute sequentially; batch multi-step reads, searches, and shell commands inside a SINGLE `mcp_lg_{mcp_name}` QuickJS script (`Promise.all`), keeping returned output <= 8 KB."
+        ),
+        Some(McpOrchestratorContract::DshRunCode { mcp_name }) => format!(
+            "Top-level `mcp_lg_*` calls execute sequentially; batch multi-step tool calls inside a SINGLE `mcp_lg_{mcp_name}` TypeScript program (`Promise.all`) and emit <= 8 KB via `inspect(...)`."
         ),
         None => "Top-level `mcp_lg_*` calls execute sequentially (~1.3s overhead per call) — minimize round-trips by combining multi-step read/search/check work into a single compound shell/tool call when available and bounding each tool output to <= 8 KB.".to_owned(),
     };

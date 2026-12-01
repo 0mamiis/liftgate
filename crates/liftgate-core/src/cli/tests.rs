@@ -653,3 +653,70 @@ fn auto_update_cli_commands_and_lg_auto_update_flags_parse_cleanly() {
         other => panic!("unexpected command: {other:?}"),
     }
 }
+
+#[test]
+fn pi_and_dsh_subcommands_preserve_lowercase_p_for_harness_and_rewrite_session_aliases() {
+    let pi_print = parse_strs(&[
+        "lg",
+        "pi",
+        "-P",
+        "openai@optimized",
+        "-m",
+        "gpt-5",
+        "-p",
+        "check tests",
+    ]);
+    match pi_print.command {
+        Some(Commands::Pi(p)) => {
+            assert_eq!(p.provider.as_deref(), Some("openai@optimized"));
+            assert_eq!(p.model.as_deref(), Some("gpt-5"));
+            assert_eq!(p.passthrough_args, vec!["-p", "check tests"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let pi_resume_id = parse_strs(&["lg", "pi", "resume", "sess-42"]);
+    assert!(matches!(
+        pi_resume_id.command,
+        Some(Commands::Pi(p)) if p.passthrough_args == vec!["--session", "sess-42"]
+    ));
+
+    let pi_continue = parse_strs(&["lg", "pi-agent", "continue"]);
+    assert!(matches!(
+        pi_continue.command,
+        Some(Commands::Pi(p)) if p.passthrough_args == vec!["--continue"]
+    ));
+
+    let dsh_headless = parse_strs(&[
+        "lg",
+        "dsh",
+        "headless",
+        "-P",
+        "anthropic",
+        "--patch",
+        "custom.yml",
+        "-p",
+        "fix lint",
+    ]);
+    match dsh_headless.command {
+        Some(Commands::Dsh(d)) => {
+            assert_eq!(d.provider.as_deref(), Some("anthropic"));
+            assert_eq!(
+                d.passthrough_args,
+                vec!["headless", "--patch", "custom.yml", "-p", "fix lint"]
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let cfg_pi = parse_strs(&["lg", "config", "pi", "--global"]);
+    assert!(matches!(
+        cfg_pi.command,
+        Some(Commands::Config(c)) if c.target == ConfigTarget::Pi && c.global
+    ));
+    let cfg_dsh = parse_strs(&["lg", "config", "dsh"]);
+    assert!(matches!(
+        cfg_dsh.command,
+        Some(Commands::Config(c)) if c.target == ConfigTarget::Dsh && !c.global
+    ));
+}

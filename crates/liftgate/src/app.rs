@@ -15,8 +15,8 @@ use liftgate_core::{
     cli::{
         AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AutoUpdateArgs,
         ClaudeArgs, ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs,
-        DoctorArgs, ModelsArgs, OmpArgs, OpencodeArgs, RestartArgs, ServeArgs, StartArgs, TopArgs,
-        UiArgs, UpgradeArgs, invoked_bin_name, normalize_harness_args,
+        DoctorArgs, DshArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs,
+        StartArgs, TopArgs, UiArgs, UpgradeArgs, invoked_bin_name, normalize_harness_args,
     },
     daemon, desktop,
     error::CliError,
@@ -158,6 +158,8 @@ async fn dispatch(
         Some(Commands::CodexApp(args)) => render::run_codex_app_cli(&state_paths, args).await,
         Some(Commands::Opencode(args)) => render::run_opencode_cli(&state_paths, args).await,
         Some(Commands::Omp(args)) => render::run_omp_cli(&state_paths, args).await,
+        Some(Commands::Pi(args)) => render::run_pi_cli(&state_paths, args).await,
+        Some(Commands::Dsh(args)) => render::run_dsh_cli(&state_paths, args).await,
         Some(Commands::InternalDesktopWatch(args)) => {
             desktop::run_desktop_watch(args).await?;
             Ok(0)
@@ -247,6 +249,12 @@ async fn dispatch_cockpit_action(
         }
         CockpitAction::LaunchOmp => {
             render::run_omp_cli(state_paths, OmpArgs::default_interactive()).await
+        }
+        CockpitAction::LaunchPi => {
+            render::run_pi_cli(state_paths, PiArgs::default_interactive()).await
+        }
+        CockpitAction::LaunchDsh => {
+            render::run_dsh_cli(state_paths, DshArgs::default_interactive()).await
         }
         CockpitAction::LaunchCodexApp => {
             render::run_codex_app_cli(state_paths, CodexAppArgs::default_interactive()).await

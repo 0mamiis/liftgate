@@ -85,9 +85,9 @@ lg agy mcp -- --help                    # 透传任意官方子命令（`mcp`、
 - **默认零代理直连**：Liftgate 默认**不设置任何代理**，并在拉起 `agy` 时清理父进程残留的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（也不会自动注入系统注册表代理）。只有当你通过 `lg proxy`（持久化于 `~/.liftgate/settings.json`）或 `--agy-proxy` / `AGY_PROXY` 显式配置后，Liftgate 才会在每次启动 `agy` 时强制注入代理环境变量，并自动将 `127.0.0.1,localhost,::1` 写入 `NO_PROXY`。
 - **空闲无感自动热更新**：网关运行时默认开启 `agy` 自动更新（`true`）。后台任务会定期检查官方 Antigravity 清单；发现新版本时**绝不打断进行中的请求**，而是等待网关完全空闲（0 活跃请求、0 活跃流且会话池静置），排空缓存空闲会话并优雅释放旧 `agy` 进程文件锁（含 Windows `.exe` 锁），完成 SHA-512 校验替换后立即拉起新进程——若新版本握手异常还会自动回滚旧二进制。
 
-## 零副作用临时启动（`lg cx` / `lg cc` / `lg oc` / `lg omp` / `lg cxa` / `lg cd`）
+## 零副作用临时启动（`lg cx` / `lg cc` / `lg oc` / `lg omp` / `lg pi` / `lg dsh` / `lg cxa` / `lg cd`）
 
-跨 Windows、macOS、Linux 在**任意目录**下零污染启动 Codex CLI、Claude Code、**OpenCode**、**Oh My Pi（`omp`）**、**Codex App** 或 **Claude Desktop**，退出后**完全 0 残留**（不改动当前项目、`~/.claude/settings.json`、`~/.codex/config.toml`、`~/.config/opencode/opencode.json`、`~/.omp/agent/`、官方桌面端配置或父终端环境）：
+跨 Windows、macOS、Linux 在**任意目录**下零污染启动 Codex CLI、Claude Code、**OpenCode**、**Oh My Pi（`omp`）**、**Pi（`pi`）**、**DeepSeek Harness（`dsh`）**、**Codex App** 或 **Claude Desktop**，退出后**完全 0 残留**（不改动当前项目、`~/.claude/settings.json`、`~/.codex/config.toml`、`~/.config/opencode/opencode.json`、`~/.omp/agent/`、`~/.pi/agent/`、`~/.dsh/`、官方桌面端配置或父终端环境）：
 
 ```bash
 cd /path/to/your/project
@@ -101,6 +101,11 @@ liftgate opencode --no-code-mode            # 关闭 Code Mode，由 Liftgate `O
 liftgate omp                                # 在当前目录启动交互式 Oh My Pi TUI（别名 `lg oh-my-pi`；开启双栈 `eval` + `tools.commands`）
 liftgate omp --full-code-mode               # 将 MCP Server 直接挂载为 `eval` 全局命名空间（`mcp.evalNamespaces: true`）
 liftgate omp --no-code-mode                 # 关闭 `eval`（`PI_PY=0 PI_JS=0`），切换为直连工具调用
+liftgate pi                                 # 在当前目录启动交互式 Pi TUI（别名 `lg pi-agent`；默认通过 `--tools +codemode` 开启 QuickJS `codemode`）
+liftgate pi --no-code-mode                  # 关闭 Pi `codemode`，切换为直连工具调用
+liftgate dsh                                # 启动 DeepSeek Harness 默认 `web` Profile 并开启 PTC TypeScript `run_code`
+liftgate dsh headless -p "运行 cargo test"   # 非交互式运行 DeepSeek Harness `headless` Profile
+liftgate dsh --no-code-mode                 # 保持 DeepSeek Harness 原生工具注册表而不切换为 PTC `run_code`
 liftgate codex exec "运行 cargo test"        # 原生子命令与参数直接透传
 liftgate claude --model gemini-4-hydrogen-low -p "总结最近一次提交"
 liftgate opencode run "运行 cargo test"      # 非交互式执行单次 OpenCode 任务（支持 `lg oc run -c "..."`）
@@ -125,6 +130,9 @@ lg omp -c                                   # 继续最近一次 Oh My Pi 会话
 lg omp -r                                   # 打开 Oh My Pi 交互式会话选择器（兼容 `lg omp resume`、`lg omp resume <ID>`）
 lg omp --fork <ID>                          # 基于已有会话分叉新分支
 lg omp models agy                           # 查看实时 Antigravity 模型目录（`commit`、`session`、`acp` 等均原生可用）
+lg pi -c                                    # 继续最近一次 Pi 会话（兼容 `lg pi continue`、`lg pi resume --last`）
+lg pi resume <ID>                           # 打开指定 ID 的 Pi 会话（自动映射 `--session <ID>`；无参数 `lg pi resume` 打开选择器）
+lg pi --list-models                         # 查看注册在 Liftgate 临时 `agy` Provider 上的模型列表
 
 # 全平台桌面客户端（适配 Windows MSIX/Squirrel/独立安装、macOS .app、Linux .deb/Flatpak/AppImage）
 lg codex-app                                # 短别名 `lg cxa` 或 `lg cx --app`（隔离 CODEX_HOME + --user-data-dir）
@@ -188,11 +196,13 @@ SDK 通过 `/p/<id>` 形式的 base URL 固定 Provider（如 `http://127.0.0.1:
 如果你希望直接输入裸命令 `claude` 或 `codex` 使用网关，可用 `liftgate config`（别名 `liftgate setup`）一键生成或无损合并本地/全局配置文件：
 
 ```bash
-liftgate config                     # 在当前项目无损同步 .claude、.codex、opencode.json 与 .omp
+liftgate config                     # 在当前项目无损同步 .claude、.codex、opencode.json、.omp、.pi 与 .dsh
 liftgate config claude --global     # 无损合并到全局 ~/.claude/settings.json
 liftgate config codex --global      # 无损合并 [model_providers.agy] 与模型目录到全局 ~/.codex/
 liftgate config opencode --global   # 无损合并 provider.agy 到全局 ~/.config/opencode/opencode.json（短别名 `oc`）
 liftgate config omp --global        # 无损合并 providers.agy 与 modelRoles 到全局 ~/.omp/agent/{models.yml,config.yml}
+liftgate config pi --global         # 无损合并 providers.agy 与 defaultProvider 到全局 ~/.pi/agent/{models.json,settings.json}
+liftgate config dsh --global        # 无损合并 llm-pi-ai-liftgate 到 ~/.dsh/cordis.patch.yml 与 0600 权限 ~/.dsh/.credentials.yaml
 liftgate config --print             # 仅在终端预览将生成的配置内容，不写盘
 liftgate config --uninstall         # 精准清理 Liftgate 写入的配置项（加 --global 清理全局）
 ```
@@ -392,6 +402,22 @@ providers:
 
 - **双栈 Code Mode（`eval` + `wait` + `tools.commands`）**：自动写入 `inlineToolDescriptors: "off"` 以保留 Gemini 模型的工具描述，`OmpToolProfile` 将常驻 Python（`py`）与 Bun JavaScript（`js`）双内核 `eval` 及后台作业屏障 `wait` 固定在 Tier 0（`64 KiB` 描述预算完整保留 `<prelude>` / `<browser>` / `<computer>` / `<dsm>` 帮助并附带 `<eval_session_tools>` 签名），将从属检索/命令工具（`read`、`bash`、`grep`、`glob`、`lsp` 等）收敛进 `mcp_lg_eval` 并引导模型通过无前缀 `await tool.<name>(args)` 调用；加 `lg omp --full-code-mode` 开启 `mcp.evalNamespaces: true`，加 `lg omp --no-code-mode` 关闭 `eval` 切换为全量直连调用。
 - **`hashline` 安全编辑与单下划线 MCP 虚拟化**：完整保留 `omp` 默认 `edit` 工具的 `hashline`（`[path#TAG]` + `PUT N.=M:`，含 JSON `{ input }` 与自定义 Lark 语法两种形态）原样透传而不被误判为 V4A 补丁；`apply_patch` 享受 0-RTT V4A 自愈校验，大规模 `mcp__<server>_<tool>`、`memory` 与 `session_state` 工具自动折叠至 `mcp_lg_ns__*` 路由中心。
+
+## Pi（`pi`）
+
+推荐使用 `lg pi`（`liftgate pi`，别名 `lg pi-agent`）零副作用启动：Liftgate 通过 `-e <provider.ts>` 注册内存密钥临时扩展（`LIFTGATE_PI_API_KEY`），自动指定 `--provider agy --model <model>`，并在未显式禁用或覆盖工具列表时注入 `--tools +codemode` 启用内置 QuickJS Code Mode。
+
+若需持久化配置，可执行 `lg config pi --global`（无损合并 `providers.agy` 到 `0600` 权限的 `~/.pi/agent/models.json` 并写入 `~/.pi/agent/settings.json`，自动识别 `PI_CODING_AGENT_DIR`），或在项目目录执行 `lg config pi`（生成 `.pi/settings.json` 与 `.pi/extensions/liftgate-agy-provider.ts`）。执行 `lg config pi --uninstall` 可基于台账精准还原原有配置。
+
+- **QuickJS `codemode` 与首行 `// @options:` 保护**：`PiToolProfile` 将 `codemode` 固定在 Tier 0，注入 `btoa`/`atob` 垫片时严格保持首行 `// @options:` 位于第 1 行；保留 Pi `edit`（`edits: [{ oldText, newText }]`）不被 V4A 规则拦截，并将 `mcp__<server>__<tool>` 工具折叠进 `ns__*` 路由中心。
+
+## DeepSeek Harness（`dsh`）
+
+推荐使用 `lg dsh`（`liftgate dsh`，别名 `lg deepseek-harness`）零副作用启动：Liftgate 按照 `@deepseek-ai/dsh` 的两阶段参数语法解析 `--profile`、`--from-default-profile` 与 `--patch`（未指定时默认使用 `web` Profile），并将临时 Cordis 补丁 `--patch <overlay.yml>`（内存凭据 `LIFTGATE_DSH_API_KEY`）严格置于子应用参数之前。
+
+若需持久化配置，可执行 `lg config dsh --global`（将带哨兵标记的 `llm-pi-ai-liftgate`、`agent-default-model` 与 PTC `run_code` 配置写入 `$DSH_HOME/cordis.patch.yml`，并以 `0600` 权限写入符合 `version: 1` + `refs` 规范的 `$DSH_HOME/.credentials.yaml`），或在项目目录执行 `lg config dsh`（生成 `.dsh/liftgate.patch.yml`）。执行 `lg config dsh --uninstall` 可无损移除托管块并恢复原有凭据。
+
+- **PTC TypeScript `run_code` 与 V4A `apply_patch` 自愈**：`DshToolProfile` 将 `run_code`（`{ code, description }`，`inspect(...values)`）固定在 Tier 0 且不改写 TypeScript 类型语法，对 `dsh` 的 `apply_patch`（`input` 字段）执行 0-RTT V4A 校验与尾行补全自愈，并将内置插件族（`terminal_*`、`schedule_*`、`team_task_*`、`stagehand_*`、`im_*`、`document_*`、`job_*`、`session_*`、`goals`）与 `mcp__*` 服务折叠进语义化 `ns__*` 中心。
 
 ## 其它客户端
 

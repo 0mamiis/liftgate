@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **First-class Pi (`lg pi`) and DeepSeek Harness (`lg dsh`) support**:
+  - **Zero-side-effect launchers**: `lg pi` (alias `lg pi-agent`) registers an ephemeral `agy` provider via `-e <provider.ts>` (`LIFTGATE_PI_API_KEY` in memory, `--provider agy --model <model>`, and `--tools +codemode` by default) without touching `~/.pi/agent` or `.pi/`; `lg dsh` (alias `lg deepseek-harness`) boots the selected `dsh` profile (`web` by default, or `headless`, `acp`, `sdk`, `sdk-minimal`, custom profiles) with an ephemeral Cordis `--patch <overlay.yml>` (`LIFTGATE_DSH_API_KEY` in memory) placed strictly ahead of inner app arguments.
+  - **Non-destructive `lg config` sync & ledger restore**: `lg config pi [--global]` manages `.pi/settings.json` + `.pi/extensions/liftgate-agy-provider.ts` or `~/.pi/agent/{settings.json,models.json}` (`0600`, strict `ModelsConfigSchema` compatibility); `lg config dsh [--global]` manages `.dsh/liftgate.patch.yml` or `$DSH_HOME/cordis.patch.yml` + owner-only `0600` `$DSH_HOME/.credentials.yaml` (`version: 1` + `refs`), with full displaced-key restoration on `lg config --uninstall`.
+  - **Dedicated tool profiles, Code Mode orchestration & V4A preflight**: `PiToolProfile` (`"pi"`) pins QuickJS `codemode` at Tier 0, preserves line-1 `// @options:` pragmas during `btoa`/`atob` polyfill injection, leaves Pi's `edit` (`edits: [{ oldText, newText }]`) untouched by V4A checks, and folds `mcp__<server>__<tool>` sets into `ns__*` hubs; `DshToolProfile` (`"dsh"`) pins PTC TypeScript `run_code` at Tier 0 without mutating TypeScript syntax, applies 0-RTT V4A validation and auto-repair to `dsh`'s `apply_patch` (`input` field), and groups built-in plugin families (`terminal_*`, `schedule_*`, `team_task_*`, `stagehand_*`, `im_*`, `document_*`, `job_*`, `session_*`, `goals`) plus `mcp__*` servers into semantic hubs.
+  - **Prompt distillation, session affinity, doctor, auto-update & observability**: positive tool-signature detection for `pi` and `dsh` (preserving `<project_context>`, `<addendum>`, `<cwd>`, `<system-reminder>`, and DSH `exit_plan_mode` Plan Mode sections while leaving generic 4-tool snake_case callers untouched), `x-pi-session-id` / `x-dsh-session-id` / `x-session-affinity` session routing, `lg doctor` checks, opt-in idle auto-update (`lg auto-update enable pi dsh`), interactive `lg` cockpit entries, and Web Dashboard harness swatches, diff rendering (`oldText`/`newText`), and `codemode` / `run_code` inspector views.
+
 ## [0.3.7] - 2026-12-01
 
 ### Added

@@ -8,8 +8,8 @@
 //!    would otherwise fail in V8 with `SyntaxError: Unexpected identifier 'lg'`), while
 //!    guaranteeing zero modifications on lexically valid JavaScript programs.
 //! 4. Lazily injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` polyfill (preserving
-//!    any first-line `// @exec:` pragma) whenever the script references `btoa` or `atob` in
-//!    Codex's bare V8 isolate (`ReferenceError: btoa is not defined`).
+//!    any first-line `// @exec:` or `// @options:` pragma) whenever the script references `btoa`
+//!    or `atob` in a bare V8/QuickJS isolate (`ReferenceError: btoa is not defined`).
 
 #![forbid(unsafe_code)]
 
@@ -36,7 +36,8 @@ const CODE_MODE_BTOA_ATOB_SHIM: &str = r#"globalThis.btoa ??= (s) => { const str
 ///    embedded Python/Rust/Markdown scripts containing `` `ident` `` spans) while leaving all
 ///    lexically valid JS scripts untouched.
 /// 4. Injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` shim (preserving any
-///    first-line `// @exec:` pragma) when `btoa` or `atob` is referenced as an identifier.
+///    first-line `// @exec:` or `// @options:` pragma) when `btoa` or `atob` is referenced as an
+///    identifier.
 #[must_use]
 pub fn normalize_code_mode_exec_js(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
@@ -1440,10 +1441,11 @@ fn template_interpolations_mention_btoa_or_atob(src: &str, open_tick_pos: usize)
     false
 }
 
-/// Prepends [`CODE_MODE_BTOA_ATOB_SHIM`] while keeping any first-line `// @exec:` pragma on line 1.
+/// Prepends [`CODE_MODE_BTOA_ATOB_SHIM`] while keeping any first-line `// @exec:` (Codex) or
+/// `// @options:` (Pi `codemode`) pragma on line 1.
 fn prepend_btoa_atob_shim(src: &str) -> String {
     let leading_trimmed = src.trim_start_matches([' ', '\t']);
-    if leading_trimmed.starts_with("// @exec:") {
+    if leading_trimmed.starts_with("// @exec:") || leading_trimmed.starts_with("// @options:") {
         if let Some(nl_idx) = src.find('\n') {
             let first_line = src.get(..=nl_idx).unwrap_or_default();
             let rest = src.get(nl_idx.saturating_add(1)..).unwrap_or_default();
@@ -2218,5 +2220,18 @@ mod tests {
         let in_interp = "const url = `data:text/plain;base64,${btoa('hi')}`;\ntext(url);\n";
         let norm_interp = normalize_code_mode_exec_js(in_interp);
         assert!(norm_interp.starts_with("globalThis.btoa ??="));
+
+        let with_pi_options = "// @options: {\"max_output_tokens\": 2000, \"timeout_ms\": 30000}\nconst b64 = btoa('pi');\ntext(atob(b64));\n";
+        let normalized_pi = normalize_code_mode_exec_js(with_pi_options);
+        assert!(
+            normalized_pi.starts_with(
+                "// @options: {\"max_output_tokens\": 2000, \"timeout_ms\": 30000}\nglobalThis.btoa ??="
+            ),
+            "first-line // @options: pragma must stay on line 1 for Pi codemode: {normalized_pi}"
+        );
+        assert!(matches!(
+            normalize_code_mode_exec_js(&normalized_pi),
+            Cow::Borrowed(_)
+        ));
     }
 }

@@ -1102,3 +1102,210 @@ fn omp_project_local_sync_writes_provider_ts_preserves_extensions_and_cleans_up(
 
     let _ = fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn pi_global_and_local_sync_respect_print_only_models_schema_and_ledger_uninstall() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("liftgate-pi-sync-test-{}", uuid::Uuid::new_v4()));
+    let state_paths = StatePaths::resolve(Some(tmp_root.join("state"))).unwrap();
+    let agent_dir = tmp_root.join("pi-agent");
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let global_paths = PiResolvedPaths {
+        config_path: agent_dir.join("settings.json"),
+        auxiliary_path: agent_dir.join("models.json"),
+    };
+    fs::write(
+        &global_paths.config_path,
+        "{\n  \"defaultProvider\": \"anthropic\",\n  \"defaultModel\": \"claude-sonnet-4-6\",\n  \"theme\": \"dark\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &global_paths.auxiliary_path,
+        "{\n  \"providers\": {\n    \"ollama\": { \"baseUrl\": \"http://127.0.0.1:11434/v1\" }\n  }\n}\n",
+    )
+    .unwrap();
+
+    let params = HarnessSyncParams {
+        gateway_base_url: "http://127.0.0.1:8787".to_owned(),
+        api_key: "secret-pi-token".to_owned(),
+        primary_model: "gemini-4-carbon-high".to_owned(),
+        fast_model: "gemini-3.8-flash-low".to_owned(),
+        no_bypass: false,
+        no_code_mode: false,
+        discovered_models: Vec::new(),
+    };
+
+    // `--print` must render preview without mutating disk or creating ledger state.
+    let preview = write_or_update_pi_config_with_state(
+        Some(&state_paths),
+        true,
+        &global_paths,
+        &params,
+        true,
+    )
+    .unwrap();
+    assert!(preview.contains("\"defaultProvider\": \"agy\""));
+    assert!(!state_paths.config_sync_ledger_file().exists());
+    assert!(
+        fs::read_to_string(&global_paths.config_path)
+            .unwrap()
+            .contains("\"anthropic\"")
+    );
+
+    write_or_update_pi_config_with_state(Some(&state_paths), true, &global_paths, &params, false)
+        .unwrap();
+    let settings_val: Value =
+        serde_json::from_str(&fs::read_to_string(&global_paths.config_path).unwrap()).unwrap();
+    assert_eq!(settings_val["defaultProvider"], "agy");
+    assert_eq!(settings_val["defaultModel"], "gemini-4-carbon-high");
+    assert_eq!(settings_val["defaultTools"], json!(["+codemode"]));
+    assert_eq!(settings_val["theme"], "dark");
+
+    let models_val: Value =
+        serde_json::from_str(&fs::read_to_string(&global_paths.auxiliary_path).unwrap()).unwrap();
+    let agy_prov = &models_val["providers"]["agy"];
+    assert_eq!(agy_prov["api"], "openai-responses");
+    assert_eq!(agy_prov["compat"]["sessionAffinityFormat"], "openai");
+    assert!(agy_prov.get("preferWebsockets").is_none());
+    assert!(agy_prov["models"][0].get("thinking").is_none());
+    assert_eq!(
+        models_val["providers"]["ollama"]["baseUrl"],
+        "http://127.0.0.1:11434/v1"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&global_paths.auxiliary_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let removed = uninstall_pi_config_with_state(Some(&state_paths), true, &global_paths).unwrap();
+    assert!(removed);
+    let restored_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&global_paths.config_path).unwrap()).unwrap();
+    assert_eq!(restored_settings["defaultProvider"], "anthropic");
+    assert_eq!(restored_settings["defaultModel"], "claude-sonnet-4-6");
+    assert!(restored_settings.get("defaultTools").is_none());
+    assert_eq!(restored_settings["theme"], "dark");
+
+    let restored_models: Value =
+        serde_json::from_str(&fs::read_to_string(&global_paths.auxiliary_path).unwrap()).unwrap();
+    assert!(restored_models["providers"].get("agy").is_none());
+    assert_eq!(
+        restored_models["providers"]["ollama"]["baseUrl"],
+        "http://127.0.0.1:11434/v1"
+    );
+
+    // Local project sync writes `.pi/settings.json` + `.pi/extensions/liftgate-agy-provider.ts` and cleans up cleanly.
+    let proj_dir = tmp_root.join("proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let local_paths = resolve_pi_paths(false, Some(&proj_dir)).unwrap();
+    write_or_update_pi_config_with_state(Some(&state_paths), false, &local_paths, &params, false)
+        .unwrap();
+    assert!(
+        fs::read_to_string(&local_paths.auxiliary_path)
+            .unwrap()
+            .starts_with(PI_MANAGED_EXTENSION_SENTINEL)
+    );
+    assert!(uninstall_pi_config_with_state(Some(&state_paths), false, &local_paths).unwrap());
+    assert!(!local_paths.config_path.exists());
+    assert!(!local_paths.auxiliary_path.exists());
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_restore() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("liftgate-dsh-sync-test-{}", uuid::Uuid::new_v4()));
+    let state_paths = StatePaths::resolve(Some(tmp_root.join("state"))).unwrap();
+    let dsh_home = tmp_root.join("dsh-home");
+    fs::create_dir_all(&dsh_home).unwrap();
+
+    let global_paths = DshResolvedPaths {
+        config_path: dsh_home.join("cordis.patch.yml"),
+        credentials_path: Some(dsh_home.join(".credentials.yaml")),
+    };
+    let user_patch = "- id: custom-plugin\n  config:\n    foo: bar\n";
+    let user_creds = "version: 1\nrefs:\n  DEEPSEEK_API_KEY: \"sk-user-orig\"\n";
+    fs::write(&global_paths.config_path, user_patch).unwrap();
+    write_file_atomic(
+        global_paths.credentials_path.as_deref().unwrap(),
+        user_creds.as_bytes(),
+        true,
+    )
+    .unwrap();
+
+    let params = HarnessSyncParams {
+        gateway_base_url: "http://127.0.0.1:8787".to_owned(),
+        api_key: "lg:dsh#secret".to_owned(),
+        primary_model: "gemini-4-carbon-high".to_owned(),
+        fast_model: "gemini-3.8-flash-low".to_owned(),
+        no_bypass: false,
+        no_code_mode: false,
+        discovered_models: Vec::new(),
+    };
+
+    // `--print` never leaks raw API keys or mutates existing files.
+    let preview = write_or_update_dsh_config_with_state(
+        Some(&state_paths),
+        true,
+        &global_paths,
+        &params,
+        true,
+        true,
+    )
+    .unwrap();
+    assert!(preview.contains("llm-pi-ai-liftgate"));
+    assert!(!preview.contains("lg:dsh#secret"));
+    assert_eq!(
+        fs::read_to_string(&global_paths.config_path).unwrap(),
+        user_patch
+    );
+
+    write_or_update_dsh_config_with_state(
+        Some(&state_paths),
+        true,
+        &global_paths,
+        &params,
+        true,
+        false,
+    )
+    .unwrap();
+    let synced_patch = fs::read_to_string(&global_paths.config_path).unwrap();
+    assert!(synced_patch.contains("id: custom-plugin"));
+    assert!(synced_patch.contains("id: llm-pi-ai-liftgate"));
+    assert!(synced_patch.contains("id: tool-registry-ptc"));
+    assert_eq!(
+        inspect_dsh_default_model(&synced_patch).as_deref(),
+        Some("agy/gemini-4-carbon-high")
+    );
+
+    let creds_path = global_paths.credentials_path.as_deref().unwrap();
+    let synced_creds = fs::read_to_string(creds_path).unwrap();
+    assert!(synced_creds.starts_with("version: 1\n"));
+    assert!(synced_creds.contains("DEEPSEEK_API_KEY: \"sk-user-orig\""));
+    assert!(synced_creds.contains("LIFTGATE_API_KEY: \"lg:dsh#secret\""));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    assert!(uninstall_dsh_config_with_state(Some(&state_paths), &global_paths).unwrap());
+    assert_eq!(
+        fs::read_to_string(&global_paths.config_path).unwrap(),
+        user_patch
+    );
+    assert_eq!(fs::read_to_string(creds_path).unwrap(), user_creds);
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}

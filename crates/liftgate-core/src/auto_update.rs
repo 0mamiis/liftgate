@@ -190,7 +190,7 @@ pub fn reset_to_defaults(state_paths: &StatePaths) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Inspects all 6 managed targets, combining live gateway telemetry, `settings.json`,
+/// Inspects all 8 managed targets, combining live gateway telemetry, `settings.json`,
 /// `auto-update-state.json`, and local binary/version probes.
 pub async fn inspect_auto_update_status(
     state_paths: &StatePaths,
@@ -301,7 +301,9 @@ pub async fn run_manual_single_target(
         AutoUpdateTarget::Codex
         | AutoUpdateTarget::Claude
         | AutoUpdateTarget::Opencode
-        | AutoUpdateTarget::Omp => {
+        | AutoUpdateTarget::Omp
+        | AutoUpdateTarget::Pi
+        | AutoUpdateTarget::Dsh => {
             let (_stop_tx, stop_rx) = watch::channel(false);
             run_harness_target_pass(target, check_only, &ServerProcessGroupSupervisor, &stop_rx)
                 .await
@@ -512,7 +514,9 @@ async fn probe_lg_and_agy_infos(
     (lg_info, agy_info)
 }
 
-async fn probe_host_targets(settings: &LiftgateSettings) -> [ProbedTargetInfo; 6] {
+async fn probe_host_targets(
+    settings: &LiftgateSettings,
+) -> [ProbedTargetInfo; AutoUpdateTarget::ALL.len()] {
     let lg_info = ProbedTargetInfo {
         binary_path: std::env::current_exe()
             .ok()
