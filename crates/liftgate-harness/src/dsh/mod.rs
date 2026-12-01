@@ -22,8 +22,8 @@ pub use provider::{build_dsh_ephemeral_overlay_yaml, render_dsh_managed_patch_bl
 /// Provider route identifier registered with `@deepseek-ai/dsh-llm-pi-ai/provider`.
 pub const DSH_PROVIDER_ID: &str = "agy";
 
-/// Cordis row ID for Liftgate's `@deepseek-ai/dsh-llm-pi-ai/provider` entry.
-pub const DSH_PROVIDER_ROW_ID: &str = "llm-pi-ai-liftgate";
+/// Cordis row ID for Liftgate's `@deepseek-ai/dsh-llm-pi-ai` entry.
+pub const DSH_PROVIDER_ROW_ID: &str = "llm-pi-ai";
 
 /// Ephemeral environment variable carrying the gateway API key for `lg dsh` sessions.
 pub const DSH_EPHEMERAL_API_KEY_ENV: &str = "LIFTGATE_DSH_API_KEY";

@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::HarnessSyncParams;
 use crate::dsh::{
     DSH_EPHEMERAL_API_KEY_ENV, DSH_LOCAL_PATCH_REL_PATH, DSH_MANAGED_BEGIN_MARKER,
-    DSH_MANAGED_END_MARKER, DSH_PERSISTENT_API_KEY_REF, DSH_PROVIDER_ROW_ID,
-    render_dsh_managed_patch_block,
+    DSH_MANAGED_END_MARKER, DSH_PERSISTENT_API_KEY_REF, render_dsh_managed_patch_block,
 };
 use crate::error::HarnessError;
 use crate::fs_util::{
@@ -69,10 +68,10 @@ pub fn resolve_dsh_paths(
     }
 }
 
-/// Checks whether a Cordis patch file contains Liftgate's managed `llm-pi-ai-liftgate` block.
+/// Checks whether a Cordis patch file contains Liftgate's managed provider block.
 #[must_use]
 pub fn has_liftgate_managed_dsh_patch(patch_text: &str) -> bool {
-    patch_text.contains(DSH_MANAGED_BEGIN_MARKER) || patch_text.contains(DSH_PROVIDER_ROW_ID)
+    patch_text.contains(DSH_MANAGED_BEGIN_MARKER)
 }
 
 /// Extracts `<provider>/<model>` from `- id: agent-default-model` inside a Cordis YAML patch.

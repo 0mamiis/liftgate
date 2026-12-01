@@ -1262,7 +1262,7 @@ fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_
         true,
     )
     .unwrap();
-    assert!(preview.contains("llm-pi-ai-liftgate"));
+    assert!(preview.contains("id: llm-pi-ai"));
     assert!(!preview.contains("lg:dsh#secret"));
     assert_eq!(
         fs::read_to_string(&global_paths.config_path).unwrap(),
@@ -1280,7 +1280,7 @@ fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_
     .unwrap();
     let synced_patch = fs::read_to_string(&global_paths.config_path).unwrap();
     assert!(synced_patch.contains("id: custom-plugin"));
-    assert!(synced_patch.contains("id: llm-pi-ai-liftgate"));
+    assert!(synced_patch.contains("id: llm-pi-ai"));
     assert!(synced_patch.contains("id: tool-executor-ptc"));
     assert_eq!(
         inspect_dsh_default_model(&synced_patch).as_deref(),

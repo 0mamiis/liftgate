@@ -1,5 +1,7 @@
-//! Cordis YAML patch generator for DeepSeek Harness (`@deepseek-ai/dsh-llm-pi-ai/provider` and
+//! Cordis YAML patch generator for DeepSeek Harness (`@deepseek-ai/dsh-llm-pi-ai` and
 //! `agent-default-model`).
+
+use serde_json::{Value, json};
 
 use crate::HarnessSyncParams;
 use crate::dsh::{
@@ -8,7 +10,7 @@ use crate::dsh::{
 };
 use crate::pi::pi_model_supports_images;
 use crate::strip_agy_provider_prefix;
-use crate::yaml_edit::yaml_quote_scalar;
+use crate::yaml_edit::render_json_entry_as_yaml;
 
 /// Renders the sentinel-delimited Cordis YAML patch block registering Liftgate's provider row,
 /// `agent-default-model`, and optional PTC `run_code` registry toggle.
@@ -21,58 +23,49 @@ pub fn render_dsh_managed_patch_block(
     let base_v1 = format!("{}/v1", params.gateway_base_url.trim_end_matches('/'));
     let primary = strip_agy_provider_prefix(&params.primary_model);
 
-    let mut out = String::with_capacity(1024);
-    out.push_str(DSH_MANAGED_BEGIN_MARKER);
-    out.push('\n');
-    out.push_str("- insert:\n");
-    out.push_str(&format!("    - id: {DSH_PROVIDER_ROW_ID}\n"));
-    out.push_str("      name: '@deepseek-ai/dsh-llm-pi-ai/provider'\n");
-    out.push_str("      config:\n");
-    out.push_str(&format!(
-        "        provider: {}\n",
-        yaml_quote_scalar(DSH_PROVIDER_ID)
+    let models: Vec<Value> = params
+        .gateway_models()
+        .map(|(id, name, context_window)| {
+            let input: &[&str] = if pi_model_supports_images(id) {
+                &["text", "image"]
+            } else {
+                &["text"]
+            };
+            json!({
+                "id": id,
+                "name": name,
+                "contextWindow": context_window,
+                "maxTokens": DSH_DEFAULT_MAX_OUTPUT_TOKENS,
+                "input": input,
+                "reasoningEfforts": {"low": "low", "medium": "medium", "high": "high"},
+            })
+        })
+        .collect();
+    let provider = json!({
+        "displayName": "Liftgate",
+        "apiKeyEnv": api_key_ref,
+        "api": "openai-responses",
+        "baseURL": base_v1,
+        "models": models,
+    });
+    // Published DSH profiles mount a single pi-ai adapter. Cordis replaces its config
+    // for the scope of this overlay, leaving the underlying configuration layers intact.
+    let mut out = format!(
+        "{DSH_MANAGED_BEGIN_MARKER}\n- id: {DSH_PROVIDER_ROW_ID}\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n"
+    );
+    out.push_str(&render_json_entry_as_yaml(
+        "config",
+        &json!({"providers": {(DSH_PROVIDER_ID): provider}}),
+        2,
+        2,
     ));
-    out.push_str("        displayName: Liftgate\n");
-    out.push_str(&format!(
-        "        apiKeyEnv: {}\n",
-        yaml_quote_scalar(api_key_ref)
-    ));
-    out.push_str("        api: openai-responses\n");
-    out.push_str(&format!(
-        "        baseURL: {}\n",
-        yaml_quote_scalar(&base_v1)
-    ));
-    out.push_str("        compat:\n");
-    out.push_str("          supportsStore: false\n");
-    out.push_str("          supportsDeveloperRole: true\n");
-    out.push_str("          supportsReasoningEffort: true\n");
-    out.push_str("          supportsMaxOutputTokens: true\n");
-    out.push_str("        models:\n");
-    for (id, name, context_window) in params.gateway_models() {
-        out.push_str(&format!("          - id: {}\n", yaml_quote_scalar(id)));
-        out.push_str(&format!("            name: {}\n", yaml_quote_scalar(name)));
-        out.push_str(&format!("            contextWindow: {}\n", context_window));
-        out.push_str(&format!(
-            "            maxTokens: {DSH_DEFAULT_MAX_OUTPUT_TOKENS}\n"
-        ));
-        out.push_str("            input:\n");
-        out.push_str("              - text\n");
-        if pi_model_supports_images(id) {
-            out.push_str("              - image\n");
-        }
-        out.push_str("            reasoningEfforts:\n");
-        out.push_str("              low: low\n");
-        out.push_str("              medium: medium\n");
-        out.push_str("              high: high\n");
-    }
-
     out.push_str("- id: agent-default-model\n");
-    out.push_str("  config:\n");
-    out.push_str(&format!(
-        "    provider: {}\n",
-        yaml_quote_scalar(DSH_PROVIDER_ID)
+    out.push_str(&render_json_entry_as_yaml(
+        "config",
+        &json!({"provider": DSH_PROVIDER_ID, "model": primary}),
+        2,
+        2,
     ));
-    out.push_str(&format!("    model: {}\n", yaml_quote_scalar(primary)));
 
     if enable_ptc_code_mode {
         out.push_str("- id: tool-executor-native\n");

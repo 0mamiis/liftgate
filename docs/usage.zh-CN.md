@@ -415,7 +415,7 @@ providers:
 
 推荐使用 `lg dsh`（`liftgate dsh`，别名 `lg deepseek-harness`）零副作用启动：Liftgate 按照 `@deepseek-ai/dsh` 的两阶段参数语法解析 `--profile`、`--from-default-profile` 与 `--patch`（未指定时默认使用 `web` Profile），并将临时 Cordis 补丁 `--patch <overlay.yml>`（内存凭据 `LIFTGATE_DSH_API_KEY`）严格置于子应用参数之前。
 
-执行 `lg config dsh --global` 会将 Liftgate provider 加入 `$DSH_HOME/cordis.patch.yml`，并将对应凭据写入仅当前用户可读的 `$DSH_HOME/.credentials.yaml`。在项目目录执行 `lg config dsh` 会生成 `.dsh/liftgate.patch.yml`。运行 `dsh --profile web --patch .dsh/liftgate.patch.yml` 前，请在启动环境中将 `LIFTGATE_DSH_API_KEY` 设为网关密钥。无密钥网关使用 `local-agy`。用 `lg config dsh --uninstall` 卸载项目配置，全局卸载时加 `--global`。
+执行 `lg config dsh --global` 会将 Liftgate provider 加入 `$DSH_HOME/cordis.patch.yml`，并将对应凭据写入仅当前用户可读的 `$DSH_HOME/.credentials.yaml`。在项目目录执行 `lg config dsh` 会生成 `.dsh/liftgate.patch.yml`。运行 `dsh --profile web --patch .dsh/liftgate.patch.yml` 前，请在启动环境中将 `LIFTGATE_DSH_API_KEY` 设为网关密钥。无密钥网关使用 `local-agy`。用 `lg config dsh --uninstall` 卸载项目配置，全局卸载时加 `--global`。 所选 DSH profile 需要包含 `llm-pi-ai` 适配器。补丁生效期间 Cordis 使用 Liftgate 的路由表，移除补丁后恢复原有路由。
 
 - **PTC TypeScript `run_code` 与 V4A `apply_patch` 自愈**：`DshToolProfile` 将 `run_code`（`{ code, description }`，`inspect(...values)`）固定在 Tier 0 且不改写 TypeScript 类型语法，对 `dsh` 的 `apply_patch`（`input` 字段）执行 0-RTT V4A 校验与尾行补全自愈，并将内置插件族（`terminal_*`、`schedule_*`、`team_task_*`、`stagehand_*`、`im_*`、`document_*`、`job_*`、`session_*`、`goals`）与 `mcp__*` 服务折叠进语义化 `ns__*` 中心。
 
