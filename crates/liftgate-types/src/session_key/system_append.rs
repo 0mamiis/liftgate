@@ -11,7 +11,7 @@ use super::prompt_plan::MAX_TOOL_DIRECTIVE_BYTES;
 use super::spill::{
     NoopSpillSink, TruncationSpillSink, compact_middle_chars, truncate_head_tail_lines_with_spill,
 };
-use super::{strip_billing_noise, strip_tag_blocks};
+use super::{DSH_PTC_RUNTIME_GUIDANCE, strip_billing_noise, strip_tag_blocks};
 
 /// Internal tool name used when OpenAI Codex declares built-in `{"type": "local_shell"}`.
 pub const INTERNAL_CODEX_LOCAL_SHELL_TOOL: &str = "__codex_local_shell";
@@ -190,7 +190,7 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
         }
         McpOrchestratorContract::DshRunCode { mcp_name } => {
             out.push_str(&format!(
-                "- DeepSeek Harness PTC Code Mode (`mcp_lg_{mcp_name}`): invoke native `mcp_lg_{mcp_name}` with `{{\"code\": \"...\", \"description\": \"...\"}}` containing erasable TypeScript REPL statements (no markdown fences, no `enum`/`namespace`, no top-level `return`, and NEVER `console.*`). Call nested tools via `await tools.<name>(args)` using their unprefixed client names (never `mcp_lg_*`), fan out parallel-safe reads/searches with `await Promise.all(...)`, emit bounded output (`<= 8 KB`) exclusively via `inspect(...values)`, and reuse persistent top-level `const`/`let`/`function` bindings across calls.\n"
+                "- DeepSeek Harness PTC Code Mode (`mcp_lg_{mcp_name}`): invoke native `mcp_lg_{mcp_name}` with `{{\"code\": \"...\", \"description\": \"...\"}}` containing erasable TypeScript without Markdown fences. {DSH_PTC_RUNTIME_GUIDANCE}\n"
             ));
         }
     }

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::canonical::{CanonicalMessage, CanonicalPart, CanonicalRole, CanonicalToolSpec};
 use crate::config::ModelId;
 
+pub(crate) const DSH_PTC_RUNTIME_GUIDANCE: &str = "Follow the caller's PTC runtime and SDK instructions. Call declared tools as `await tools.<name>(args)` with their client names and report only the output needed for the task.";
+
 pub use codemode::{
     ClaudeFileTools, McpOrchestratorContract, compact_mcp_tool_description,
     is_code_mode_custom_exec, is_code_mode_orchestrator_tool, is_codex_exec_orchestrator_tool,

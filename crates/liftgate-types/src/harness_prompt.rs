@@ -792,6 +792,13 @@ pub fn detect_harness(hint: ProtocolHint, client_tools: &[CanonicalToolSpec]) ->
 pub fn distill_harness_base_prompt(harness: DetectedHarness, raw_system: &str) -> String {
     let cleaned = strip_billing_noise(raw_system);
     let trimmed = cleaned.trim();
+    // DSH PTC provides the callable SDK and execution policy in the primary prompt.
+    if harness == DetectedHarness::Dsh
+        && trimmed.contains("Writing code for run_code")
+        && trimmed.contains("declare const tools")
+    {
+        return trimmed.to_owned();
+    }
     let Some(base_prompt) = distilled_harness_system_prompt(harness) else {
         return trimmed.to_owned();
     };
@@ -2752,5 +2759,10 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         assert!(dsh_distilled.contains("Explore read-only and never modify workspace files."));
         assert!(dsh_distilled.contains("Project CLAUDE.md: prefer small workspace crates."));
         assert!(!dsh_distilled.contains("Boilerplate DSH section."));
+
+        let ptc = format!(
+            "{dsh_raw}\n\n## Writing code for run_code\nDeclare the tool SDK.\ndeclare const tools: ToolSdk;"
+        );
+        assert_eq!(distill_harness_base_prompt(DetectedHarness::Dsh, &ptc), ptc);
     }
 }

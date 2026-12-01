@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{ModelId, ProxyUrl};
-use crate::session_key::{MAX_ACP_PROMPT_TEXT_BYTES, McpOrchestratorContract};
+use crate::session_key::{
+    DSH_PTC_RUNTIME_GUIDANCE, MAX_ACP_PROMPT_TEXT_BYTES, McpOrchestratorContract,
+};
 use crate::telemetry::TaskProtocol;
 
 /// Maximum length in ASCII bytes of a validated [`ProviderId`].
@@ -1991,7 +1993,7 @@ pub fn build_native_api_bridge_rules(
             }
             McpOrchestratorContract::DshRunCode { mcp_name } => {
                 out.push_str(&format!(
-                    "- DeepSeek Harness PTC Code Mode (`{mcp_name}`) is the default for workspace work: pass erasable TypeScript statements in `{{\"code\": \"...\", \"description\": \"...\"}}` (no markdown fences, no `console.*`, no top-level `return`), fan out parallel-safe `await tools.<name>(args)` calls with `Promise.all(...)`, reuse persistent top-level bindings, and emit <= 8 KB via `inspect(...values)`.\n"
+                    "- DeepSeek Harness PTC Code Mode (`{mcp_name}`) is the default for workspace work: pass erasable TypeScript statements in `{{\"code\": \"...\", \"description\": \"...\"}}`. {DSH_PTC_RUNTIME_GUIDANCE}\n"
                 ));
             }
         }
@@ -2196,7 +2198,7 @@ pub fn build_grok_acp_bridge_rules(
             }
             McpOrchestratorContract::DshRunCode { mcp_name } => {
                 out.push_str(&format!(
-                    "- DeepSeek Harness PTC Code Mode (`{prefix}{mcp_name}` via `use_tool`) is the default for workspace work: pass erasable TypeScript statements in `tool_input` (`code` + `description`, no markdown fences, no `console.*`, no top-level `return`), call `await tools.<name>(args)`, and emit <= 8 KB via `inspect(...values)`.\n"
+                    "- DeepSeek Harness PTC Code Mode (`{prefix}{mcp_name}` via `use_tool`) is the default for workspace work: pass erasable TypeScript statements in `tool_input` (`code` + `description`). {DSH_PTC_RUNTIME_GUIDANCE}\n"
                 ));
             }
         }
