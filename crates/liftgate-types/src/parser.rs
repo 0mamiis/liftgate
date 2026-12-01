@@ -1484,7 +1484,9 @@ pub fn normalize_apply_patch_text(raw: &str) -> String {
     coalesce_and_repair_v4a_patch(&framed)
 }
 
-pub use liftgate_codemode_js::normalize_code_mode_exec_js;
+pub use liftgate_codemode_js::{
+    CodeModeJsOptions, normalize_code_mode_exec_js, normalize_code_mode_exec_js_with_options,
+};
 
 /// Structured 0-RTT structural preflight failure for V4A `apply_patch` payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -1872,8 +1874,6 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
                 for ln in lines {
                     if ln.is_empty() {
                         ln.push(' ');
-                    } else if let Some(cleaned_hunk) = normalize_v4a_hunk_header(ln) {
-                        *ln = cleaned_hunk;
                     }
                 }
             }
@@ -1927,6 +1927,12 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
         }
     }
 
+    for op in &mut coalesced {
+        if let V4aOp::Update { lines, .. } = op {
+            normalize_update_hunk_headers(lines);
+        }
+    }
+
     let mut out = String::with_capacity(framed.len() + 16);
     out.push_str("*** Begin Patch\n");
     for op in coalesced {
@@ -1969,10 +1975,12 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
     out
 }
 
-fn normalize_v4a_hunk_header(line: &str) -> Option<String> {
+/// Parses a unified-diff hunk header (`@@ -old +new @@ <trailing>`) or whitespace-padded `@@ `,
+/// returning `Some(trailing_trimmed)`. Returns `None` on native V4A `@@ <context>` headers.
+fn parse_unified_hunk_header_trailing(line: &str) -> Option<&str> {
     let after_at = line.strip_prefix("@@ ")?;
     if after_at.trim().is_empty() {
-        return Some("@@".to_owned());
+        return Some("");
     }
     let after_minus = after_at.strip_prefix('-')?;
     let (old_range, rest) = after_minus.split_once(' ')?;
@@ -1984,11 +1992,59 @@ fn normalize_v4a_hunk_header(line: &str) -> Option<String> {
     if new_range.is_empty() || !new_range.bytes().all(|b| b.is_ascii_digit() || b == b',') {
         return None;
     }
-    let trailing = after_ranges.strip_prefix("@@")?.trim();
-    if trailing.is_empty() {
-        Some("@@".to_owned())
-    } else {
-        Some(format!("@@ {trailing}"))
+    Some(after_ranges.strip_prefix("@@")?.trim())
+}
+
+/// Normalizes unified-diff `@@ -L,C +L,C @@ <xfuncname>` headers across an `Update` file's hunks
+/// after coalescing and EOF reordering.
+///
+/// `git diff` computes `<xfuncname>` by scanning backwards *before* the hunk start line, so a
+/// subsequent hunk often carries an enclosing or previous function header that an earlier hunk
+/// (or its trailing context) already consumed, or repeats the hunk's own first context line.
+/// Because V4A's file cursor advances monotonically, emitting `@@ <xfuncname>` again would fail
+/// with `Failed to find context '<xfuncname>'`. Whenever `<xfuncname>` was already seen in this
+/// file's earlier anchors/old-lines or matches the hunk's own first old-line, we collapse the
+/// unified header to bare `@@` and rely on the hunk's explicit context lines.
+fn normalize_update_hunk_headers(lines: &mut [String]) {
+    let mut seen_old_or_anchors: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for idx in 0..lines.len() {
+        let first_old_in_hunk = lines
+            .get(idx.saturating_add(1)..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|l| *l != "@@" && !l.starts_with("@@ ") && !l.starts_with("*** "))
+            .find(|l| l.starts_with(' ') || l.starts_with('-'))
+            .and_then(|l| l.get(1..))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let Some(line) = lines.get_mut(idx) else {
+            continue;
+        };
+        if let Some(trailing) = parse_unified_hunk_header_trailing(line) {
+            let drop_anchor = trailing.is_empty()
+                || seen_old_or_anchors.contains(trailing)
+                || first_old_in_hunk.as_deref() == Some(trailing);
+            if drop_anchor {
+                *line = "@@".to_owned();
+            } else {
+                let owned = trailing.to_owned();
+                seen_old_or_anchors.insert(owned.clone());
+                *line = format!("@@ {owned}");
+            }
+        } else if let Some(native_ctx) = line.strip_prefix("@@ ") {
+            let trimmed = native_ctx.trim();
+            if !trimmed.is_empty() {
+                seen_old_or_anchors.insert(trimmed.to_owned());
+            }
+        } else if (line.starts_with(' ') || line.starts_with('-'))
+            && let Some(old_body) = line.get(1..).map(str::trim)
+            && !old_body.is_empty()
+        {
+            seen_old_or_anchors.insert(old_body.to_owned());
+        }
     }
 }
 
@@ -2099,7 +2155,12 @@ fn try_convert_unified_diff_to_v4a(text: &str) -> Option<String> {
         }
         if let Some(after_at) = line.strip_prefix("@@ ") {
             if current_mode == Some("update") {
-                if let Some((_, ctx)) = after_at.split_once("@@") {
+                if parse_unified_hunk_header_trailing(line).is_some() {
+                    // Preserve unified range header so `coalesce_and_repair_v4a_patch` can
+                    // deduplicate stale or repeated `xfuncname` anchors across hunks.
+                    out.push_str(line);
+                    out.push('\n');
+                } else if let Some((_, ctx)) = after_at.split_once("@@") {
                     let ctx_trimmed = ctx.trim();
                     if ctx_trimmed.is_empty() {
                         out.push_str("@@\n");
@@ -2818,6 +2879,53 @@ mod tests {
             validate_apply_patch_preflight(bad_eof_mid),
             Err(ApplyPatchPreflightError::TrailingLinesAfterEof { line_no: 7, .. })
         ));
+
+        // Historical regression (`call_8c2686868572` / `call_b15b189c1452`):
+        // Hunk 1 trailing context consumes `def do_test_query_scroll():`, then Hunk 2 carries
+        // `git diff`'s backward `xfuncname` `@@ -168,6 +188,13 @@ def do_test_query_scroll():`
+        // and Hunks 3+ repeat `@@ -185,9 +212,6 @@ def do_test_scroll_remote_snapshot_renewal():`.
+        // All already-consumed unified `xfuncname` anchors must collapse to bare `@@`.
+        let multi_hunk_xfuncname = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: tests/test_scroll.py\n",
+            "@@ -95,4 +95,4 @@ def get_cleaner_entry_lock_count(node):\n",
+            "-    old_insert()\n",
+            "+    new_insert()\n",
+            " \n",
+            " def do_test_query_scroll():\n",
+            "@@ -168,4 +168,5 @@ def do_test_query_scroll():\n",
+            " def do_test_scroll_remote_snapshot_renewal():\n",
+            "     index_name = \"test_scroll\"\n",
+            "+    setup_cluster()\n",
+            "@@ -185,3 +186,3 @@ def do_test_scroll_remote_snapshot_renewal():\n",
+            "     ensure_shard_distribution(index_name)\n",
+            "-    doc_count = 16\n",
+            "+    doc_count = 32\n",
+            "*** End Patch",
+        );
+        let healed_xfunc = normalize_apply_patch_text(multi_hunk_xfuncname);
+        assert_eq!(
+            healed_xfunc,
+            concat!(
+                "*** Begin Patch\n",
+                "*** Update File: tests/test_scroll.py\n",
+                "@@ def get_cleaner_entry_lock_count(node):\n",
+                "-    old_insert()\n",
+                "+    new_insert()\n",
+                " \n",
+                " def do_test_query_scroll():\n",
+                "@@\n",
+                " def do_test_scroll_remote_snapshot_renewal():\n",
+                "     index_name = \"test_scroll\"\n",
+                "+    setup_cluster()\n",
+                "@@\n",
+                "     ensure_shard_distribution(index_name)\n",
+                "-    doc_count = 16\n",
+                "+    doc_count = 32\n",
+                "*** End Patch",
+            )
+        );
+        assert!(validate_apply_patch_preflight(&healed_xfunc).is_ok());
     }
 
     #[test]

@@ -1019,11 +1019,19 @@ fn split_system_and_conversation_messages(
 ) -> (Vec<String>, Vec<CanonicalMessage>) {
     let mut sys_blocks: Vec<String> = Vec::new();
     let mut out_msgs: Vec<CanonicalMessage> = Vec::with_capacity(rendered.len());
+    let workspace_cwd = crate::tool_calls::extract_workspace_cwd(rendered);
+    let mut call_args_by_id: HashMap<&str, &str> = HashMap::new();
 
     for (msg_idx, msg) in rendered.iter().enumerate() {
         let mut kept_parts: Vec<CanonicalPart> = Vec::with_capacity(msg.parts.len());
         for part in &msg.parts {
             match part {
+                CanonicalPart::ToolCall {
+                    call_id, arguments, ..
+                } => {
+                    call_args_by_id.insert(call_id.as_str(), arguments.as_str());
+                    kept_parts.push(part.clone());
+                }
                 CanonicalPart::Text(raw_text) => {
                     let cleaned = if strip_billing {
                         strip_billing_noise(raw_text)
@@ -1053,12 +1061,19 @@ fn split_system_and_conversation_messages(
                         output.clone()
                     };
                     let patch_failed = crate::tool_calls::reports_apply_patch_failure(&cleaned);
-                    let final_output = crate::tool_calls::diagnose_apply_patch_failure(&cleaned)
+                    let cmd_rejected =
+                        crate::tool_calls::reports_command_launch_or_rejection(&cleaned);
+                    let final_output =
+                        crate::tool_calls::diagnose_apply_patch_failure_with_context(
+                            &cleaned,
+                            workspace_cwd.as_deref(),
+                            call_args_by_id.get(call_id.as_str()).copied(),
+                        )
                         .unwrap_or(cleaned);
                     kept_parts.push(CanonicalPart::ToolResult {
                         call_id: call_id.clone(),
                         output: final_output,
-                        is_error: *is_error || patch_failed,
+                        is_error: *is_error || patch_failed || cmd_rejected.is_some(),
                     });
                 }
                 other => kept_parts.push(other.clone()),
@@ -3440,6 +3455,8 @@ fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<State
     }
 
     let mut prompt_buf = String::with_capacity(1024);
+    let workspace_cwd = crate::tool_calls::extract_workspace_cwd(msgs);
+    let mut call_args_by_id: HashMap<&str, &str> = HashMap::new();
     for m in msgs {
         let tag = match m.role {
             CanonicalRole::User => "user",
@@ -3462,6 +3479,7 @@ fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<State
                     arguments,
                     ..
                 } => {
+                    call_args_by_id.insert(call_id.as_str(), arguments.as_str());
                     let rendered_args: std::borrow::Cow<'_, str> = if (name
                         .eq_ignore_ascii_case("apply_patch")
                         || name.eq_ignore_ascii_case("patch"))
@@ -3483,9 +3501,14 @@ fn format_stateful_prompt_slice(msgs: &[CanonicalMessage]) -> (String, Vec<State
                     output,
                     is_error,
                 } => {
-                    let effective_err =
-                        *is_error || crate::tool_calls::reports_apply_patch_failure(output);
-                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure(output);
+                    let effective_err = *is_error
+                        || crate::tool_calls::reports_apply_patch_failure(output)
+                        || crate::tool_calls::reports_command_launch_or_rejection(output).is_some();
+                    let compact_out = crate::tool_calls::diagnose_apply_patch_failure_with_context(
+                        output,
+                        workspace_cwd.as_deref(),
+                        call_args_by_id.get(call_id.as_str()).copied(),
+                    );
                     let out_ref = compact_out.as_deref().unwrap_or(output.as_str());
                     prompt_buf.push_str(&format!(
                         "<user>\n<tool_result call_id=\"{call_id}\" is_error=\"{effective_err}\">\n{out_ref}\n</tool_result>\n</user>\n"

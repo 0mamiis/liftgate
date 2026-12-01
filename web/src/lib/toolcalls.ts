@@ -611,6 +611,8 @@ export function errorKindLabel(kind: string | null | undefined): string {
   switch (kind) {
     case "tool_error":
     case "script_exception":
+    case "subprocess_error":
+    case "sandbox_rejected":
     case "preflight_rejected":
     case "disabled_tool":
       return labels[kind];

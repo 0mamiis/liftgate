@@ -264,6 +264,8 @@ pub async fn run_serve_with_hook(
             capture_request_details: capture_low_cache_payload,
         },
         tool_calls: ToolCallLimits::default(),
+        tool_failures_path: Some(state_paths.tool_failures_file()),
+        tool_failure_limits: Default::default(),
         context_capture: ContextCaptureConfig {
             enabled: capture_full_context,
             capture_failures: settings.capture_failed_turns,

@@ -4516,12 +4516,14 @@ fn spawn_resumed_mcp_continuation<B: AcpBackend>(
             }
         }
 
+        let workspace_cwd = crate::tool_calls::extract_workspace_cwd(&full_messages);
         let built_replies = build_mcp_tool_replies_with_policy(
             &promoted.pending_calls,
             &delta_for_reply,
             tools_delta.as_deref(),
             &mut spill_store,
             &optimization,
+            workspace_cwd.as_deref(),
             &task_guard,
         );
         task_guard
@@ -4656,6 +4658,24 @@ fn sanitize_mcp_tool_result_text_with_policy(
     spill_store: &mut Option<SpillStore>,
     optimization: &OptimizationPolicy,
 ) -> (String, bool) {
+    sanitize_mcp_tool_result_text_with_context(
+        raw_output,
+        client_tool_name,
+        spill_store,
+        optimization,
+        None,
+        None,
+    )
+}
+
+fn sanitize_mcp_tool_result_text_with_context(
+    raw_output: &str,
+    client_tool_name: &str,
+    spill_store: &mut Option<SpillStore>,
+    optimization: &OptimizationPolicy,
+    workspace_cwd: Option<&std::path::Path>,
+    patch_arguments: Option<&str>,
+) -> (String, bool) {
     let agy_caps = liftgate_types::provider::ProviderCapabilities::for_driver(
         liftgate_types::provider::ProviderDriverKind::AgyAcp,
     );
@@ -4673,7 +4693,11 @@ fn sanitize_mcp_tool_result_text_with_policy(
         || client_tool_name.eq_ignore_ascii_case("patch");
     if is_patch_tool {
         if optimization.code_mode_enhancements
-            && let Some(diag) = crate::tool_calls::diagnose_apply_patch_failure(&term_clean)
+            && let Some(diag) = crate::tool_calls::diagnose_apply_patch_failure_with_context(
+                &term_clean,
+                workspace_cwd,
+                patch_arguments,
+            )
         {
             return (diag, false);
         }
@@ -4732,13 +4756,49 @@ fn sanitize_mcp_tool_result_text_with_policy(
             sanitized.push_str(
                 "\n[Hint: JavaScript syntax error in Code Mode script — check for unescaped backticks (`` ` ``) or `${...}` interpolations inside template literals; use JSON-quoted strings or invoke top-level `mcp_lg_apply_patch` directly instead of embedding raw patch/markdown text in JS backticks.]",
             );
-        } else if sanitized.contains("ReferenceError:") {
+        } else if sanitized.contains("unknown field `toolSummary`") {
             sanitized.push_str(
-                "\n[Hint: Code Mode `exec` runs in a bare V8 isolate without Node/DOM globals (`Buffer`, `require`, `fs`, `process`, `console`); use `text(...)` for output, `btoa(...)`/`atob(...)` or `Uint8Array` for base64/binary data, and `tools.exec_command(...)` for shell/Python/file operations.]",
+                "\n[Hint: `toolSummary` is a top-level MCP wire parameter only; nested `tools.*(...)` methods inside Code Mode `exec` take only the target tool's declared schema fields.]",
+            );
+        } else if sanitized.contains("ReferenceError:") {
+            if references_host_js_global(&sanitized) {
+                sanitized.push_str(
+                    "\n[Hint: Code Mode `exec` runs in a bare V8 isolate without Node/DOM globals (`Buffer`, `require`, `fs`, `process`, `console`); use `text(...)` for output, `btoa(...)`/`atob(...)` or `Uint8Array` for base64/binary data, and `tools.exec_command(...)` for shell/Python/file operations.]",
+                );
+            } else {
+                sanitized.push_str(
+                    "\n[Hint: Unbound identifier in Code Mode `exec` — if a shell/awk/Python `${var}` expansion was placed inside a JS backtick template literal, escape it as `\\${var}` or pass a JSON-quoted / `String.raw` heredoc command string.]",
+                );
+            }
+        } else if crate::tool_calls::reports_command_launch_or_rejection(&sanitized).is_some() {
+            sanitized.push_str(
+                "\n[Hint: Command execution was rejected by the caller's command policy — avoid blocked patterns such as `rm -f` (use `mcp_lg_apply_patch` `*** Delete File:` or non-forced targeted cleanup within the workspace).]",
             );
         }
+    } else if crate::tool_calls::reports_command_launch_or_rejection(&sanitized).is_some() {
+        sanitized.push_str(
+            "\n[Hint: Command execution was rejected by the caller's command policy — avoid blocked patterns such as `rm -f` (use `mcp_lg_apply_patch` `*** Delete File:` or non-forced targeted cleanup within the workspace).]",
+        );
     }
     (sanitized, spilled)
+}
+
+fn references_host_js_global(text: &str) -> bool {
+    const HOST_GLOBALS: &[&str] = &[
+        "Buffer is not defined",
+        "require is not defined",
+        "process is not defined",
+        "console is not defined",
+        "__dirname is not defined",
+        "__filename is not defined",
+        "fs is not defined",
+        "path is not defined",
+        "os is not defined",
+        "fetch is not defined",
+        "window is not defined",
+        "document is not defined",
+    ];
+    HOST_GLOBALS.iter().any(|needle| text.contains(needle))
 }
 
 struct BuiltMcpToolReplies {
@@ -4754,6 +4814,7 @@ fn build_mcp_tool_replies_with_policy(
     tools_delta_xml: Option<&str>,
     spill_store: &mut Option<SpillStore>,
     optimization: &OptimizationPolicy,
+    workspace_cwd: Option<&std::path::Path>,
     task_guard: &ActiveTaskGuard,
 ) -> BuiltMcpToolReplies {
     let telemetry = task_guard.hub();
@@ -4833,13 +4894,25 @@ fn build_mcp_tool_replies_with_policy(
             .unwrap_or_else(|| (String::new(), false));
         let is_patch_tool = pending.client_name.eq_ignore_ascii_case("apply_patch")
             || pending.client_name.eq_ignore_ascii_case("patch");
-        let effective_is_error =
-            is_error || (is_patch_tool && crate::tool_calls::reports_apply_patch_failure(&raw_out));
-        let (sanitized, did_spill) = sanitize_mcp_tool_result_text_with_policy(
+        let patch_args = if is_patch_tool {
+            telemetry
+                .tool_call_detail(&pending.call_id)
+                .and_then(|d| d.client_arguments)
+        } else {
+            None
+        };
+        let effective_is_error = is_error
+            || (is_patch_tool && crate::tool_calls::reports_apply_patch_failure(&raw_out))
+            || crate::tool_calls::reports_command_launch_or_rejection(&raw_out).is_some()
+            || (matches!(pending.client_name.as_str(), "exec" | "execute")
+                && crate::tool_calls::reports_script_failure(&raw_out));
+        let (sanitized, did_spill) = sanitize_mcp_tool_result_text_with_context(
             &raw_out,
             &pending.client_name,
             spill_store,
             optimization,
+            workspace_cwd,
+            patch_args.as_deref(),
         );
         if sanitized != raw_out {
             task_guard.record_tool_result_rewrite(

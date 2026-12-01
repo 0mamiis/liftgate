@@ -11532,6 +11532,7 @@ async fn tool_call_io_catalog_and_full_context_capture_follow_an_mcp_cascade() {
             },
             pricing_path: None,
             usage_path: None,
+            ..Default::default()
         },
     ));
     let app = build_router(state.clone());
@@ -11851,6 +11852,7 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
             },
             pricing_path: None,
             usage_path: None,
+            ..Default::default()
         },
     ));
     let mut telemetry_rx = state.telemetry.subscribe();
@@ -13117,4 +13119,327 @@ async fn mcp_zero_rtt_substep_closes_commentary_and_streams_second_step_reasonin
         commentary_done_pos < step2_reasoning_pos && step2_reasoning_pos < custom_tool_pos,
         "expected commentary message completion before Step 2 reasoning and custom_tool_call; got:\n{sse}"
     );
+}
+
+#[tokio::test]
+async fn codex_desktop_cross_thread_delegation_delivers_create_and_followup_messages_to_session() {
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        MockScript::Immediate {
+            thoughts: vec![],
+            chunks_template: vec!["已读取 2026 下半年自评报告并整理出初轮打磨方向。".to_owned()],
+        },
+        MockScript::Immediate {
+            thoughts: vec![],
+            chunks_template: vec!["已按补充要求强化三代内核演进叙事衔接。".to_owned()],
+        },
+    ]));
+    let state = test_state_with_mcp(Arc::clone(&backend), 30, None).await;
+    let app = build_router(state);
+
+    let dev_item = json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{ "type": "input_text", "text": "<app-context>\n# Codex desktop context\n</app-context>" }]
+    });
+    let agents_item = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nFollow repo rules.\n</INSTRUCTIONS>" }]
+    });
+    let create_thread_item = json!({
+        "type": "function_call_output",
+        "id": "fco_01a231b7-c052-70e3-b84e-acd4ba6396a0",
+        "name": "create_thread",
+        "namespace": "codex_app",
+        "output": "<codex_delegation>\n  <source_thread_id>01a231a5-c37f-7ed1-9857-758e093e3a2d</source_thread_id>\n  <input>请读取我今天撰写的 2026 年下半年工作自评报告</input>\n</codex_delegation>"
+    });
+
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "store": true,
+                        "input": [dev_item.clone(), agents_item.clone(), create_thread_item.clone()]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let send_message_item = json!({
+        "type": "function_call_output",
+        "id": "fco_01a231b9-8755-7e01-8449-20dd5c4d9209",
+        "name": "send_message_to_thread",
+        "namespace": "codex_app",
+        "output": "<codex_delegation>\n  <source_thread_id>01a231a5-c37f-7ed1-9857-758e093e3a2d</source_thread_id>\n  <input>请进一步优化三代内核演进叙事衔接</input>\n</codex_delegation>"
+    });
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "store": true,
+                        "input": [
+                            dev_item,
+                            agents_item,
+                            create_thread_item,
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{ "type": "output_text", "text": "已读取 2026 下半年自评报告并整理出初轮打磨方向。" }]
+                            },
+                            send_message_item
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    let prompts = backend.recorded_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[0]
+            .text_joined
+            .contains("请读取我今天撰写的 2026 年下半年工作自评报告"),
+        "turn 1 ACP prompt must include create_thread delegation payload; got:\n{}",
+        prompts[0].text_joined
+    );
+    assert_eq!(
+        prompts[0].session_id, prompts[1].session_id,
+        "turn 2 send_message_to_thread must hit the warm ACP session"
+    );
+    assert!(
+        prompts[1]
+            .text_joined
+            .contains("请进一步优化三代内核演进叙事衔接")
+            && !prompts[1]
+                .text_joined
+                .contains("请读取我今天撰写的 2026 年下半年工作自评报告"),
+        "turn 2 ACP delta prompt must carry only the new send_message_to_thread payload; got:\n{}",
+        prompts[1].text_joined
+    );
+}
+
+#[tokio::test]
+async fn durable_tool_failure_ledger_persists_across_reload_and_serves_telemetry_endpoints() {
+    let root = std::env::temp_dir().join(format!(
+        "liftgate-tool-failures-e2e-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let ledger_path = root.join("tool-failures.jsonl");
+
+    let backend = Arc::new(MockAcpBackend::new(vec![MockScript::McpInteractive {
+        steps: vec![
+            McpMockStep::CallTool {
+                usage_used: 12_000,
+                thoughts: vec![],
+                pre_text_templates: vec!["Running shell check.".to_owned()],
+                mcp_name: "exec_command".to_owned(),
+                arguments: json!({
+                    "cmd": "rm -f /tmp/scratch.txt",
+                    "toolSummary": "Cleanup scratch"
+                }),
+                expect_reply_substrings: vec!["command policy"],
+            },
+            McpMockStep::FinalReply {
+                usage_used: 14_000,
+                thoughts: vec![],
+                chunks_template: vec!["Handled policy rejection cleanly.".to_owned()],
+                final_usage: mock_acp_usage(14_000, 64, 10_000),
+            },
+        ],
+        cancelled_usage: mock_acp_usage(14_000, 64, 10_000),
+    }]));
+
+    let mut state = test_state_with_mcp(Arc::clone(&backend), 30, None).await;
+    state.telemetry = Arc::new(TelemetryHub::with_telemetry_config(
+        liftgate_server::telemetry::TelemetryConfig {
+            tool_failures_path: Some(ledger_path.clone()),
+            ..Default::default()
+        },
+    ));
+    let app = build_router(state.clone());
+
+    let exec_cmd_tool = json!({
+        "type": "function",
+        "name": "exec_command",
+        "description": "Execute a shell command",
+        "parameters": {
+            "type": "object",
+            "properties": { "cmd": { "type": "string" } },
+            "required": ["cmd"]
+        }
+    });
+
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "store": true,
+                        "tools": [exec_cmd_tool],
+                        "input": "Clean scratch"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let turn1_json: Value =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let call_id = turn1_json["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .and_then(|i| i["call_id"].as_str())
+        .expect("expected function_call output")
+        .to_owned();
+
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "store": true,
+                        "previous_response_id": turn1_json["id"].as_str().unwrap(),
+                        "tools": [exec_cmd_tool],
+                        "input": [
+                            {
+                                "type": "function_call_output",
+                                "call_id": call_id,
+                                "output": "exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f` style commands are not permitted\\\")\" }"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    for _ in 0..30 {
+        if ledger_path.exists() && std::fs::metadata(&ledger_path).unwrap().len() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let failures_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/telemetry/tool-failures")
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failures_resp.status(), StatusCode::OK);
+    let failures_json: Value = serde_json::from_slice(
+        &failures_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(failures_json["summary"]["persisted_failures"], 1);
+    assert_eq!(
+        failures_json["entries"][0]["error_kind"],
+        "sandbox_rejected"
+    );
+    assert_eq!(
+        failures_json["summary"]["top_failure_patterns"][0]["count"],
+        1
+    );
+
+    let reloaded =
+        TelemetryHub::with_telemetry_config(liftgate_server::telemetry::TelemetryConfig {
+            tool_failures_path: Some(ledger_path),
+            ..Default::default()
+        });
+    assert_eq!(reloaded.tool_call_summary().persisted_failures, 1);
+
+    let cross_site_clear = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/telemetry/tool-failures/clear")
+                .header("host", "127.0.0.1:8787")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_site_clear.status(), StatusCode::FORBIDDEN);
+
+    let same_origin_clear = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/telemetry/tool-failures/clear")
+                .header("host", "127.0.0.1:8787")
+                .header("origin", "http://127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_clear.status(), StatusCode::OK);
+    let cleared_summary: Value = serde_json::from_slice(
+        &same_origin_clear
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(cleared_summary["persisted_failures"], 0);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

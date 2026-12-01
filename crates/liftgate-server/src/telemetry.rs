@@ -49,8 +49,8 @@ use crate::context_capture::{
 };
 use crate::provider_runtime::ProviderRuntimeRegistry;
 use crate::tool_calls::{
-    ToolCallLimits, ToolCallOutcome, ToolCallStart, ToolCallStore, ToolCallTaskContext,
-    TurnCallSelection,
+    PendingLedgerFlush, ToolCallLimits, ToolCallOutcome, ToolCallStart, ToolCallStore,
+    ToolCallTaskContext, ToolFailureEntry, ToolFailureLedgerLimits, TurnCallSelection,
 };
 use crate::usage_ledger::{PreparedLedger, PriceBook, PriceUpdate, UsageLedger};
 
@@ -166,6 +166,10 @@ pub struct TelemetryConfig {
     pub cache: CacheTelemetryConfig,
     /// Bounds of the per-call tool I/O ring buffer (enabled by default).
     pub tool_calls: ToolCallLimits,
+    /// Optional durable `tool-failures.jsonl` ledger path (`None` keeps failures in memory only).
+    pub tool_failures_path: Option<PathBuf>,
+    /// Bounds for the durable `tool-failures.jsonl` ledger.
+    pub tool_failure_limits: ToolFailureLedgerLimits,
     /// Opt-in full-context capture (disabled by default).
     pub context_capture: ContextCaptureConfig,
     /// Where custom model prices persist (`~/.liftgate/model-pricing.json`); `None` keeps them in
@@ -775,6 +779,93 @@ impl UsageWriter {
     }
 }
 
+/// Writes `tool-failures.jsonl` snapshots off the async runtime, coalescing rapid bursts so only
+/// the newest ledger snapshot waits behind an in-flight write.
+#[derive(Debug, Default)]
+struct ToolFailureWriter {
+    state: Mutex<ToolFailureWriterState>,
+}
+
+#[derive(Debug, Default)]
+struct ToolFailureWriterState {
+    queue: VecDeque<(u64, PendingLedgerFlush)>,
+    running: bool,
+    written_seq: u64,
+}
+
+impl ToolFailureWriter {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ToolFailureWriterState> {
+        match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn submit(self: &Arc<Self>, seq: u64, flush: PendingLedgerFlush) {
+        {
+            let mut state = self.lock_state();
+            if seq <= state.written_seq
+                || state
+                    .queue
+                    .back()
+                    .is_some_and(|(waiting_seq, _)| *waiting_seq >= seq)
+            {
+                return;
+            }
+            if matches!(flush, PendingLedgerFlush::RewriteAll { .. }) {
+                state.queue.clear();
+            }
+            state.queue.push_back((seq, flush));
+            if state.running {
+                return;
+            }
+            state.running = true;
+        }
+        let writer = Arc::clone(self);
+        let job = move || writer.drain();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(job)),
+            Err(_) => job(),
+        }
+    }
+
+    fn drain(&self) {
+        loop {
+            let (seq, next) = {
+                let mut state = self.lock_state();
+                match state.queue.pop_front() {
+                    Some((seq, next)) if seq > state.written_seq => (seq, next),
+                    Some(_) => continue,
+                    None => {
+                        state.running = false;
+                        return;
+                    }
+                }
+            };
+            match next.flush() {
+                Ok(()) => {
+                    let mut state = self.lock_state();
+                    state.written_seq = state.written_seq.max(seq);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %next.path().display(),
+                        error = ?err,
+                        "failed to persist tool-failures.jsonl ledger"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Response served by `GET /api/telemetry/tool-failures`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PersistedToolFailuresResponse {
+    pub summary: ToolCallTelemetrySummary,
+    pub entries: Vec<ToolFailureEntry>,
+}
+
 /// Central bounded telemetry store and real-time event notifier for the companion web UI.
 pub struct TelemetryHub {
     inner: Mutex<TelemetryInner>,
@@ -783,6 +874,7 @@ pub struct TelemetryHub {
     context_persist_lock: Mutex<u64>,
     pricing_persist_lock: Mutex<u64>,
     usage_writer: Arc<UsageWriter>,
+    tool_failure_writer: Arc<ToolFailureWriter>,
     /// One permit per full-context capture allowed to wait for, or be in, its disk write.
     context_write_slots: Arc<Semaphore>,
     settings_path: Option<PathBuf>,
@@ -855,12 +947,17 @@ impl TelemetryHub {
             config.context_capture.max_pending_writes.get(),
         ));
         let cache_store = CacheTelemetryStore::from_config(config.cache);
+        let tool_calls = ToolCallStore::with_failure_ledger(
+            config.tool_calls,
+            config.tool_failures_path,
+            config.tool_failure_limits,
+        );
         Self {
             inner: Mutex::new(TelemetryInner {
                 metrics: GatewayMetricsSummary::default(),
                 elastic_io: ElasticIoTelemetry::default(),
                 cache_store,
-                tool_calls: ToolCallStore::new(config.tool_calls),
+                tool_calls,
                 context_store: ContextCaptureStore::load(config.context_capture),
                 pricing: PriceBook::load(config.pricing_path),
                 usage: UsageLedger::load(config.usage_path, unix_timestamp_ms()),
@@ -874,6 +971,7 @@ impl TelemetryHub {
             context_persist_lock: Mutex::new(0),
             pricing_persist_lock: Mutex::new(0),
             usage_writer: Arc::new(UsageWriter::default()),
+            tool_failure_writer: Arc::new(ToolFailureWriter::default()),
             context_write_slots,
             settings_path,
             notify_tx,
@@ -885,6 +983,12 @@ impl TelemetryHub {
         match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
+        }
+    }
+
+    fn flush_pending_tool_failures(&self, pending: Option<(u64, PendingLedgerFlush)>) {
+        if let Some((seq, flush)) = pending {
+            self.tool_failure_writer.submit(seq, flush);
         }
     }
 
@@ -1081,7 +1185,7 @@ impl TelemetryHub {
             cost_usd: None,
         };
 
-        let capturing = {
+        let (capturing, pending_failure_flush) = {
             let mut guard = self.lock_inner();
             guard.metrics.total_requests += 1;
             match protocol {
@@ -1092,12 +1196,15 @@ impl TelemetryHub {
                 guard.tool_calls.sweep_stale(now_ms);
                 let _ = guard.tool_calls.complete_from_messages(messages, now_ms);
             }
+            let pending_flush = guard.tool_calls.take_pending_failure_flush();
             guard.active_tasks.insert(task_id.clone(), snapshot);
             guard.metrics.active_requests = guard.active_tasks.len();
             // Failure-only capture also needs the turn's forwarded tools and output text.
-            auxiliary_task.is_none()
-                && (guard.context_store.is_capturing() || guard.context_store.captures_failures())
+            let cap = auxiliary_task.is_none()
+                && (guard.context_store.is_capturing() || guard.context_store.captures_failures());
+            (cap, pending_flush)
         };
+        self.flush_pending_tool_failures(pending_failure_flush);
         self.notify_change();
 
         ActiveTaskGuard {
@@ -1180,6 +1287,29 @@ impl TelemetryHub {
         self.lock_inner().tool_calls.detail(call_id)
     }
 
+    /// Durable failed tool-call records retained in `tool-failures.jsonl`, newest first.
+    #[must_use]
+    pub fn persisted_tool_failures(&self, limit: usize) -> PersistedToolFailuresResponse {
+        let mut guard = self.lock_inner();
+        guard.tool_calls.sweep_stale(unix_timestamp_ms());
+        PersistedToolFailuresResponse {
+            summary: guard.tool_calls.summary(),
+            entries: guard.tool_calls.persisted_failures(limit),
+        }
+    }
+
+    /// Clears the durable `tool-failures.jsonl` ledger and schedules an atomic truncation write.
+    pub fn clear_persisted_tool_failures(&self) -> ToolCallTelemetrySummary {
+        let (summary, pending_flush) = {
+            let mut guard = self.lock_inner();
+            let flush = guard.tool_calls.clear_persisted_failures();
+            (guard.tool_calls.summary(), flush)
+        };
+        self.flush_pending_tool_failures(pending_flush);
+        self.notify_change();
+        summary
+    }
+
     /// Completes a client round-trip with the result the caller returned. When the request scan
     /// already completed it, attaches the gateway-forwarded output and spill state.
     pub fn finish_client_tool_call(
@@ -1192,23 +1322,30 @@ impl TelemetryHub {
         images: Vec<crate::tool_calls::ToolOutputImage>,
     ) {
         let state = self.lock_inner().tool_calls.is_pending(call_id);
-        let changed = match state {
-            None => false,
+        let (changed, pending_flush) = match state {
+            None => (false, None),
             Some(true) => {
                 let mut outcome = ToolCallOutcome::from_client(raw_output, is_error);
                 outcome.spilled = spilled;
                 outcome.forwarded_output = forwarded_output.map(str::to_owned);
                 outcome.images = images;
-                self.lock_inner()
+                let mut guard = self.lock_inner();
+                let did_change = guard
                     .tool_calls
-                    .complete(call_id, outcome, unix_timestamp_ms())
+                    .complete(call_id, outcome, unix_timestamp_ms());
+                let flush = guard.tool_calls.take_pending_failure_flush();
+                (did_change, flush)
             }
-            Some(false) => self.lock_inner().tool_calls.record_forwarded_output(
-                call_id,
-                forwarded_output,
-                spilled,
+            Some(false) => (
+                self.lock_inner().tool_calls.record_forwarded_output(
+                    call_id,
+                    forwarded_output,
+                    spilled,
+                ),
+                None,
             ),
         };
+        self.flush_pending_tool_failures(pending_flush);
         if changed {
             self.notify_change();
         }
@@ -2277,10 +2414,14 @@ impl ActiveTaskGuard {
     ) {
         let (ctx, step) = self.next_tool_context();
         let now_ms = unix_timestamp_ms();
-        self.hub
-            .lock_inner()
-            .tool_calls
-            .record_local(&ctx, step, start, outcome, started_ms, now_ms);
+        let pending_flush = {
+            let mut guard = self.hub.lock_inner();
+            guard
+                .tool_calls
+                .record_local(&ctx, step, start, outcome, started_ms, now_ms);
+            guard.tool_calls.take_pending_failure_flush()
+        };
+        self.hub.flush_pending_tool_failures(pending_flush);
         self.hub.notify_change();
     }
 

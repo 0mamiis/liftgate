@@ -919,6 +919,7 @@ dependencies = [
  "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
+ "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",
  "serde",
@@ -931,6 +932,17 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys",
+]
+
+[[package]]
+name = "liftgate-tool-failures"
+version = "0.3.7"
+dependencies = [
+ "liftgate-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]

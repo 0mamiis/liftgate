@@ -182,6 +182,7 @@ fn build_test_router(
         context_capture: ctx_cfg,
         pricing_path: None,
         usage_path: None,
+        ..Default::default()
     }));
     telemetry.set_provider_registry(Arc::new(registry));
     let limits = GatewayLimits::default();

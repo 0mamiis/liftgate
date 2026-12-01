@@ -99,6 +99,12 @@ impl StatePaths {
         self.root.join("usage-ledger.json")
     }
 
+    /// Bounded durable ledger of non-`ok` tool invocations (`~/.liftgate/tool-failures.jsonl`).
+    #[must_use]
+    pub fn tool_failures_file(&self) -> PathBuf {
+        self.root.join("tool-failures.jsonl")
+    }
+
     #[must_use]
     pub fn title_model_file(&self) -> PathBuf {
         self.root.join("title-model")

@@ -7,7 +7,14 @@
 //! and total bytes, evicting the oldest records first.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
 
+pub use liftgate_tool_failures::{
+    PendingLedgerFlush, ToolFailureEntry, ToolFailureInput, ToolFailureLedger,
+    ToolFailureLedgerLimits, classify_client_tool_output, looks_like_exception,
+    reports_apply_patch_failure, reports_command_launch_or_rejection, reports_script_failure,
+    reports_silent_orchestrator_subprocess_error,
+};
 use liftgate_tool_virtualizer::strip_call_prefix;
 use liftgate_types::{
     canonical::{CanonicalMessage, CanonicalPart, CanonicalRole},
@@ -167,18 +174,7 @@ impl ToolCallOutcome {
     #[must_use]
     pub fn from_client(raw: &str, is_error: bool) -> Self {
         let (text, sanitized) = readable_output(raw);
-        let script_failed = reports_script_failure(&text);
-        let patch_failed = reports_apply_patch_failure(&text);
-        let (status, error_kind) = if is_error || script_failed || patch_failed {
-            let kind = if script_failed {
-                ToolCallErrorKind::ScriptException
-            } else {
-                ToolCallErrorKind::ToolError
-            };
-            (ToolCallStatus::Error, Some(kind))
-        } else {
-            (ToolCallStatus::Ok, None)
-        };
+        let (status, error_kind) = classify_client_tool_output(&text, is_error, false);
         Self {
             status,
             error_kind,
@@ -220,38 +216,26 @@ pub fn readable_output(raw: &str) -> (String, bool) {
     (term_clean.into_owned(), changed)
 }
 
-/// `true` when a CodeMode result envelope reports a failed script (`Script failed`, `Script error:`).
-#[must_use]
-pub fn reports_script_failure(text: &str) -> bool {
-    let head = text.trim_start();
-    head.starts_with("Script failed")
-        || head
-            .get(..head.len().min(400))
-            .is_some_and(|prefix| prefix.contains("\nScript error:"))
-}
+const MAX_LOCAL_PATCH_DIAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// `true` when an `apply_patch` result payload reports verification or parse failure even if the
-/// wire protocol (`custom_tool_call_output` / `function_call_output`) omitted `is_error`.
+/// Extracts the latest `<cwd>...</cwd>` workspace root declared inside `messages`.
 #[must_use]
-pub fn reports_apply_patch_failure(text: &str) -> bool {
-    let head = text.trim_start();
-    if head.starts_with("apply_patch verification failed:")
-        || head.starts_with("apply_patch failed:")
-        || head.starts_with("Failed to parse patch")
-        || head.starts_with("Invalid patch")
-    {
-        return true;
-    }
-    if let Some(rest) = head.strip_prefix("Exit code:") {
-        let code_tok = rest.lines().next().unwrap_or_default().trim();
-        if !code_tok.is_empty() && code_tok != "0" {
-            return true;
+pub fn extract_workspace_cwd(messages: &[CanonicalMessage]) -> Option<PathBuf> {
+    for msg in messages.iter().rev() {
+        for part in msg.parts.iter().rev() {
+            if let CanonicalPart::Text(text) = part
+                && let Some((_, after_open)) = text.rsplit_once("<cwd>")
+                && let Some((cwd_raw, _)) = after_open.split_once("</cwd>")
+            {
+                let trimmed = cwd_raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
         }
     }
-    false
+    None
 }
-
-const MAX_LOCAL_PATCH_DIAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn clip_single_diag_line(line: &str, max_bytes: usize) -> &str {
     if line.len() <= max_bytes {
@@ -270,10 +254,45 @@ fn clip_single_diag_line(line: &str, max_bytes: usize) -> &str {
 /// and surrounding lines from `<path>` when accessible locally.
 #[must_use]
 pub fn diagnose_apply_patch_failure(text: &str) -> Option<String> {
+    diagnose_apply_patch_failure_with_context(text, None, None)
+}
+
+/// Like [`diagnose_apply_patch_failure`], resolving relative patch paths against `workspace_cwd`
+/// and listing sibling files rolled back when a multi-file atomic patch fails.
+#[must_use]
+pub fn diagnose_apply_patch_failure_with_context(
+    text: &str,
+    workspace_cwd: Option<&Path>,
+    patch_arguments: Option<&str>,
+) -> Option<String> {
     let trimmed = text.trim_start();
     let after_prefix = trimmed
         .strip_prefix("apply_patch verification failed:")?
         .trim_start();
+    let sibling_note = patch_arguments
+        .map(extract_patch_target_paths)
+        .filter(|paths| paths.len() > 1)
+        .map(|paths| {
+            format!(
+                "Atomic multi-file rollback: none of the {} files in this patch were modified ({}).\n",
+                paths.len(),
+                paths.join(", ")
+            )
+        });
+
+    let first_line_only = after_prefix.lines().next()?.trim();
+    if let Some(after_ctx_pfx) = first_line_only.strip_prefix("Failed to find context '")
+        && let Some((ctx_anchor, path_part)) = after_ctx_pfx.rsplit_once("' in ")
+    {
+        let path_str = path_part.trim();
+        return Some(diagnose_missing_context_anchor(
+            ctx_anchor,
+            path_str,
+            workspace_cwd,
+            sibling_note.as_deref(),
+        ));
+    }
+
     let first_newline = after_prefix.find('\n')?;
     let header_line = after_prefix.get(..first_newline)?.trim();
     let body_raw = after_prefix.get(first_newline + 1..)?.trim_end();
@@ -293,8 +312,13 @@ pub fn diagnose_apply_patch_failure(text: &str) -> Option<String> {
         "apply_patch verification failed: Failed to find expected lines in {path_str} (atomic: no files were modified; expected hunk had {} line(s)).\n",
         expected_lines.len()
     );
+    if let Some(ref note) = sibling_note {
+        out.push_str(note);
+    }
 
-    if let Some(pinpoint) = pinpoint_local_hunk_mismatch(path_str, &expected_lines) {
+    if let Some(resolved) = resolve_local_diag_path(path_str, workspace_cwd)
+        && let Some(pinpoint) = pinpoint_local_hunk_mismatch(&resolved, &expected_lines)
+    {
         out.push_str(&pinpoint);
     } else if expected_lines.len() > 12 {
         out.push_str("Expected hunk anchor lines (middle omitted to avoid echoing raw patch):\n");
@@ -327,8 +351,95 @@ pub fn diagnose_apply_patch_failure(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn pinpoint_local_hunk_mismatch(path_str: &str, expected: &[&str]) -> Option<String> {
-    let path = std::path::Path::new(path_str);
+fn resolve_local_diag_path(path_str: &str, workspace_cwd: Option<&Path>) -> Option<PathBuf> {
+    let candidate = Path::new(path_str);
+    if candidate.is_absolute() {
+        return Some(candidate.to_path_buf());
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    if let Some(cwd) = workspace_cwd {
+        let joined = cwd.join(candidate);
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    candidate.is_file().then(|| candidate.to_path_buf())
+}
+
+fn extract_patch_target_paths(arguments: &str) -> Vec<String> {
+    let raw_patch = extract_patch_field(arguments);
+    let mut seen: Vec<String> = Vec::new();
+    for line in raw_patch.lines() {
+        let path = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = path
+            && !seen.iter().any(|existing| existing == p)
+        {
+            seen.push(p.to_owned());
+        }
+    }
+    seen
+}
+
+fn diagnose_missing_context_anchor(
+    ctx_anchor: &str,
+    path_str: &str,
+    workspace_cwd: Option<&Path>,
+    sibling_note: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "apply_patch verification failed: Failed to find context '{ctx_anchor}' in {path_str} (atomic: no files were modified).\n"
+    );
+    if let Some(note) = sibling_note {
+        out.push_str(note);
+    }
+    if let Some(resolved) = resolve_local_diag_path(path_str, workspace_cwd)
+        && let Ok(meta) = std::fs::metadata(&resolved)
+        && meta.is_file()
+        && meta.len() <= MAX_LOCAL_PATCH_DIAG_FILE_BYTES
+        && let Ok(content) = std::fs::read_to_string(&resolved)
+    {
+        let anchor_trimmed = ctx_anchor.trim();
+        let matches: Vec<(usize, &str)> = content
+            .lines()
+            .enumerate()
+            .filter(|(_, ln)| !anchor_trimmed.is_empty() && ln.trim().contains(anchor_trimmed))
+            .take(5)
+            .collect();
+        if let Some(&(_, first_line)) = matches.first() {
+            let line_list = matches
+                .iter()
+                .map(|(idx, _)| (idx + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "Anchor `{}` exists at file line(s) {line_list} (`{}`), which an earlier hunk in this patch likely already advanced past.\n",
+                clip_single_diag_line(anchor_trimmed, 160),
+                clip_single_diag_line(first_line.trim(), 160),
+            ));
+        } else {
+            out.push_str(&format!(
+                "Anchor `{}` does not appear anywhere in `{path_str}`.\n",
+                clip_single_diag_line(anchor_trimmed, 160),
+            ));
+        }
+    }
+    out.push_str(
+        "[Hint: `apply_patch` scans top-to-bottom monotonically. Use bare `@@` (without repeating an outer or previous function name) plus 1-3 exact unchanged surrounding lines at the target edit site.]",
+    );
+    out
+}
+
+fn pinpoint_local_hunk_mismatch(path: &Path, expected: &[&str]) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_LOCAL_PATCH_DIAG_FILE_BYTES {
         return None;
@@ -451,15 +562,6 @@ fn pinpoint_local_hunk_mismatch(path_str: &str, expected: &[&str]) -> Option<Str
         ));
     }
     Some(diag)
-}
-
-fn looks_like_exception(text: &str) -> bool {
-    let head = text.get(..text.len().min(2_000)).unwrap_or(text);
-    head.contains("Traceback (most recent call last)")
-        || head.lines().take(6).any(|line| {
-            let line = line.trim_start();
-            line.contains("Error:") || line.contains("Exception:") || line.starts_with("Uncaught ")
-        })
 }
 
 /// Script language of a CodeMode call when the arguments or tool kind reveal it.
@@ -689,11 +791,24 @@ pub struct ToolCallStore {
     pending: usize,
     total_recorded: u64,
     total_evicted: u64,
+    failure_ledger: ToolFailureLedger,
+    failure_seq: u64,
+    latest_failure_flush: Option<(u64, PendingLedgerFlush)>,
 }
 
 impl ToolCallStore {
     #[must_use]
     pub fn new(limits: ToolCallLimits) -> Self {
+        Self::with_failure_ledger(limits, None, ToolFailureLedgerLimits::default())
+    }
+
+    /// Builds a [`ToolCallStore`] backed by an optional durable `tool-failures.jsonl` ledger.
+    #[must_use]
+    pub fn with_failure_ledger(
+        limits: ToolCallLimits,
+        failure_path: Option<PathBuf>,
+        failure_limits: ToolFailureLedgerLimits,
+    ) -> Self {
         Self {
             store_id: uuid::Uuid::new_v4().simple().to_string(),
             limits,
@@ -705,6 +820,9 @@ impl ToolCallStore {
             pending: 0,
             total_recorded: 0,
             total_evicted: 0,
+            failure_ledger: ToolFailureLedger::open(failure_path, failure_limits),
+            failure_seq: 0,
+            latest_failure_flush: None,
         }
     }
 
@@ -731,7 +849,29 @@ impl ToolCallStore {
             stored_bytes: self.stored_bytes,
             total_recorded: self.total_recorded,
             total_evicted: self.total_evicted,
+            persisted_failures: self.failure_ledger.len(),
+            top_failure_patterns: self.failure_ledger.top_patterns(),
         }
+    }
+
+    /// Takes any queued failure-ledger disk flush produced by recent completions.
+    pub fn take_pending_failure_flush(&mut self) -> Option<(u64, PendingLedgerFlush)> {
+        self.latest_failure_flush.take()
+    }
+
+    /// Retained durable failure records, newest first.
+    #[must_use]
+    pub fn persisted_failures(&self, limit: usize) -> Vec<ToolFailureEntry> {
+        self.failure_ledger.entries_newest_first(limit)
+    }
+
+    /// Clears the durable failure ledger and returns an atomic truncation flush if disk-backed.
+    pub fn clear_persisted_failures(&mut self) -> Option<(u64, PendingLedgerFlush)> {
+        self.revision = self.revision.saturating_add(1);
+        self.failure_ledger.clear().map(|flush| {
+            self.failure_seq = self.failure_seq.saturating_add(1);
+            (self.failure_seq, flush)
+        })
     }
 
     /// Records changed after `since` (every retained record when `None`), oldest first.
@@ -931,6 +1071,7 @@ impl ToolCallStore {
                 code_language: code_language.map(cap_label),
                 status: ToolCallStatus::Pending,
                 error_kind: None,
+                error_fingerprint: None,
                 v4a_auto_repaired,
                 output_sanitized: false,
                 output_spilled: false,
@@ -981,7 +1122,7 @@ impl ToolCallStore {
         };
         let was_pending = entry.record.status == ToolCallStatus::Pending;
         let ToolCallOutcome {
-            status,
+            mut status,
             mut error_kind,
             text,
             raw_bytes,
@@ -1000,6 +1141,13 @@ impl ToolCallStore {
                 true,
             )
         };
+        if status == ToolCallStatus::Ok
+            && entry.record.is_orchestrator
+            && reports_silent_orchestrator_subprocess_error(&stored_text)
+        {
+            status = ToolCallStatus::Error;
+            error_kind = Some(ToolCallErrorKind::SubprocessError);
+        }
         if error_kind == Some(ToolCallErrorKind::ToolError)
             && entry.record.is_orchestrator
             && looks_like_exception(&stored_text)
@@ -1024,6 +1172,32 @@ impl ToolCallStore {
             entry.forwarded_output = fwd_stored;
             entry.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
+        }
+        let failure_record_snapshot = matches!(
+            status,
+            ToolCallStatus::Error | ToolCallStatus::PreflightRejected
+        )
+        .then(|| {
+            (
+                entry.record.call_id.clone(),
+                entry.record.task_id.clone(),
+                entry.record.provider_id.clone(),
+                entry.record.model_id.clone(),
+                entry.record.harness_profile.clone(),
+                entry.record.orchestrator_mode.clone(),
+                entry.record.route,
+                entry.record.wire_tool_name.clone(),
+                entry.record.client_tool_name.clone(),
+                status,
+                error_kind.unwrap_or(ToolCallErrorKind::ToolError),
+                entry.record.v4a_auto_repaired,
+                entry.wire_arguments.clone(),
+                entry.client_arguments.clone(),
+                stored_text.clone(),
+            )
+        });
+        if failure_record_snapshot.is_none() {
+            entry.record.error_fingerprint = None;
         }
         let mut blocks = Vec::with_capacity(1 + images.len());
         if !stored_text.is_empty() || images.is_empty() {
@@ -1050,6 +1224,68 @@ impl ToolCallStore {
             .saturating_add(after);
         if was_pending {
             self.pending = self.pending.saturating_sub(1);
+        }
+        if let Some((
+            rec_call_id,
+            task_id,
+            provider_id,
+            model_id,
+            harness_profile,
+            orchestrator_mode,
+            route,
+            wire_tool_name,
+            client_tool_name,
+            rec_status,
+            rec_kind,
+            v4a_auto_repaired,
+            wire_args,
+            client_args,
+            out_text,
+        )) = failure_record_snapshot
+        {
+            let (sig, flush) = self.failure_ledger.record(ToolFailureInput {
+                recorded_at_unix_ms: now_ms,
+                call_id: &rec_call_id,
+                task_id: &task_id,
+                provider_id: &provider_id,
+                model_id: &model_id,
+                harness_profile: &harness_profile,
+                orchestrator_mode: orchestrator_mode.as_deref(),
+                route,
+                wire_tool_name: &wire_tool_name,
+                client_tool_name: client_tool_name.as_deref(),
+                status: rec_status,
+                error_kind: rec_kind,
+                v4a_auto_repaired,
+                wire_arguments: &wire_args,
+                client_arguments: client_args.as_deref(),
+                output_text: &out_text,
+            });
+            if let Some(updated_entry) = self.entry_mut(&key) {
+                let old_fp_len = updated_entry
+                    .record
+                    .error_fingerprint
+                    .as_deref()
+                    .map_or(0, str::len);
+                updated_entry.record.error_fingerprint = Some(sig.fingerprint.clone());
+                updated_entry.retained_bytes = updated_entry
+                    .retained_bytes
+                    .saturating_sub(old_fp_len)
+                    .saturating_add(sig.fingerprint.len());
+                self.stored_bytes = self
+                    .stored_bytes
+                    .saturating_sub(old_fp_len)
+                    .saturating_add(sig.fingerprint.len());
+            }
+            if let Some(next_flush) = flush {
+                self.failure_seq = self.failure_seq.saturating_add(1);
+                let effective_flush = if self.latest_failure_flush.is_some() {
+                    self.failure_ledger.snapshot_flush().unwrap_or(next_flush)
+                } else {
+                    next_flush
+                };
+                self.latest_failure_flush = Some((self.failure_seq, effective_flush));
+            }
         }
         self.evict_over_budget();
         true

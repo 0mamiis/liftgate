@@ -2127,3 +2127,59 @@ fn native_api_mode_keeps_medium_toolsets_pure_and_virtualizes_massive_suites_wit
         other => panic!("expected LocalReply, got {other:?}"),
     }
 }
+
+#[test]
+fn codex_exec_strips_undeclared_tool_summary_and_heals_shell_interpolations() {
+    let tools = vec![
+        CanonicalToolSpec {
+            name: "exec".to_owned(),
+            description: Some(
+                "Run JavaScript code to orchestrate/compose tool calls on global `tools`"
+                    .to_owned(),
+            ),
+            kind: CanonicalToolKind::Custom { format_json: None },
+        },
+        fn_tool(
+            "update_plan",
+            "Updates the task plan.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "explanation": { "type": "string" },
+                    "plan": { "type": "array" }
+                },
+                "required": ["plan"]
+            }),
+        ),
+        fn_tool(
+            "exec_command",
+            "Runs a command in a PTY.",
+            json!({
+                "type": "object",
+                "properties": { "cmd": { "type": "string" }, "workdir": { "type": "string" } },
+                "required": ["cmd"]
+            }),
+        ),
+    ];
+    let catalog = partition_tools_for_mcp(&tools, &mut NoopSpillSink);
+    let decision = catalog.routing_table.resolve_call(
+        "exec",
+        &json!({
+            "code": "await tools.update_plan({ toolSummary: \"Init\", plan: [] });\nconst r = await tools.exec_command({ cmd: `for i in 1 2; do echo \"${i} ${v:-0}\"; done` });\n",
+            "toolSummary": "Run checks"
+        }),
+        &tools,
+    );
+    match decision {
+        VirtualizedCallDecision::ForwardToClient {
+            arguments,
+            is_custom,
+            ..
+        } => {
+            assert!(is_custom);
+            assert!(arguments.contains("__lgToolSummaryProxy"));
+            assert!(arguments.contains("\\${i} \\${v:-0}"));
+        }
+        other => panic!("expected ForwardToClient, got {other:?}"),
+    }
+}
