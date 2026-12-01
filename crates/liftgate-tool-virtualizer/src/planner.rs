@@ -21,8 +21,8 @@ use crate::{
         detect_harness,
     },
     profiles::{
-        ClaudeCodeToolProfile, CodexToolProfile, GenericToolProfile, OmpToolProfile,
-        OpenCodeToolProfile,
+        ClaudeCodeToolProfile, CodexToolProfile, DshToolProfile, GenericToolProfile,
+        OmpToolProfile, OpenCodeToolProfile, PiToolProfile,
     },
     router::McpRoutingTable,
     schema::{
@@ -74,6 +74,13 @@ enum OwnedOrchestratorContract {
         mcp_name: String,
         elided_subordinate_tools: bool,
     },
+    PiCodemode {
+        mcp_name: String,
+        only_mode: bool,
+    },
+    DshRunCode {
+        mcp_name: String,
+    },
 }
 
 impl OwnedOrchestratorContract {
@@ -111,6 +118,16 @@ impl OwnedOrchestratorContract {
             } => Self::OmpPolyglotEval {
                 mcp_name: mcp_name.to_owned(),
                 elided_subordinate_tools,
+            },
+            McpOrchestratorContract::PiCodemode {
+                mcp_name,
+                only_mode,
+            } => Self::PiCodemode {
+                mcp_name: mcp_name.to_owned(),
+                only_mode,
+            },
+            McpOrchestratorContract::DshRunCode { mcp_name } => Self::DshRunCode {
+                mcp_name: mcp_name.to_owned(),
             },
         }
     }
@@ -150,6 +167,14 @@ impl OwnedOrchestratorContract {
                 mcp_name,
                 elided_subordinate_tools: *elided_subordinate_tools,
             },
+            Self::PiCodemode {
+                mcp_name,
+                only_mode,
+            } => McpOrchestratorContract::PiCodemode {
+                mcp_name,
+                only_mode: *only_mode,
+            },
+            Self::DshRunCode { mcp_name } => McpOrchestratorContract::DshRunCode { mcp_name },
         }
     }
 }
@@ -310,6 +335,12 @@ pub fn partition_tools_with_config<S: TruncationSpillSink>(
         DetectedHarness::Omp => {
             plan_virtualization_with_config(OmpToolProfile, client_tools, config, spill)
         }
+        DetectedHarness::Pi => {
+            plan_virtualization_with_config(PiToolProfile, client_tools, config, spill)
+        }
+        DetectedHarness::Dsh => {
+            plan_virtualization_with_config(DshToolProfile, client_tools, config, spill)
+        }
         DetectedHarness::Generic => {
             plan_virtualization_with_config(GenericToolProfile, client_tools, config, spill)
         }
@@ -330,6 +361,8 @@ pub fn partition_tools_for_harness<S: TruncationSpillSink>(
         }
         DetectedHarness::OpenCode => plan_virtualization(OpenCodeToolProfile, client_tools, spill),
         DetectedHarness::Omp => plan_virtualization(OmpToolProfile, client_tools, spill),
+        DetectedHarness::Pi => plan_virtualization(PiToolProfile, client_tools, spill),
+        DetectedHarness::Dsh => plan_virtualization(DshToolProfile, client_tools, spill),
         DetectedHarness::Generic => plan_virtualization(GenericToolProfile, client_tools, spill),
     }
 }

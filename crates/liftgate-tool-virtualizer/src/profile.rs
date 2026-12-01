@@ -59,6 +59,17 @@ const _: () = {
         "DetectedHarness::Omp.id() must match OmpToolProfile::ID"
     );
     assert!(
+        const_str_eq(DetectedHarness::Pi.id(), crate::profiles::PiToolProfile::ID),
+        "DetectedHarness::Pi.id() must match PiToolProfile::ID"
+    );
+    assert!(
+        const_str_eq(
+            DetectedHarness::Dsh.id(),
+            crate::profiles::DshToolProfile::ID
+        ),
+        "DetectedHarness::Dsh.id() must match DshToolProfile::ID"
+    );
+    assert!(
         const_str_eq(
             DetectedHarness::Generic.id(),
             crate::profiles::GenericToolProfile::ID

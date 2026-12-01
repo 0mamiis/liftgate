@@ -176,7 +176,7 @@ working directory.
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
-| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, CLI flag/session-alias normalizers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
+| `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, CLI flag/session-alias normalizers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
 | `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |

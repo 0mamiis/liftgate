@@ -38,7 +38,15 @@ export function baseToolName(name: string): string {
   return idx >= 0 && idx + 2 < name.length ? name.slice(idx + 2) : name;
 }
 
-const ORCHESTRATOR_NAMES = new Set(["exec", "execute", "eval", "repl", "js_repl"]);
+const ORCHESTRATOR_NAMES = new Set([
+  "exec",
+  "execute",
+  "eval",
+  "repl",
+  "js_repl",
+  "codemode",
+  "run_code",
+]);
 const PATCH_NAMES = new Set([
   "apply_patch",
   "patch",
@@ -51,19 +59,29 @@ const PATCH_NAMES = new Set([
 const SHELL_NAMES = new Set([
   "exec_command",
   "bash",
+  "powershell",
+  "pwsh",
   "shell",
   "local_shell",
   "run_command",
   "terminal",
+  "terminal_open",
+  "terminal_read",
+  "terminal_send",
+  "terminal_close",
+  "terminal_list",
+  "terminal_signal",
   "write_stdin",
 ]);
 const FILE_NAMES = new Set([
   "read",
   "read_file",
+  "read_image",
   "write",
   "write_file",
   "glob",
   "grep",
+  "find",
   "ls",
   "list",
   "list_dir",
@@ -190,8 +208,8 @@ function synthesizeEditPatch(obj: Record<string, unknown>): string | null {
   const file = firstString(obj, FILE_KEYS)?.[1] ?? "(unnamed)";
   const pairs: Array<[string, string]> = [];
   const pushPair = (src: Record<string, unknown>): void => {
-    const before = firstString(src, ["old_string", "oldString", "old_str", "old_text"]);
-    const after = src.new_string ?? src.newString ?? src.new_str ?? src.new_text;
+    const before = firstString(src, ["old_string", "oldString", "old_str", "old_text", "oldText"]);
+    const after = src.new_string ?? src.newString ?? src.new_str ?? src.new_text ?? src.newText;
     if (before && typeof after === "string") pairs.push([before[1], after]);
   };
   pushPair(obj);
@@ -271,10 +289,12 @@ export function parseToolInput(
               "oldString",
               "old_str",
               "old_text",
+              "oldText",
               "new_string",
               "newString",
               "new_str",
               "new_text",
+              "newText",
               "edits",
             ]),
           ),
@@ -486,7 +506,7 @@ export interface NestedToolUse {
 /** Client tools a CodeMode script reaches through its `tools.*` bindings. */
 export function nestedToolUses(code: string): NestedToolUse[] {
   const found = new Map<string, number[]>();
-  const pattern = /\btools\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*["']([^"']+)["']\s*\])/g;
+  const pattern = /\btools?\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*["']([^"']+)["']\s*\])/g;
   code.split("\n").forEach((line, idx) => {
     for (const match of line.matchAll(pattern)) {
       const name = match[1] ?? match[2];

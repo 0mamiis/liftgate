@@ -22,12 +22,12 @@
 > [!WARNING]
 > Liftgate 尚未发布 1.0：参数、接口和默认值都可能不经通知而变化。欢迎反馈缺陷和意见。
 
-Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其背后的模型之间。Codex CLI 与 App、Claude Code 与 Desktop、OpenCode、Oh My Pi（`omp`）以及 SDK 代码照常使用 OpenAI Responses 或 Anthropic Messages，Liftgate 把每一轮交给你选择的 Provider 执行。日常通过 `lg`（与 `liftgate` 是同一个程序）使用，它集成了 CLI、终端监控面板和 Web 监控面板。
+Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其背后的模型之间。Codex CLI 与 App、Claude Code 与 Desktop、OpenCode、Oh My Pi（`omp`）、Pi（`pi`）、DeepSeek Harness（`dsh`）以及 SDK 代码照常使用 OpenAI Responses 或 Anthropic Messages，Liftgate 把每一轮交给你选择的 Provider 执行。日常通过 `lg`（与 `liftgate` 是同一个程序）使用，它集成了 CLI、终端监控面板和 Web 监控面板。
 
 ## 为什么用 Liftgate
 
 1. **订阅变成安全的 API。** Liftgate 像编辑器一样驱动 Antigravity、Codex 或 Grok Build 订阅的官方智能体 CLI（`agy acp`、`codex app-server`、`grok agent stdio`），Harness 看到的就是一个标准 API。订阅凭据始终留在 CLI 内部，CLI 运行在空目录而不是你的项目里，工具调用都在 Harness 中按其自身权限执行，全程不做任何逆向（[为什么是 ACP](docs/architecture.md#why-acp)）。
-2. **每个模型在每个 Harness 中都以最佳状态运行。** Liftgate 精简臃肿的系统提示词，把超大工具目录折叠为可检索的命名空间入口，引导各 Harness 的 Code Mode（Codex `exec`、OpenCode `execute`、Oh My Pi `eval`），并在 Harness 执行前修复出错的脚本与补丁。各 Provider 的特殊要求也一并处理，例如 Anthropic 缓存断点、Gemini 思考签名和 `previous_response_id` 历史。`passthrough` 模式原样转发上下文，方便对比（[优化模式](docs/providers.zh-CN.md#优化模式)）。
+2. **每个模型在每个 Harness 中都以最佳状态运行。** Liftgate 精简臃肿的系统提示词，把超大工具目录折叠为可检索的命名空间入口，引导各 Harness 的 Code Mode（Codex `exec`、OpenCode `execute`、Oh My Pi `eval`、Pi `codemode`、DeepSeek Harness `run_code`），并在 Harness 执行前修复出错的脚本与补丁。各 Provider 的特殊要求也一并处理，例如 Anthropic 缓存断点、Gemini 思考签名和 `previous_response_id` 历史。`passthrough` 模式原样转发上下文，方便对比（[优化模式](docs/providers.zh-CN.md#优化模式)）。
 3. **全链路追踪驱动持续进化。** 每次工具调用都连同输入、输出和错误一起记录；失败的轮次以及含失败工具调用的轮次会保留完整请求；开启完整上下文捕获后，每一轮都按 Harness 原始输入、Liftgate 改写后、Provider 实际收到的三种形态保存。第 2 点的优化正是依据这些记录（尤其是失败记录）打磨的，每次改进又会产生下一轮的记录，形成持续的递归自我改进（RSI）循环（[监控面板](docs/usage.zh-CN.md#监控面板)）。
 
 会话始终留在它开始时的 Provider 上；遇到 `429` 时直接在你请求的模型上返回，不会换个模型或 Provider 重试（[Provider 指南](docs/providers.zh-CN.md)）。
@@ -167,7 +167,9 @@ lg cx                            # 在当前目录启动 Codex CLI（lg cxa：Co
 lg cc                            # Claude Code（lg cd：Claude Desktop）
 lg oc                            # OpenCode
 lg omp                           # Oh My Pi
-lg cx resume                     # 恢复会话（另有 lg cc -r、lg oc -c、lg omp -c）
+lg pi                            # Pi（QuickJS codemode）
+lg dsh                           # DeepSeek Harness（默认 web Profile + PTC run_code）
+lg cx resume                     # 恢复会话（另有 lg cc -r、lg oc -c、lg omp -c、lg pi -c）
 ```
 
 启动器会在需要时拉起后台网关，会话结束后配置保持原样。其它 Provider 与常用命令：

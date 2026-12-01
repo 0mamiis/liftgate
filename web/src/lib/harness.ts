@@ -16,6 +16,8 @@ const KNOWN: Record<string, HarnessMeta> = {
   "claude-code": { id: "claude-code", label: "Claude Code", color: "var(--lg-s2)" },
   opencode: { id: "opencode", label: "OpenCode", color: "var(--lg-s3)" },
   omp: { id: "omp", label: "Oh My Pi", color: "var(--lg-s4)" },
+  pi: { id: "pi", label: "Pi", color: "var(--lg-s5)" },
+  dsh: { id: "dsh", label: "DeepSeek Harness", color: "var(--lg-s6)" },
   generic: { id: "generic", label: "Generic", color: "var(--lg-s-neutral)" },
 };
 
@@ -24,6 +26,8 @@ export const HARNESS_ORDER: readonly string[] = [
   "claude-code",
   "opencode",
   "omp",
+  "pi",
+  "dsh",
   "generic",
 ];
 
@@ -58,6 +62,12 @@ export function orchestratorModeLabel(mode: string | null | undefined): string {
       return "execute · JS";
     case "omp_eval":
       return "eval";
+    case "pi_codemode":
+      return "codemode";
+    case "pi_codemode_only":
+      return "codemode · only";
+    case "dsh_run_code":
+      return "run_code";
     case "direct":
     case null:
     case undefined:

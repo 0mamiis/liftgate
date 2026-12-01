@@ -42,7 +42,8 @@ mod normalize;
 
 pub use harness_args::*;
 use help::{
-    AFTER_HELP_TEXT, CLAUDE_AFTER_HELP, CODEX_AFTER_HELP, OMP_AFTER_HELP, OPENCODE_AFTER_HELP,
+    AFTER_HELP_TEXT, CLAUDE_AFTER_HELP, CODEX_AFTER_HELP, DSH_AFTER_HELP, OMP_AFTER_HELP,
+    OPENCODE_AFTER_HELP, PI_AFTER_HELP,
 };
 pub use normalize::normalize_harness_args;
 
@@ -73,7 +74,7 @@ pub fn normalize_optional_api_key(raw: Option<&str>) -> Option<String> {
     name = "liftgate",
     version,
     styles = clap_styles(),
-    about = "Antigravity ACP local API gateway, live TUI & web dashboard, and Claude / Codex / OpenCode / Oh My Pi manager (short alias: `lg`)",
+    about = "Antigravity ACP local API gateway, live TUI & web dashboard, and Claude / Codex / OpenCode / Oh My Pi / Pi / DSH manager (short alias: `lg`)",
     after_help = AFTER_HELP_TEXT
 )]
 pub struct Cli {
@@ -147,11 +148,19 @@ pub enum Commands {
     #[command(visible_alias = "oh-my-pi", after_help = OMP_AFTER_HELP)]
     Omp(OmpArgs),
 
-    /// Generate, update, or uninstall project-local or global configuration files for Claude Code, Codex CLI, OpenCode, and/or Oh My Pi (`omp`).
+    /// Launch Pi (`pi`) in the current directory via Liftgate with zero project/global file side effects.
+    #[command(visible_alias = "pi-agent", after_help = PI_AFTER_HELP)]
+    Pi(PiArgs),
+
+    /// Launch DeepSeek Harness (`dsh`) via Liftgate with zero project/global file side effects.
+    #[command(visible_alias = "deepseek-harness", after_help = DSH_AFTER_HELP)]
+    Dsh(DshArgs),
+
+    /// Generate, update, or uninstall project-local or global configuration files for Claude Code, Codex CLI, OpenCode, Oh My Pi, Pi, and/or DeepSeek Harness.
     #[command(visible_aliases = ["setup", "cfg"])]
     Config(ConfigArgs),
 
-    /// Diagnose `agy`, `claude`, `codex`, `opencode`, `omp`, embedded Web UI, and live gateway readiness.
+    /// Diagnose `agy`, `claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`, embedded Web UI, and live gateway readiness.
     #[command(visible_alias = "doc")]
     Doctor(DoctorArgs),
 

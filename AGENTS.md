@@ -24,7 +24,7 @@ Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100
 - `liftgate-auto-update-tui` → `liftgate-auto-update`: the standalone Ratatui Auto-Update Manager UI.
 - `liftgate-core` → `liftgate-server`, `liftgate-harness`, `liftgate-auto-update`: the shared control plane (daemon lifecycle, embedded UI, `lg provider` engine, config sync, terminal/desktop harness launchers, `agy`/proxy management, doctor, self-upgrade).
 - `liftgate-auto-update` → `liftgate-harness`: the zero-session-gated idle fleet scheduler, the `auto-update-state.json` ledger and supervised harness updaters. No HTTP, server or TUI dependencies.
-- `liftgate-harness`: synchronous per-harness adapters (`claude/`, `codex/`, `opencode/`, `omp/`), structure-preserving YAML/TOML/JSON editors, displaced-config ledgers and executable/shim discovery. No async runtime, HTTP or server dependencies.
+- `liftgate-harness`: synchronous per-harness adapters (`claude/`, `codex/`, `opencode/`, `omp/`, `pi/`, `dsh/`), structure-preserving YAML/TOML/JSON editors, displaced-config ledgers and executable/shim discovery. No async runtime, HTTP or server dependencies.
 - `liftgate-server` → the six crates below: HTTP/SSE ingress, provider-aware turn runners (`provider_runtime.rs`: stateless HTTP 0-RTT loop and stateful dialect dispatch), ACP transport, the session pool, provider-hosted web activity (no local URL fetch/search) and telemetry.
   - `liftgate-provider-registry`: `providers.json`, the credential vault, request routing, session-affinity and continuation / thinking-signature stores, typed `ProviderRegistryError` and atomic state writes. No async runtime or HTTP.
   - `liftgate-provider-http` → `liftgate-provider-stateful` (process supervision): the dual-mode HTTP/SSE transport (`TcpStream` + `curl --config -`) and streaming codecs for OpenAI `/v1/responses`, Anthropic `/v1/messages` (`cache_control` breakpoint alignment) and Gemini `streamGenerateContent`.
@@ -50,7 +50,7 @@ Child supervision (`crates/liftgate-provider-stateful/src/job.rs`, re-exported i
 - `session_key::strip_billing_noise` strips billing/telemetry noise (`x-anthropic-billing-header`, `cch=...`, `<fast_mode_info>`) from forwarded prompts. Legitimate harness context signals (`<current_time_reminder>`, `<timestamp>`, `<budget:token_budget>`, `<context_window>`, `<rollout_budget>`) stay in forwarded prompts and are normalized only for prefix hashing, in `session_key::strip_unstable_harness_noise`.
 - Warm sessions sync incrementally: client tool list changes as `<client_tools_update>`, mid-session model/effort switches as `session/set_model`. A `/compact` summarization turn matches its warm session via `compaction_lookup` before the pre-compaction session is retired.
 - Session titles use the TUI-selected title model (default `gemini-4-hydrogen-low`). Other auxiliary requests use the fast model selector, which skips Gemini 3.8 Flash. Both run in ephemeral sessions and never evict or mutate cached primary sessions.
-- `detect_harness_by_tools` needs harness-specific evidence: the lowercase `read`/`write`/`edit`/`bash` set (shared by pi and dsh) counts as OpenCode only with OpenCode's `filePath`/`oldString` schema or an OpenCode-only tool. Unknown harnesses keep their prompts.
+- `detect_harness_by_tools` needs harness-specific evidence: the lowercase `read`/`write`/`edit`/`bash` set counts as OpenCode only with OpenCode's `filePath`/`oldString` schema or an OpenCode-only tool, as Pi with Pi's `edit.edits[].oldText` schema or `codemode`, and as DeepSeek Harness (`dsh`) with DSH's `file_path`/`old_string` schema plus DSH companion tools (`todo_write`, `subagent`, `run_code`, …). Bare 4-tool snake_case or unknown harnesses keep their prompts.
 
 ### Routing and failures
 
@@ -68,8 +68,8 @@ Child supervision (`crates/liftgate-provider-stateful/src/job.rs`, re-exported i
 
 ### Launchers
 
-- Launchers select providers with uppercase `-P/--provider <id>[@optimized|passthrough]` plus `--opt`; lowercase `-p` always belongs to the harness (Codex `--profile`, Claude Code / Oh My Pi `--print`, OpenCode `--prompt`). `--opt` alone routes as `/p/@<mode>`, so it never guesses a (possibly remote) gateway's active provider.
-- Built-in CLI/GUI launchers (`lg cx`, `lg cc`, `lg oc`, `lg omp`, `lg cxa`, `lg cd`, in `crates/liftgate-core/src/harness/` and `desktop.rs`) scope gateway credentials, the `/p/<spec>` provider route and live model catalogs to the launched child session only, and restore caller state cleanly on exit. Never mutate `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, `~/.omp/agent/` or global `OPENAI_*` variables unless `lg config` is explicitly invoked.
+- Launchers select providers with uppercase `-P/--provider <id>[@optimized|passthrough]` plus `--opt`; lowercase `-p` always belongs to the harness (Codex `--profile`, Claude Code / Oh My Pi / Pi `--print`, OpenCode `--prompt`, DSH profile app flags). `--opt` alone routes as `/p/@<mode>`, so it never guesses a (possibly remote) gateway's active provider.
+- Built-in CLI/GUI launchers (`lg cx`, `lg cc`, `lg oc`, `lg omp`, `lg pi`, `lg dsh`, `lg cxa`, `lg cd`, in `crates/liftgate-core/src/harness/` and `desktop.rs`) scope gateway credentials, the `/p/<spec>` provider route and live model catalogs to the launched child session only, and restore caller state cleanly on exit. Never mutate `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, `~/.omp/agent/`, `~/.pi/agent/`, `~/.dsh/` or global `OPENAI_*` variables unless `lg config` is explicitly invoked.
 
 ### Dashboard and quota endpoints
 

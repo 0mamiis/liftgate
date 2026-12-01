@@ -142,6 +142,8 @@ pub enum CockpitAction {
     LaunchClaude,
     LaunchOpenCode,
     LaunchOmp,
+    LaunchPi,
+    LaunchDsh,
     LaunchCodexApp,
     LaunchClaudeDesktop,
     OpenTop,
@@ -188,6 +190,18 @@ const COCKPIT_ITEMS: &[CockpitItem] = &[
         label: "Launch Oh My Pi (omp)",
         desc: "Start Oh My Pi TUI in current dir (auto-starts gateway, 0 file side effects)",
         action: CockpitAction::LaunchOmp,
+    },
+    CockpitItem {
+        hotkey: 'b',
+        label: "Launch Pi (pi)",
+        desc: "Start Pi coding agent with QuickJS codemode (auto-starts gateway, 0 side effects)",
+        action: CockpitAction::LaunchPi,
+    },
+    CockpitItem {
+        hotkey: 'h',
+        label: "Launch DeepSeek Harness (dsh)",
+        desc: "Start DeepSeek Harness web profile with PTC run_code (0 file side effects)",
+        action: CockpitAction::LaunchDsh,
     },
     CockpitItem {
         hotkey: 'w',
@@ -240,19 +254,19 @@ const COCKPIT_ITEMS: &[CockpitItem] = &[
     CockpitItem {
         hotkey: 'g',
         label: "Configure Client Files",
-        desc: "Non-destructively sync .claude, .codex, opencode.json & .omp project configuration",
+        desc: "Non-destructively sync .claude, .codex, opencode.json, .omp, .pi & .dsh configuration",
         action: CockpitAction::SyncConfig,
     },
     CockpitItem {
         hotkey: 'd',
         label: "Environment Doctor",
-        desc: "Check agy, claude, codex, opencode, omp, network proxy & login readiness",
+        desc: "Check agy, claude, codex, opencode, omp, pi, dsh, proxy & login readiness",
         action: CockpitAction::Doctor,
     },
     CockpitItem {
         hotkey: 'v',
         label: "Auto-Update Manager",
-        desc: "Toggle idle auto-updates for lg (on), agy (on), codex, claude, opencode & omp",
+        desc: "Toggle idle auto-updates for lg (on), agy (on), codex, claude, opencode, omp, pi & dsh",
         action: CockpitAction::AutoUpdateManage,
     },
     CockpitItem {
@@ -356,6 +370,8 @@ async fn probe_cockpit_summary(state_paths: &StatePaths) -> CockpitSummary {
         AutoUpdateTarget::Claude,
         AutoUpdateTarget::Opencode,
         AutoUpdateTarget::Omp,
+        AutoUpdateTarget::Pi,
+        AutoUpdateTarget::Dsh,
     ]
     .into_iter()
     .filter(|&t| settings.is_auto_update_enabled(t))

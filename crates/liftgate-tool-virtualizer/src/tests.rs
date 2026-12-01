@@ -2127,3 +2127,205 @@ fn native_api_mode_keeps_medium_toolsets_pure_and_virtualizes_massive_suites_wit
         other => panic!("expected LocalReply, got {other:?}"),
     }
 }
+
+#[test]
+fn pi_and_dsh_profiles_handle_codemode_js_healing_typescript_passthrough_and_dsh_v4a_input() {
+    // 1. Pi: `codemode` heals JS (`btoa` shim after line-1 `// @options:`), while `edit` (`edits[]`) is NOT treated as V4A.
+    let mut pi_tools = vec![
+        fn_tool(
+            "codemode",
+            "QuickJS Code Mode sandbox",
+            json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}),
+        ),
+        fn_tool(
+            "read",
+            "Read file",
+            json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}),
+        ),
+        fn_tool(
+            "bash",
+            "Run bash",
+            json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+        ),
+        fn_tool(
+            "edit",
+            "Edit file",
+            json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}},"required":["path","edits"]}),
+        ),
+        fn_tool(
+            "write",
+            "Write file",
+            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+        ),
+    ];
+    for idx in 0..35 {
+        pi_tools.push(fn_tool(
+            &format!("mcp__linear__issue_{idx}"),
+            "Linear MCP tool",
+            json!({"type":"object","properties":{"id":{"type":"string"}}}),
+        ));
+    }
+
+    let pi_cat = partition_tools_for_mcp_with_hint(
+        ProtocolHint::OpenAiResponses,
+        &pi_tools,
+        &mut NoopSpillSink,
+    );
+    assert_eq!(pi_cat.profile_id, "pi");
+    assert!(pi_cat.wire_tools.iter().any(|t| t.name == "codemode"));
+    assert!(pi_cat.wire_tools.iter().any(|t| t.name == "ns__linear"));
+
+    let pi_exec_dec = pi_cat.routing_table.resolve_call(
+        "codemode",
+        &json!({"code": "// @options: {\"timeout_ms\": 15000}\ntext(btoa('ok'));\n"}),
+        &pi_tools,
+    );
+    match pi_exec_dec {
+        VirtualizedCallDecision::ForwardToClient { arguments, .. } => {
+            let parsed: Value = serde_json::from_str(&arguments).unwrap();
+            let code = parsed["code"].as_str().unwrap_or_default();
+            assert!(
+                code.starts_with("// @options: {\"timeout_ms\": 15000}\nglobalThis.btoa ??="),
+                "Pi codemode must keep // @options: on line 1: {code}"
+            );
+        }
+        other => panic!("expected ForwardToClient, got {other:?}"),
+    }
+
+    let pi_edit_dec = pi_cat.routing_table.resolve_call(
+        "edit",
+        &json!({"path": "src/lib.rs", "edits": [{"oldText": "a", "newText": "b"}]}),
+        &pi_tools,
+    );
+    assert!(
+        matches!(
+            pi_edit_dec,
+            VirtualizedCallDecision::ForwardToClient {
+                patch_repaired: false,
+                ..
+            }
+        ),
+        "Pi edit uses oldText/newText and must never be rejected by V4A preflight"
+    );
+
+    // 2. DSH: `run_code` preserves TypeScript syntax untouched, `apply_patch` validates/heals V4A `input` field, and plugins group into hubs.
+    let mut dsh_tools = vec![
+        fn_tool(
+            "run_code",
+            "PTC TypeScript REPL",
+            json!({"type":"object","properties":{"code":{"type":"string"},"description":{"type":"string"}},"required":["code","description"]}),
+        ),
+        fn_tool(
+            "read",
+            "Read file",
+            json!({"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}),
+        ),
+        fn_tool(
+            "edit",
+            "Edit file",
+            json!({"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["file_path","old_string","new_string"]}),
+        ),
+        fn_tool(
+            "apply_patch",
+            "Apply V4A patch",
+            json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}),
+        ),
+        fn_tool(
+            "todo_write",
+            "Write todos",
+            json!({"type":"object","properties":{"todos":{"type":"array"}},"required":["todos"]}),
+        ),
+        fn_tool(
+            "subagent",
+            "Spawn subagent",
+            json!({"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}),
+        ),
+    ];
+    for action in ["open", "read", "send", "close", "list", "signal"] {
+        dsh_tools.push(fn_tool(
+            &format!("terminal_{action}"),
+            "Terminal plugin tool",
+            json!({"type":"object","properties":{"id":{"type":"string"}}}),
+        ));
+    }
+    for idx in 0..30 {
+        dsh_tools.push(fn_tool(
+            &format!("mcp__github__op_{idx}"),
+            "GitHub MCP tool",
+            json!({"type":"object","properties":{"repo":{"type":"string"}}}),
+        ));
+    }
+
+    let dsh_cat = partition_tools_for_mcp_with_hint(
+        ProtocolHint::OpenAiResponses,
+        &dsh_tools,
+        &mut NoopSpillSink,
+    );
+    assert_eq!(dsh_cat.profile_id, "dsh");
+    assert!(dsh_cat.wire_tools.iter().any(|t| t.name == "ns__terminal"));
+
+    let ts_src = "const items: ReadonlyArray<string> = [btoa('x')];\ninspect(items);";
+    let dsh_run_dec = dsh_cat.routing_table.resolve_call(
+        "run_code",
+        &json!({"code": ts_src, "description": "Inspect typed list"}),
+        &dsh_tools,
+    );
+    match dsh_run_dec {
+        VirtualizedCallDecision::ForwardToClient { arguments, .. } => {
+            let parsed: Value = serde_json::from_str(&arguments).unwrap();
+            assert_eq!(
+                parsed["code"].as_str(),
+                Some(ts_src),
+                "DSH TypeScript run_code must not be mutated by bare-V8 JS shim injection"
+            );
+        }
+        other => panic!("expected ForwardToClient, got {other:?}"),
+    }
+
+    // Missing `*** End Patch` in DSH's `apply_patch.input` is auto-repaired in 0-RTT; invalid unified diff is rejected.
+    let dsh_patch_healed = dsh_cat.routing_table.resolve_call(
+        "apply_patch",
+        &json!({"input": "*** Begin Patch\n*** Add File: hello.txt\n+hi\n"}),
+        &dsh_tools,
+    );
+    match dsh_patch_healed {
+        VirtualizedCallDecision::ForwardToClient {
+            arguments,
+            patch_repaired,
+            ..
+        } => {
+            assert!(patch_repaired);
+            let parsed: Value = serde_json::from_str(&arguments).unwrap();
+            assert!(
+                parsed["input"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .ends_with("*** End Patch")
+            );
+        }
+        other => panic!("expected healed V4A ForwardToClient, got {other:?}"),
+    }
+
+    let dsh_unified_diff = dsh_cat.routing_table.resolve_call(
+        "apply_patch",
+        &json!({"input": "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"}),
+        &dsh_tools,
+    );
+    assert!(matches!(
+        dsh_unified_diff,
+        VirtualizedCallDecision::ForwardToClient {
+            patch_repaired: true,
+            ..
+        }
+    ));
+
+    let dsh_patch_bad = dsh_cat.routing_table.resolve_call(
+        "apply_patch",
+        &json!({"input": "not a valid patch body"}),
+        &dsh_tools,
+    );
+    assert!(matches!(
+        dsh_patch_bad,
+        VirtualizedCallDecision::LocalReply { is_error: true, .. }
+    ));
+}

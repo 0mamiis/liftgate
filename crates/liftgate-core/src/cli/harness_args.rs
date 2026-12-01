@@ -1,4 +1,5 @@
-//! Clap argument definitions for `claude`, `codex`, `opencode`, `omp`, desktop apps, and `config`.
+//! Clap argument definitions for `claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`, desktop apps,
+//! and `config`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -358,7 +359,7 @@ impl CodexAppArgs {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ConfigTarget {
-    /// Configure Claude Code, Codex CLI, OpenCode, and Oh My Pi (`omp`).
+    /// Configure Claude Code, Codex CLI, OpenCode, Oh My Pi (`omp`), Pi (`pi`), and DeepSeek Harness (`dsh`).
     #[default]
     All,
     /// Configure Claude Code (`.claude/settings.local.json` or `~/.claude/settings.json`).
@@ -371,6 +372,12 @@ pub enum ConfigTarget {
     /// Configure Oh My Pi (`.omp/config.yml` + `liftgate-agy-provider.ts` or `~/.omp/agent/{models.yml,config.yml}`).
     #[value(alias = "oh-my-pi")]
     Omp,
+    /// Configure Pi (`.pi/settings.json` + `.pi/extensions/liftgate-agy-provider.ts` or `~/.pi/agent/{settings.json,models.json}`).
+    #[value(alias = "pi-agent")]
+    Pi,
+    /// Configure DeepSeek Harness (`.dsh/liftgate.patch.yml` or `~/.dsh/{cordis.patch.yml,.credentials.yaml}`).
+    #[value(alias = "deepseek-harness")]
+    Dsh,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -533,8 +540,144 @@ impl OmpArgs {
 }
 
 #[derive(Clone, Debug, Args)]
+pub struct PiArgs {
+    /// Target gateway socket address (auto-starts background gateway if offline).
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
+
+    /// Target remote `liftgate` endpoint (`host:port` or `http://host:port`; never spawns a local daemon).
+    #[arg(long, conflicts_with = "listen")]
+    pub remote: Option<String>,
+
+    /// Optional gateway API key.
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
+    pub provider: Option<String>,
+
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
+    pub opt: Option<String>,
+
+    /// Primary model ID override for this session.
+    #[arg(short = 'm', long)]
+    pub model: Option<String>,
+
+    /// Fast/auxiliary model override.
+    #[arg(long)]
+    pub fast_model: Option<String>,
+
+    /// Preserve standard approval prompts for this session.
+    #[arg(long)]
+    pub no_bypass: bool,
+
+    /// Disable Pi's QuickJS `codemode` (`--tools +codemode`) so all tools run as direct calls.
+    #[arg(long)]
+    pub no_code_mode: bool,
+
+    /// Explicit path to `pi` executable.
+    #[arg(long, env = "PI_BIN")]
+    pub pi_bin: Option<PathBuf>,
+
+    /// Arguments forwarded verbatim to `pi` (works with or without `--`).
+    #[arg(last = true, value_name = "PI_ARGS")]
+    pub passthrough_args: Vec<String>,
+}
+
+impl PiArgs {
+    #[must_use]
+    pub fn default_interactive() -> Self {
+        Self {
+            listen: None,
+            remote: None,
+            api_key: None,
+            provider: None,
+            opt: None,
+            model: None,
+            fast_model: None,
+            no_bypass: false,
+            no_code_mode: false,
+            pi_bin: std::env::var_os("PI_BIN")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            passthrough_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct DshArgs {
+    /// Target gateway socket address (auto-starts background gateway if offline).
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
+
+    /// Target remote `liftgate` endpoint (`host:port` or `http://host:port`; never spawns a local daemon).
+    #[arg(long, conflicts_with = "listen")]
+    pub remote: Option<String>,
+
+    /// Optional gateway API key.
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    /// Provider for this session only (`openai`, `anthropic@passthrough`, ...); see `lg provider`.
+    #[arg(short = 'P', long, value_name = "PROVIDER[@MODE]")]
+    pub provider: Option<String>,
+
+    /// Optimization preset for this session only (`optimized` or `passthrough`).
+    #[arg(long, value_name = "MODE")]
+    pub opt: Option<String>,
+
+    /// Primary model ID override for this session (`agent-default-model`).
+    #[arg(short = 'm', long)]
+    pub model: Option<String>,
+
+    /// Fast/auxiliary model override.
+    #[arg(long)]
+    pub fast_model: Option<String>,
+
+    /// Preserve standard approval prompts for this session.
+    #[arg(long)]
+    pub no_bypass: bool,
+
+    /// Disable DeepSeek Harness's PTC `run_code` TypeScript REPL and keep native tool registry active.
+    #[arg(long)]
+    pub no_code_mode: bool,
+
+    /// Explicit path to `dsh` executable.
+    #[arg(long, env = "DSH_BIN")]
+    pub dsh_bin: Option<PathBuf>,
+
+    /// Arguments forwarded to `dsh` (`[profile] [--patch ...] [app-args...]`; defaults to `web` profile).
+    #[arg(last = true, value_name = "DSH_ARGS")]
+    pub passthrough_args: Vec<String>,
+}
+
+impl DshArgs {
+    #[must_use]
+    pub fn default_interactive() -> Self {
+        Self {
+            listen: None,
+            remote: None,
+            api_key: None,
+            provider: None,
+            opt: None,
+            model: None,
+            fast_model: None,
+            no_bypass: false,
+            no_code_mode: false,
+            dsh_bin: std::env::var_os("DSH_BIN")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            passthrough_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
 pub struct ConfigArgs {
-    /// Target CLI harness to configure (`all`, `claude`, `codex`, `opencode`, or `omp`).
+    /// Target CLI harness to configure (`all`, `claude`, `codex`, `opencode`, `omp`, `pi`, or `dsh`).
     #[arg(value_enum, default_value_t = ConfigTarget::All)]
     pub target: ConfigTarget,
 

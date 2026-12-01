@@ -18,6 +18,8 @@ Quick Examples (both `lg` and `liftgate` work identically):
   lg oc -c                Continue most recent OpenCode session (`lg oc -s <ID>`, `lg oc run`)
   lg omp                  Launch Oh My Pi (`omp`) in current dir (0 side effects on exit)
   lg omp -c               Continue latest `omp` session (`lg omp -r`, `--full-code-mode`, `models`)
+  lg pi                   Launch Pi (`pi`) in current dir with QuickJS `codemode` (0 side effects)
+  lg dsh                  Launch DeepSeek Harness (`dsh`, default `web` profile, 0 side effects)
   lg top                  Open real-time terminal observability dashboard (TUI)
   lg up --open            Start background gateway and open Web UI
   lg m -i                 Interactively pick & switch default Antigravity model
@@ -82,3 +84,25 @@ Native Oh My Pi (`omp`) Commands & Session Examples:
   lg omp commit | session | acp   AI git commit, session manager, or ACP server
   lg omp config | plugin | stats | update ...
   lg omp -- --help                Show full native `omp --help`";
+
+pub(super) const PI_AFTER_HELP: &str = "\
+Native Pi (`pi`) Commands & Session Examples:
+  lg pi                           Start an interactive session with `codemode` enabled
+  lg pi -c / lg pi continue       Continue most recent session (`lg pi resume --last`)
+  lg pi -r / lg pi resume         Open interactive session picker (`lg pi resume <ID>` -> `--session <ID>`)
+  lg pi --fork <ID>               Fork an existing session into current directory
+  lg pi --no-code-mode            Disable QuickJS `codemode` and run direct tool calls
+  lg pi -p \"run cargo test\"       Run a non-interactive print prompt and exit
+  lg pi --list-models             List models registered on Liftgate's ephemeral `agy` provider
+  lg pi auth | install | update | list | config | mcp ...
+  lg pi -- --help                 Show full native `pi --help`";
+
+pub(super) const DSH_AFTER_HELP: &str = "\
+Native DeepSeek Harness (`dsh`) Commands & Profile Examples:
+  lg dsh                          Start `web` profile routed through Liftgate with PTC `run_code`
+  lg dsh headless -p \"fix tests\"  Run `headless` profile non-interactively
+  lg dsh acp                      Start `acp` profile routed through Liftgate
+  lg dsh --profile web --patch custom.yml
+  lg dsh --no-code-mode           Keep `dsh` native tool registry instead of PTC `run_code`
+  lg dsh plugin ...               Manage `dsh` profile plugins directly
+  lg dsh -- --help                Show native `dsh` profile help";

@@ -44,9 +44,13 @@ pub struct HarnessAutoUpdateSettings {
     pub opencode: bool,
     #[serde(default)]
     pub omp: bool,
+    #[serde(default)]
+    pub pi: bool,
+    #[serde(default)]
+    pub dsh: bool,
 }
 
-/// Snapshot of all 6 auto-update switches plus the check interval.
+/// Snapshot of all 8 auto-update switches plus the check interval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FleetSwitchSnapshot {
     pub lg_auto_update: bool,
@@ -76,6 +80,8 @@ impl FleetSwitchSnapshot {
             AutoUpdateTarget::Claude => self.harness_auto_update.claude,
             AutoUpdateTarget::Opencode => self.harness_auto_update.opencode,
             AutoUpdateTarget::Omp => self.harness_auto_update.omp,
+            AutoUpdateTarget::Pi => self.harness_auto_update.pi,
+            AutoUpdateTarget::Dsh => self.harness_auto_update.dsh,
         }
     }
 }
@@ -181,7 +187,7 @@ pub fn persist_target_result_file(
 pub fn build_target_telemetry_rows(
     switches: FleetSwitchSnapshot,
     ledger: &AutoUpdateLedger,
-    probed: &[ProbedTargetInfo; 6],
+    probed: &[ProbedTargetInfo; AutoUpdateTarget::ALL.len()],
     cli_overrides: AutoUpdateCliOverrides,
 ) -> Vec<AutoUpdateTargetTelemetry> {
     AutoUpdateTarget::ALL

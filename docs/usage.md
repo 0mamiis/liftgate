@@ -114,12 +114,12 @@ lg agy mcp -- --help                    # forwards to `agy mcp ...` (any subcomm
   (rolling back automatically if the new binary fails ACP handshake), and
   resumes serving without dropping configuration.
 
-## Zero-side-effect launch (`lg cx` / `lg cc` / `lg oc` / `lg omp` / `lg cxa` / `lg cd`)
+## Zero-side-effect launch (`lg cx` / `lg cc` / `lg oc` / `lg omp` / `lg pi` / `lg dsh` / `lg cxa` / `lg cd`)
 
-Run Codex CLI, Claude Code, **OpenCode**, **Oh My Pi (`omp`)**, **Codex App**, or **Claude Desktop**
+Run Codex CLI, Claude Code, **OpenCode**, **Oh My Pi (`omp`)**, **Pi (`pi`)**, **DeepSeek Harness (`dsh`)**, **Codex App**, or **Claude Desktop**
 across Windows, macOS, and Linux without polluting project files,
 `~/.claude/settings.json`, `~/.codex/config.toml`,
-`~/.config/opencode/opencode.json`, `~/.omp/agent/`, native desktop profiles, or your caller shell:
+`~/.config/opencode/opencode.json`, `~/.omp/agent/`, `~/.pi/agent/`, `~/.dsh/`, native desktop profiles, or your caller shell:
 
 ```bash
 cd /path/to/your/project
@@ -133,6 +133,11 @@ liftgate opencode --no-code-mode            # expose all OpenCode MCP & namespac
 liftgate omp                                # interactive Oh My Pi TUI (alias: `lg oh-my-pi`; polyglot `eval` + `tools.commands`)
 liftgate omp --full-code-mode               # mount MCP servers directly into `eval` globals (`mcp.evalNamespaces: true`)
 liftgate omp --no-code-mode                 # disable `eval` (`PI_PY=0 PI_JS=0`) and run direct tool calls
+liftgate pi                                 # interactive Pi TUI (alias: `lg pi-agent`; QuickJS `codemode` enabled via `--tools +codemode`)
+liftgate pi --no-code-mode                  # disable Pi `codemode` and run direct tool calls
+liftgate dsh                                # DeepSeek Harness `web` profile with PTC TypeScript `run_code` enabled
+liftgate dsh headless -p "run cargo test"   # non-interactive DeepSeek Harness `headless` profile
+liftgate dsh --no-code-mode                 # keep DeepSeek Harness native tool registry instead of PTC `run_code`
 liftgate codex exec "run cargo test"        # native flags & subcommands forward directly
 liftgate claude --model gemini-4-hydrogen-low -p "summarize recent commits"
 liftgate opencode run "run cargo test"      # non-interactive OpenCode prompt (`lg oc run -c "..."`)
@@ -157,6 +162,9 @@ lg omp -c                                   # continue most recent Oh My Pi sess
 lg omp -r                                   # interactive Oh My Pi session picker (alias: `lg omp resume`; `lg omp resume <ID>`)
 lg omp --fork <ID>                          # fork an existing Oh My Pi session into a new branch
 lg omp models agy                           # list live Antigravity models (`commit`, `session`, `acp` also work)
+lg pi -c                                    # continue most recent Pi session (aliases: `lg pi continue`, `lg pi resume --last`)
+lg pi resume <ID>                           # open a specific Pi session (`--session <ID>`; bare `lg pi resume` opens picker)
+lg pi --list-models                         # list models registered on Liftgate's ephemeral `agy` provider
 
 # Desktop GUI apps (Windows MSIX/Squirrel/standalone, macOS .app bundles, Linux .deb/Flatpak/AppImage)
 lg codex-app                                # alias: `lg cxa` or `lg cx --app` (isolated CODEX_HOME + --user-data-dir)
@@ -312,11 +320,13 @@ If you prefer running bare `claude`, `codex`, or `opencode` directly, let
 non-destructively merge the live model catalog and provider config for you:
 
 ```bash
-liftgate config                     # write .claude/settings.local.json + .codex + opencode.json + .omp
+liftgate config                     # write .claude/settings.local.json + .codex + opencode.json + .omp + .pi + .dsh
 liftgate config claude --global     # merge into ~/.claude/settings.json
 liftgate config codex --global      # merge [model_providers.agy] + catalog into ~/.codex/
 liftgate config opencode --global   # merge provider.agy into ~/.config/opencode/opencode.json (alias: `oc`)
 liftgate config omp --global        # merge providers.agy + modelRoles into ~/.omp/agent/{models.yml,config.yml}
+liftgate config pi --global         # merge providers.agy + defaultProvider into ~/.pi/agent/{models.json,settings.json}
+liftgate config dsh --global        # merge llm-pi-ai-liftgate into ~/.dsh/cordis.patch.yml + 0600 ~/.dsh/.credentials.yaml
 liftgate config --print             # preview generated config without writing files
 liftgate config --uninstall         # remove only Liftgate-managed keys (--global for ~/)
 ```
@@ -607,6 +617,22 @@ modelRoles:
   false OpenAI V4A rejections, while `apply_patch` receives 0-RTT V4A healing and
   large `mcp__<server>_<tool>`, `memory`, and `session_state` toolsets fold
   cleanly into `mcp_lg_ns__*` hubs via `OmpToolProfile`.
+
+## Pi (`pi`)
+
+Prefer `lg pi` (`liftgate pi`, alias `lg pi-agent`) for zero-side-effect sessions: Liftgate registers an ephemeral TypeScript extension via `-e <provider.ts>` (`LIFTGATE_PI_API_KEY` in memory), selects `--provider agy --model <model>`, and activates QuickJS Code Mode via `--tools +codemode` unless `--no-code-mode` or custom tool flags are passed.
+
+For persistent setup, run `lg config pi --global` (merges `providers.agy` into `~/.pi/agent/models.json` with `0600` permissions and sets `defaultProvider` / `defaultModel` / `defaultTools: ["+codemode"]` in `~/.pi/agent/settings.json`, honoring `PI_CODING_AGENT_DIR`) or `lg config pi` inside a project (`.pi/settings.json` + `.pi/extensions/liftgate-agy-provider.ts`). For project setup, set `LIFTGATE_PI_API_KEY` to the gateway key (`local-agy` for a keyless gateway) in the environment that launches Pi, then approve the project in Pi. Run `lg config pi --uninstall` in the configured scope to restore displaced settings.
+
+- **QuickJS `codemode` & line-1 `// @options:` preservation**: `PiToolProfile` pins `codemode` at Tier 0, preserves line-1 `// @options: {"max_output_tokens": ..., "timeout_ms": ...}` pragmas when injecting `btoa`/`atob` shims, leaves Pi's `edit` (`edits: [{ oldText, newText }]`) untouched by V4A checks, and folds `@earendil-works/pi-mcp` `mcp__<server>__<tool>` registrations into `ns__*` hubs.
+
+## DeepSeek Harness (`dsh`)
+
+Prefer `lg dsh` (`liftgate dsh`, alias `lg deepseek-harness`) for zero-side-effect sessions: Liftgate parses `@deepseek-ai/dsh`'s two-stage launcher prefix (`--profile`, `--from-default-profile`, `--patch`), defaults to `--profile web` when omitted, and injects an ephemeral Cordis `--patch <overlay.yml>` (`LIFTGATE_DSH_API_KEY` in memory) strictly ahead of inner profile arguments.
+
+Run `lg config dsh --global` to add the Liftgate provider to `$DSH_HOME/cordis.patch.yml` and its credential reference to the owner-only `$DSH_HOME/.credentials.yaml`. In a project, `lg config dsh` generates `.dsh/liftgate.patch.yml`. Set `LIFTGATE_DSH_API_KEY` to the gateway key (`local-agy` for a keyless gateway) in the environment you use to run `dsh --profile web --patch .dsh/liftgate.patch.yml`. Uninstall in the same scope with `lg config dsh --uninstall` (add `--global` for a global installation). The selected DSH profile must include the `llm-pi-ai` adapter. Cordis uses the Liftgate route table while its patch is active and restores the underlying routes when the patch is removed.
+
+- **PTC TypeScript `run_code` & V4A `apply_patch`**: `DshToolProfile` pins `run_code` (`{ code, description }`, `inspect(...values)`) at Tier 0 without rewriting TypeScript syntax, applies 0-RTT V4A preflight validation and auto-repair to `dsh`'s `apply_patch` (`input` field), and groups built-in plugin families (`terminal_*`, `schedule_*`, `team_task_*`, `stagehand_*`, `im_*`, `document_*`, `job_*`, `session_*`, `goals`) plus `mcp__*` servers into semantic `ns__*` hubs.
 
 ## Other clients
 

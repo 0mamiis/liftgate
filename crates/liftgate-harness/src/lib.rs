@@ -1,4 +1,5 @@
-//! Synchronous harness adapters for Claude Code, OpenAI Codex, OpenCode, and Oh My Pi (`omp`).
+//! Synchronous harness adapters for Claude Code, OpenAI Codex, OpenCode, Oh My Pi (`omp`),
+//! Pi (`pi`), and DeepSeek Harness (`dsh`).
 //!
 //! Owns configuration schemas, structure-preserving YAML/TOML/JSON surgical editors, displaced
 //! provider/setting ledgers, and cross-platform executable & Windows shim discovery with zero
@@ -7,11 +8,13 @@
 pub mod args_util;
 pub mod claude;
 pub mod codex;
+pub mod dsh;
 pub mod error;
 pub mod fs_util;
 pub mod ledger;
 pub mod omp;
 pub mod opencode;
+pub mod pi;
 pub mod resolve;
 pub mod yaml_edit;
 
@@ -108,6 +111,32 @@ pub struct HarnessSyncParams {
     pub no_bypass: bool,
     pub no_code_mode: bool,
     pub discovered_models: Vec<DiscoveredModel>,
+}
+
+impl HarnessSyncParams {
+    pub(crate) fn gateway_models(&self) -> impl Iterator<Item = (&str, &str, u64)> {
+        let mut seen = std::collections::HashSet::new();
+        self.discovered_models
+            .iter()
+            .map(|model| {
+                let id = strip_agy_provider_prefix(&model.id);
+                let name = if model.display_name.is_empty() {
+                    id
+                } else {
+                    &model.display_name
+                };
+                (id, name, model.context_limits().0)
+            })
+            .chain(
+                [&self.primary_model, &self.fast_model]
+                    .into_iter()
+                    .map(|model| {
+                        let id = strip_agy_provider_prefix(model);
+                        (id, id, liftgate_types::model::context_limits(id).0)
+                    }),
+            )
+            .filter(move |(id, _, _)| !id.is_empty() && seen.insert(*id))
+    }
 }
 
 /// Strips an optional `agy/` provider prefix from a model selector (`agy/gemini-4-carbon-high` -> `gemini-4-carbon-high`).
