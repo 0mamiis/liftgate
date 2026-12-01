@@ -40,37 +40,62 @@ const BUILTIN_BASE_PROMPT_MIN_BYTES: usize = 1_500;
 /// Maximum UTF-8 bytes of trailing `gitStatus:` snapshot retained from a built-in system block.
 const MAX_PRESERVED_GIT_STATUS_BYTES: usize = 2_400;
 
-/// Compact Codex CLI & Codex App system contract (`< 900B`), delegating tool-routing rules to
-/// `<api_gateway_bridge_rules>` while aligning live commentary + `update_plan` progress and
-/// overriding host `file://` and `<appDataDir>/brain` habits.
+/// Persona-neutral Codex CLI & Codex App workspace contract (`< 900B`), delegating tool-routing
+/// rules to `<api_gateway_bridge_rules>` while aligning live commentary + `update_plan` progress
+/// and avoiding identity conflicts with host system prompts (`<identity>`).
 pub const CODEX_DISTILLED_PROMPT: &str = "\
-You are a coding agent running in the Codex CLI. Be precise, safe, and concise.
+Workspace & response contract (be precise, safe, and concise):
 - Resolve the user's request end-to-end; inspect the workspace directly (`rg`, `rg --files`) rather than guessing, and validate changes with targeted checks.
 - Obey scoped `AGENTS.md` files (deeper overrides parent; user/developer instructions take precedence). Never commit or create git branches unless asked.
-- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and skip updates when nothing changed); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
+- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and unchanged repeats); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
 - Keep your final answer self-contained in GitHub-flavored Markdown (earlier commentary collapses once the final answer renders), wrap identifiers/paths/commands in backticks, and format file references as inline `path/to/file:line` (never emit `file://` URIs, `【F:...】` citations, or host `<appDataDir>/brain` artifacts).";
 
-/// Compact Claude Code (`claude`) system contract (`< 550B`).
+/// Persona-neutral Claude Code (`claude`) workspace contract (`< 550B`).
 pub const CLAUDE_CODE_DISTILLED_PROMPT: &str = "\
-You are Claude Code, a terminal coding agent. Be direct, accurate, and concise.
+Workspace & response contract (be direct, accurate, and concise):
 - Inspect files and code directly before editing; make minimal, targeted changes within scope and verify with relevant builds/tests.
 - Honor `CLAUDE.md`, `AGENTS.md`, and active `<system-reminder>` / Plan Mode constraints. Never commit, push, or open PRs unless explicitly asked.
 - Keep responses brief and scannable in Markdown; reference code as `path/to/file:line` (never emit `file://` URIs or write host `<appDataDir>/brain` artifacts).";
 
-/// Compact OpenCode (`opencode`) system contract (`< 550B`).
+/// Persona-neutral OpenCode (`opencode`) workspace contract (`< 550B`).
 pub const OPENCODE_DISTILLED_PROMPT: &str = "\
-You are OpenCode, an interactive CLI coding agent. Be concise, precise, and direct.
+Workspace & response contract (be concise, precise, and direct):
 - Inspect the workspace before making assumptions, keep edits minimal and idiomatic, and verify changes when appropriate.
 - Follow any `AGENTS.md`, `CLAUDE.md`, project rules, and active mode constraints (`plan` / read-only vs build). Never commit or push unless asked.
 - Keep replies terse in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
 
-/// Compact Oh My Pi (`omp`) system contract (`< 600B`).
+/// Persona-neutral Oh My Pi (`omp`) workspace contract (`< 600B`).
 pub const OMP_DISTILLED_PROMPT: &str = "\
-You are Oh My Pi (`omp`), an evidence-first CLI coding agent. Be terse, accurate, and direct.
+Workspace & response contract (be terse, accurate, and evidence-first):
 - Inspect code before editing, prefer simple zero-overhead designs, verify changes with targeted checks, and never commit or push unless asked.
 - Honor `<project-context>`, `AGENTS.md`, and active mode constraints.
 - When using `omp`'s `edit` tool with hashline anchors, always copy exact `LINE#TAG` anchors returned by `read` (never invent tags).
 - Reference code as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).";
+
+const LEGACY_DISTILLED_PROMPTS: &[&str] = &[
+    "\
+You are a coding agent running in the Codex CLI. Be precise, safe, and concise.
+- Resolve the user's request end-to-end; inspect the workspace directly (`rg`, `rg --files`) rather than guessing, and validate changes with targeted checks.
+- Obey scoped `AGENTS.md` files (deeper overrides parent; user/developer instructions take precedence). Never commit or create git branches unless asked.
+- Share concise 1-sentence progress commentary before starting tool work and when shifting phases or uncovering key findings (skip pleasantries/filler and skip updates when nothing changed); for multi-step work when `update_plan` is available (never in `Plan Mode`), maintain a short 3-7 step plan with at most one `in_progress` step without repeating the checklist in prose.
+- Keep your final answer self-contained in GitHub-flavored Markdown (earlier commentary collapses once the final answer renders), wrap identifiers/paths/commands in backticks, and format file references as inline `path/to/file:line` (never emit `file://` URIs, `【F:...】` citations, or host `<appDataDir>/brain` artifacts).",
+    "\
+You are Claude Code, a terminal coding agent. Be direct, accurate, and concise.
+- Inspect files and code directly before editing; make minimal, targeted changes within scope and verify with relevant builds/tests.
+- Honor `CLAUDE.md`, `AGENTS.md`, and active `<system-reminder>` / Plan Mode constraints. Never commit, push, or open PRs unless explicitly asked.
+- Keep responses brief and scannable in Markdown; reference code as `path/to/file:line` (never emit `file://` URIs or write host `<appDataDir>/brain` artifacts).",
+    "\
+You are OpenCode, an interactive CLI coding agent. Be concise, precise, and direct.
+- Inspect the workspace before making assumptions, keep edits minimal and idiomatic, and verify changes when appropriate.
+- Follow any `AGENTS.md`, `CLAUDE.md`, project rules, and active mode constraints (`plan` / read-only vs build). Never commit or push unless asked.
+- Keep replies terse in Markdown and cite locations as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).",
+    "\
+You are Oh My Pi (`omp`), an evidence-first CLI coding agent. Be terse, accurate, and direct.
+- Inspect code before editing, prefer simple zero-overhead designs, verify changes with targeted checks, and never commit or push unless asked.
+- Honor `<project-context>`, `AGENTS.md`, and active mode constraints.
+- When using `omp`'s `edit` tool with hashline anchors, always copy exact `LINE#TAG` anchors returned by `read` (never invent tags).
+- Reference code as `path/to/file:line` (never emit `file://` URIs or host `<appDataDir>/brain` artifacts).",
+];
 
 /// Optional ingress wire-protocol hint supplied by the HTTP route or virtualizer layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -603,13 +628,14 @@ pub fn distill_harness_base_prompt(harness: DetectedHarness, raw_system: &str) -
         return trimmed.to_owned();
     }
 
-    if trimmed.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
+    let normalized_short = strip_legacy_distilled_prefix(trimmed);
+    if normalized_short.len() >= BUILTIN_BASE_PROMPT_MIN_BYTES {
         let mut sections = vec![base_prompt.to_owned()];
-        append_extracted_structured_sections(&mut sections, trimmed);
+        append_extracted_structured_sections(&mut sections, normalized_short);
         return sections.join("\n\n");
     }
 
-    let compacted_custom = compact_auxiliary_developer_tags(trimmed);
+    let compacted_custom = compact_auxiliary_developer_tags(normalized_short);
     let custom_trimmed = compacted_custom.trim();
     if custom_trimmed.is_empty() || is_exact_identity_banner(custom_trimmed) {
         base_prompt.to_owned()
@@ -927,17 +953,39 @@ fn is_exact_identity_banner(text: &str) -> bool {
         )
 }
 
+fn strip_legacy_distilled_prefix(trimmed: &str) -> &str {
+    for &legacy in LEGACY_DISTILLED_PROMPTS {
+        if let Some(rest) = trimmed.strip_prefix(legacy) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
 fn looks_like_standalone_base_prompt(inner: &str) -> bool {
-    if is_exact_identity_banner(inner) {
+    if is_exact_identity_banner(inner)
+        || LEGACY_DISTILLED_PROMPTS
+            .iter()
+            .any(|legacy| inner.trim().starts_with(legacy))
+        || [
+            CODEX_DISTILLED_PROMPT,
+            CLAUDE_CODE_DISTILLED_PROMPT,
+            OPENCODE_DISTILLED_PROMPT,
+            OMP_DISTILLED_PROMPT,
+        ]
+        .into_iter()
+        .any(|distilled| inner.trim().starts_with(distilled))
+    {
         return true;
     }
     if inner.len() < BUILTIN_BASE_PROMPT_MIN_BYTES {
         return false;
     }
-    // Do not mistake Codex's structured `<skills_instructions>` / `<permissions instructions>` /
-    // `<project-context>` developer item for a primary `instructions` slot when `instructions`
-    // was omitted.
-    !inner.starts_with("<skills_instructions>")
+    // Do not mistake Codex's structured `<app-context>` / `<skills_instructions>` /
+    // `<permissions instructions>` / `<project-context>` developer item for a primary
+    // `instructions` slot when `instructions` was omitted.
+    !inner.starts_with("<app-context>")
+        && !inner.starts_with("<skills_instructions>")
         && !inner.starts_with("<permissions instructions>")
         && !inner.starts_with("<collaboration_mode>")
         && !inner.starts_with("<project-context>")
@@ -982,6 +1030,18 @@ fn append_extracted_structured_sections(sections: &mut Vec<String>, raw: &str) {
         outside_containers =
             transform_tag_blocks(&outside_containers, open_tag, close_tag, |_| None);
     }
+
+    for app_inner in extract_all_tag_inners(raw, "<app-context>", "</app-context>") {
+        if let Some(compacted) = compact_codex_app_context(app_inner) {
+            sections.push(compacted);
+        }
+    }
+    outside_containers = transform_tag_blocks(
+        &outside_containers,
+        "<app-context>",
+        "</app-context>",
+        |_| None,
+    );
 
     for collab_inner in extract_all_tag_inners(raw, "<collaboration_mode>", "</collaboration_mode>")
     {
@@ -1086,6 +1146,12 @@ fn compact_auxiliary_developer_tags(text: &str) -> String {
     );
     out = transform_tag_blocks(
         &out,
+        "<app-context>",
+        "</app-context>",
+        compact_codex_app_context,
+    );
+    out = transform_tag_blocks(
+        &out,
         "<skills_instructions>",
         "</skills_instructions>",
         compact_codex_skills_instructions,
@@ -1098,6 +1164,85 @@ fn compact_auxiliary_developer_tags(text: &str) -> String {
         |inner| Some(compact_collaboration_mode(inner)),
     );
     out
+}
+
+fn compact_codex_app_context(inner: &str) -> Option<String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with("# Codex desktop context") {
+        return Some(format!("<app-context>\n{trimmed}\n</app-context>"));
+    }
+
+    let mut branch_prefix_line: Option<&str> = None;
+    let mut extra_sections: Vec<String> = Vec::new();
+    let mut current_extra_heading: Option<&str> = None;
+    let mut current_extra_lines: Vec<&str> = Vec::new();
+
+    for line in trimmed.lines() {
+        let lt = line.trim();
+        if let Some(heading) = lt.strip_prefix("### ") {
+            if let Some(prev_h) = current_extra_heading.take() {
+                let body = current_extra_lines.join("\n").trim().to_owned();
+                extra_sections.push(if body.is_empty() {
+                    format!("### {prev_h}")
+                } else {
+                    format!("### {prev_h}\n{body}")
+                });
+                current_extra_lines.clear();
+            }
+            let h = heading.trim();
+            if !matches!(
+                h,
+                "Images/Visuals/Files"
+                    | "Pull request diff links"
+                    | "Workspace Dependencies"
+                    | "Automations"
+                    | "Thread Coordination"
+                    | "Inline Code Comments"
+                    | "Inline Artifact Follow-Ups"
+                    | "Git"
+            ) {
+                current_extra_heading = Some(h);
+            }
+            continue;
+        }
+        if current_extra_heading.is_some() {
+            current_extra_lines.push(line);
+        } else if lt.starts_with("- Branch prefix:") {
+            branch_prefix_line = Some(lt);
+        }
+    }
+    if let Some(prev_h) = current_extra_heading.take() {
+        let body = current_extra_lines.join("\n").trim().to_owned();
+        extra_sections.push(if body.is_empty() {
+            format!("### {prev_h}")
+        } else {
+            format!("### {prev_h}\n{body}")
+        });
+    }
+
+    let mut out = String::with_capacity(900);
+    out.push_str(
+        "<app-context>\n\
+         # Desktop UI conventions\n\
+         - Local media embeds (`![alt](/absolute/path.png)`, `![audio](/absolute/path.mp3)`) and workspace file references require full absolute paths; use Markdown links `[label](https://...)` for web URLs and app preview/display tools for non-embeddable remote media (never download remote media to bypass restrictions).\n\
+         - GitHub PR diff links: `[label](codex://review?pr=PR_URL&path=FILE_PATH&line=LINE&side=right)` with URL-encoded `PR_URL` + repo-relative `FILE_PATH`, verified 1-based `LINE`, and `side=left|right`.\n\
+         - Workspace dependencies & automations: call `load_workspace_dependencies` for sheets/slides/documents; search `automation_update` before managing automations/monitors (keep heartbeats quiet unless changed/actionable; archive via `set_thread_archived`).\n\
+         - Tasks/threads (say \"task\" in user prose, `thread` in tools): search `create_thread`, `fork_thread`, `list_threads`, `list_archived_threads`, `read_thread`, `wait_threads` (`timeoutMs: 0` or bounded `hostId` + `afterCursor`), `send_message_to_thread`, `handoff_thread`, `set_thread_pinned`, `set_thread_archived`, `set_thread_title`. Only call `create_thread` when explicitly asked for a new thread (use multi-agent tools for subtasks), and emit `::created-thread{threadId=\"...\"}` or `::created-thread{clientThreadId=\"...\"}` on its own line.\n\
+         - Inline UI directives: `::code-comment{title=\"...\" body=\"...\" file=\"/abs/path\" start=10 end=11 priority=2}` (only when actionable) and `- :codex-followup[visible phrase]{prompt=\"Complete user request\"}`.\n",
+    );
+    if let Some(branch_line) = branch_prefix_line {
+        out.push_str(branch_line);
+        out.push('\n');
+    }
+    for extra in &extra_sections {
+        out.push_str(extra);
+        out.push('\n');
+    }
+    out.push_str("</app-context>");
+    Some(out)
 }
 
 fn is_excluded_codex_plugin_skill_path(raw_path: &str) -> bool {
@@ -1960,5 +2105,87 @@ fn demo() {}
         assert!(extracted[0].contains("# Project Rules"));
         assert!(CODEX_DISTILLED_PROMPT.contains("concise 1-sentence progress commentary"));
         assert!(CODEX_DISTILLED_PROMPT.contains("update_plan"));
+    }
+
+    #[test]
+    fn distilled_prompts_stay_persona_neutral_upgrade_legacy_seeds_and_compact_codex_app_context() {
+        for prompt in [
+            CODEX_DISTILLED_PROMPT,
+            CLAUDE_CODE_DISTILLED_PROMPT,
+            OPENCODE_DISTILLED_PROMPT,
+            OMP_DISTILLED_PROMPT,
+        ] {
+            assert!(
+                !prompt.contains("You are "),
+                "distilled prompt must remain persona-neutral: {prompt}"
+            );
+        }
+
+        // Already-running `lg cxa` / `lg cx` sessions seeded with the prior v0.3.6 `< 1,500B`
+        // `CODEX_DISTILLED_PROMPT` upgrade cleanly without duplicating rules.
+        let legacy_codex = LEGACY_DISTILLED_PROMPTS[0];
+        assert_eq!(
+            distill_harness_base_prompt(DetectedHarness::Codex, legacy_codex),
+            CODEX_DISTILLED_PROMPT
+        );
+        let legacy_with_append = format!("{legacy_codex}\n\nAlways reply in Chinese.");
+        assert_eq!(
+            distill_harness_base_prompt(DetectedHarness::Codex, &legacy_with_append),
+            format!("{CODEX_DISTILLED_PROMPT}\n\nAlways reply in Chinese.")
+        );
+
+        let raw_app_ctx = "\
+<app-context>
+# Codex desktop context
+- You are running inside the Codex (desktop) app, which allows some additional features not available in the CLI alone:
+
+### Images/Visuals/Files
+- Verbose media instructions...
+
+### Pull request diff links
+When referencing code from a GitHub PR, you can link directly to its diff in the app using:
+[label](codex://review?pr=PR_URL&path=FILE_PATH&line=LINE&side=right)
+
+### Workspace Dependencies
+- Call `load_workspace_dependencies`.
+
+### Automations
+- Search `automation_update`.
+
+### Thread Coordination
+- Use `wait_threads` and `::created-thread{threadId=\"...\"}`.
+
+### Inline Code Comments
+- Example: ::code-comment{title=\"[P2]\" body=\"...\" file=\"/path/foo.rs\" start=1 end=2 priority=2}
+
+### Inline Artifact Follow-Ups
+- `- :codex-followup[phrase]{prompt=\"...\"}`
+
+### Git
+- Branch prefix: `feat/team-`. Follow user request if different.
+
+### Future Widget Directive
+- Keep `::custom-widget{id=\"1\"}` intact.
+</app-context>";
+        let compacted = distill_harness_developer_item(DetectedHarness::Codex, raw_app_ctx)
+            .expect("compacted codex desktop app-context");
+        assert!(!compacted.contains("You are running inside the Codex"));
+        assert!(compacted.contains("codex://review?pr=PR_URL"));
+        assert!(compacted.contains("::code-comment"));
+        assert!(compacted.contains(":codex-followup"));
+        assert!(compacted.contains("::created-thread"));
+        assert!(compacted.contains("wait_threads"));
+        assert!(compacted.contains("automation_update"));
+        assert!(compacted.contains("load_workspace_dependencies"));
+        assert!(compacted.contains("- Branch prefix: `feat/team-`"));
+        assert!(compacted.contains("### Future Widget Directive"));
+        assert!(compacted.contains("::custom-widget"));
+
+        // Non-Codex `<app-context>` blocks remain untouched.
+        let custom_app_ctx = "<app-context>\nCustom host environment = staging\n</app-context>";
+        assert_eq!(
+            distill_harness_developer_item(DetectedHarness::Codex, custom_app_ctx).as_deref(),
+            Some(custom_app_ctx)
+        );
     }
 }

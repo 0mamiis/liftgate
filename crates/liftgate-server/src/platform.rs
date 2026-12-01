@@ -409,10 +409,101 @@ pub fn detect_system_proxy_url() -> Option<String> {
     {
         detect_windows_system_proxy()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_system_proxy()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<String> {
+    let out = std::process::Command::new("scutil")
+        .arg("--proxy")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_macos_scutil_proxy(&stdout)
+}
+
+/// Parses `scutil --proxy` dictionary output on macOS, preferring HTTPS CONNECT proxy settings,
+/// then HTTP proxy settings, then SOCKS5 proxy settings (`socks5h://`).
+#[must_use]
+pub fn parse_macos_scutil_proxy(stdout: &str) -> Option<String> {
+    let mut https_enable = false;
+    let mut https_host: Option<&str> = None;
+    let mut https_port: Option<u16> = None;
+
+    let mut http_enable = false;
+    let mut http_host: Option<&str> = None;
+    let mut http_port: Option<u16> = None;
+
+    let mut socks_enable = false;
+    let mut socks_host: Option<&str> = None;
+    let mut socks_port: Option<u16> = None;
+
+    for line in stdout.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "HTTPSEnable" => https_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+            "HTTPSProxy" => https_host = Some(val),
+            "HTTPSPort" => https_port = val.parse::<u16>().ok().filter(|&p| p > 0),
+            "HTTPEnable" => http_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+            "HTTPProxy" => http_host = Some(val),
+            "HTTPPort" => http_port = val.parse::<u16>().ok().filter(|&p| p > 0),
+            "SOCKSEnable" => socks_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+            "SOCKSProxy" => socks_host = Some(val),
+            "SOCKSPort" => socks_port = val.parse::<u16>().ok().filter(|&p| p > 0),
+            _ => {}
+        }
+    }
+
+    let format_proxy = |scheme: &str, host: &str, port: u16| -> Option<String> {
+        let clean = host.trim();
+        if clean.is_empty() || clean.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        if clean.contains(':') && !clean.starts_with('[') {
+            Some(format!("{scheme}://[{clean}]:{port}"))
+        } else {
+            Some(format!("{scheme}://{clean}:{port}"))
+        }
+    };
+
+    if https_enable
+        && let (Some(h), Some(p)) = (https_host, https_port)
+        && let Some(url) = format_proxy("http", h, p)
+    {
+        return Some(url);
+    }
+    if http_enable
+        && let (Some(h), Some(p)) = (http_host, http_port)
+        && let Some(url) = format_proxy("http", h, p)
+    {
+        return Some(url);
+    }
+    if socks_enable
+        && let (Some(h), Some(p)) = (socks_host, socks_port)
+        && let Some(url) = format_proxy("socks5h", h, p)
+    {
+        return Some(url);
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -620,6 +711,50 @@ mod tests {
             Some("http://127.0.0.1:8443")
         );
         assert!(parse_windows_registry_proxy(disabled_out, simple_srv).is_none());
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_variants() {
+        let https_and_socks = "\
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : ::1
+}
+";
+        assert_eq!(
+            parse_macos_scutil_proxy(https_and_socks).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let socks_only = "\
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+";
+        assert_eq!(
+            parse_macos_scutil_proxy(socks_only).as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+
+        let disabled =
+            "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+        assert!(parse_macos_scutil_proxy(disabled).is_none());
     }
 
     #[test]

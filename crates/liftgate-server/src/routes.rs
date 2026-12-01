@@ -426,6 +426,11 @@ pub async fn serve_router(
     router: Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    use axum::serve::ListenerExt;
+
+    let listener = listener.tap_io(|tcp_stream| {
+        let _ = tcp_stream.set_nodelay(true);
+    });
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
@@ -1083,6 +1088,7 @@ async fn handle_create_response<B: AcpBackend>(
         tool_choice,
         parallel_tool_calls,
         reasoning,
+        text: _,
         include,
         stream: _,
         max_output_tokens,

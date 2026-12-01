@@ -37,6 +37,8 @@ pub struct CreateResponseRequest {
     #[serde(default)]
     pub reasoning: Option<ResponseReasoningConfig>,
     #[serde(default)]
+    pub text: Option<ResponseTextConfig>,
+    #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
     pub stream: Option<bool>,
@@ -251,6 +253,30 @@ pub struct ResponseReasoningConfig {
     pub summary: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ResponseTextConfig {
+    #[serde(default)]
+    pub format: Option<Value>,
+}
+
+fn response_format_directive(text_cfg: Option<&ResponseTextConfig>) -> Option<String> {
+    let fmt = text_cfg?.format.as_ref()?;
+    match fmt.get("type").and_then(Value::as_str)? {
+        "json_schema" => {
+            let schema = fmt.get("schema")?;
+            let schema_json = serde_json::to_string(schema).ok()?;
+            Some(format!(
+                "Respond ONLY with raw valid JSON (no markdown code fences or prose) conforming strictly to this JSON schema:\n{schema_json}"
+            ))
+        }
+        "json_object" => Some(
+            "Respond ONLY with a raw valid JSON object (no markdown code fences or prose)."
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ResponseToolSpec {
     #[serde(rename = "type")]
@@ -357,6 +383,19 @@ pub fn normalize_responses_request_with_options(
                 }
             }
         }
+    }
+
+    if req.previous_response_id.is_none()
+        && let Some(json_directive) = response_format_directive(req.text.as_ref())
+        && let Some(wrapped) =
+            wrap_developer_instructions_block_with_options(&json_directive, strip_billing)
+    {
+        aux_system_parts.push(json_directive);
+        push_part(
+            &mut messages,
+            CanonicalRole::User,
+            CanonicalPart::Text(wrapped),
+        );
     }
 
     match &req.input {
@@ -2314,5 +2353,100 @@ mod tests {
             .join("\n");
         assert!(!delta_joined.contains("drop protocol apps prose"));
         assert!(delta_joined.contains("read-only"));
+    }
+
+    #[test]
+    fn codex_app_structured_title_request_routes_to_auxiliary_title_and_preserves_json_schema() {
+        let req: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-high",
+            "instructions": CODEX_AGY_BASE_INSTRUCTIONS,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "task_title",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "description": { "type": "string" }
+                        },
+                        "required": ["title", "description"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } } }
+                },
+                {
+                    "type": "namespace",
+                    "name": "mcp__codex_apps__jira",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "get_issue",
+                            "parameters": { "type": "object", "properties": { "key": { "type": "string" } } }
+                        }
+                    ]
+                }
+            ],
+            "input": [
+                { "role": "user", "content": "# AGENTS.md instructions\n<INSTRUCTIONS>\nRepo rules\n</INSTRUCTIONS>" },
+                { "role": "user", "content": "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt.\nGenerate a concise UI title (up to 36 characters) for this task.\n\nUser prompt:\n你能打开内置浏览器吗" }
+            ]
+        }))
+        .expect("parse codex app title request");
+
+        let norm = normalize_responses_request(&req).expect("normalize codex app title request");
+        assert_eq!(
+            norm.auxiliary_task,
+            Some(crate::canonical::AuxiliaryTaskKind::SessionTitleOrTopic)
+        );
+        assert!(
+            norm.client_tools.is_empty(),
+            "local coding tools must be stripped on Codex App background title sub-request"
+        );
+        let all_text: String = norm
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                CanonicalPart::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("Respond ONLY with raw valid JSON"));
+        assert!(all_text.contains("\"description\""));
+
+        // When the user prompt explicitly references a deferred `mcp__codex_apps__*` connector
+        // for an opaque resource, preserve tools so the connector lookup remains available.
+        let opaque_req: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-high",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "mcp__codex_apps__jira",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "get_issue",
+                            "parameters": { "type": "object", "properties": { "key": { "type": "string" } } }
+                        }
+                    ]
+                }
+            ],
+            "input": [
+                { "role": "user", "content": "You will be presented with a user prompt, and your job is to provide a short title for a task.\nUser prompt:\nCheck jira ticket ABC-123" }
+            ]
+        }))
+        .expect("parse opaque connector title request");
+        let opaque_norm =
+            normalize_responses_request(&opaque_req).expect("normalize opaque connector request");
+        assert_eq!(opaque_norm.auxiliary_task, None);
+        assert_eq!(opaque_norm.client_tools.len(), 1);
     }
 }

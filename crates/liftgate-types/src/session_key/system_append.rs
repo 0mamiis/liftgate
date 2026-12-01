@@ -110,7 +110,7 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
             has_update_plan,
         } => {
             out.push_str(&format!(
-                "- Codex Code Mode & Elastic I/O (`mcp_lg_{mcp_name}`) is the default for workspace work: run any step that needs 2+ commands, reads, searches, or checks as ONE `mcp_lg_{mcp_name}` script (dependent calls chained in the same script) and call `mcp_lg_exec_command` only for a single command, an interactive PTY session (`mcp_lg_write_stdin`), or a long-running process you poll. Pass raw JS in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`), fan out parallel reads via `await Promise.all([tools.exec_command(...), ...])`, cache raw state in `store`/`load`, emit `<= 8 KB` via `text(...)`, call `mcp_lg_wait` on `cell_id`, and emit a concise 1-sentence progress commentary (ending with `.` / `。`, no pleasantries or filler) in the same turn right before calling `mcp_lg_*` when starting tool work, shifting phases, or reporting key findings. `tools.exec_command(...)` resolves to `{{ output, exit_code, session_id, wall_time_seconds }}` where `output` merges `stdout` + `stderr` and prepends truncation headers past `max_output_tokens`: before calling `JSON.parse(r.output)`, redirect `2>/dev/null` and emit a single JSON document (never NDJSON like `--jq '.[]'` or chained `&&` banners)."
+                "- Codex Code Mode & Elastic I/O (`mcp_lg_{mcp_name}`) is the default for workspace work: run any step that needs 2+ commands, reads, searches, or checks as ONE `mcp_lg_{mcp_name}` script (dependent calls chained in the same script) and call `mcp_lg_exec_command` only for a single command, an interactive PTY session (`mcp_lg_write_stdin`), or a long-running process you poll. Pass concise raw JS in `{{\"code\": \"...\"}}` (no markdown fences; bare V8 isolate with `btoa`/`atob`, no Node `Buffer`/`require`/`fs`/`process`/`console`), fan out parallel reads via `await Promise.all([tools.exec_command(...), ...])`, cache raw state in `store`/`load`, emit `<= 8 KB` via `text(...)`, call `mcp_lg_wait` on `cell_id`, and emit a concise 1-sentence progress commentary (ending with `.` / `。`, no pleasantries or filler) in the same turn right before calling `mcp_lg_*` when starting tool work, shifting phases, or reporting key findings. `tools.exec_command(...)` resolves to `{{ output, exit_code, session_id, wall_time_seconds }}` where `output` merges `stdout` + `stderr` and prepends truncation headers past `max_output_tokens`: before calling `JSON.parse(r.output)`, redirect `2>/dev/null` and emit a single JSON document (never NDJSON like `--jq '.[]'` or chained `&&` banners)."
             ));
             if has_update_plan {
                 out.push_str(&format!(
@@ -237,7 +237,9 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
          `manage_task`, `ask_question`, `invoke_subagent`, `define_subagent`, `manage_subagents`, \
          `run_workflow`, `swarm`, `schedule`, `send_message`, `call_mcp_tool`) or any `mcp_*` tool \
          outside `mcp_lg_*`.\n\
-         - Ignore internal ACP host folders (`liftgate-*`) and any host plugin rules/snapshots.\n\
+         - Ignore internal ACP host folders (`liftgate-*`), `<appDataDir>/brain` artifacts, and host \
+         plugin rules/snapshots; format workspace file references as plain `path/to/file:line` (never \
+         `file://` URIs) per `<developer_instructions>` / `<caller_system_instructions>`.\n\
          - Invoke the caller's native `mcp_lg_*` client tools directly as native tool calls (they \
          execute in the caller's real workspace from `<developer_instructions>` and `<caller_system_instructions>`). ",
     );
@@ -342,7 +344,7 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         header_rules.push_str(
             "- Context spills: when a prompt, tool output, or web fetch notes a truncated spill file saved in `spills`, \
              inspect line ranges, `byte_offset` continuations on overlong single lines, or search matches in 0-RTT via native `mcp_lg_read_context_spill` \
-             (`{\"path\": \"<spill_path_or_filename>\", \"start_line\": 1, \"byte_offset\": 0, \"max_lines\": 120}`) \
+             (`{\"path\": \"<spill_path_or_filename>\", \"start_line\": 1, \"byte_offset\": 0, \"max_lines\": 250}`) \
              rather than client file/shell tools (which execute on the caller's host, not the gateway host).\n",
         );
     }
@@ -427,9 +429,10 @@ pub fn build_session_system_append_with_sink<S: TruncationSpillSink>(
          `run_command`, `manage_task`, `ask_question`, `invoke_subagent`, `define_subagent`, \
          `manage_subagents`, `run_workflow`, `swarm`, `schedule`, `send_message`, `call_mcp_tool`, \
          `mcp_*`).\n\
-         - Ignore internal ACP host folders (`liftgate-*`) and any host plugin rules/snapshots; \
-         external `<client_tools>` (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, etc.) run in \
-         the caller's real workspace from `<developer_instructions>` and `<caller_system_instructions>`.\n\
+         - Ignore internal ACP host folders (`liftgate-*`), `<appDataDir>/brain`, and host plugin \
+         rules/snapshots; cite workspace files as plain `path/to/file:line` (never `file://`), and \
+         run external `<client_tools>` in the caller's workspace from `<developer_instructions>` / \
+         `<caller_system_instructions>`.\n\
          - CRITICAL: NEVER emit any native tool/function call (not even an empty one) for external \
          `<client_tools>` (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebSearch`, `WebFetch`, \
          `Agent`, `REPL`, `exec`, `wait`, `apply_patch`, etc.) or after writing XML tool blocks; doing so triggers a \

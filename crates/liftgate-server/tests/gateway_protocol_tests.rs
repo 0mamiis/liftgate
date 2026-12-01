@@ -3078,6 +3078,9 @@ async fn codex_0_166_massive_developer_prompt_namespace_tools_and_429_no_silent_
         !prompts[4]
             .text_joined
             .contains("You are a coding agent running in the Codex CLI")
+            && !prompts[4]
+                .text_joined
+                .contains("Workspace & response contract")
     );
 }
 

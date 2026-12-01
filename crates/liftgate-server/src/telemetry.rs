@@ -2209,6 +2209,9 @@ impl ActiveTaskGuard {
                 task.session_id = Some(session_id.to_owned());
                 task.session_reused = reused;
                 task.resolved_model = resolved_model.to_owned();
+                if task.phase == TaskPhase::InitializingSession {
+                    task.phase = TaskPhase::Thinking;
+                }
             }
         }
         self.hub.notify_change();
@@ -2442,6 +2445,31 @@ impl ActiveTaskGuard {
         }
     }
 
+    pub fn mark_thinking_ttft(&self) {
+        let now_ms = unix_timestamp_ms();
+        let should_notify = {
+            let mut guard = match self.hub.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
+                let first_ttft = stamp_ttft_if_first(task, now_ms);
+                let phase_changed = if task.phase == TaskPhase::InitializingSession {
+                    task.phase = TaskPhase::Thinking;
+                    true
+                } else {
+                    false
+                };
+                phase_changed || first_ttft
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.hub.notify_change();
+        }
+    }
+
     pub fn mark_calling_client_tool(&self) {
         let now_ms = unix_timestamp_ms();
         let should_notify = {
@@ -2529,6 +2557,7 @@ impl ActiveTaskGuard {
     }
 
     pub fn record_zero_rtt_search(&self) {
+        let now_ms = unix_timestamp_ms();
         {
             let mut guard = match self.hub.inner.lock() {
                 Ok(g) => g,
@@ -2537,6 +2566,7 @@ impl ActiveTaskGuard {
             guard.elastic_io.mcp_zero_rtt_searches =
                 guard.elastic_io.mcp_zero_rtt_searches.saturating_add(1);
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
+                let _ = stamp_ttft_if_first(task, now_ms);
                 task.zero_rtt_mcp_ops = task.zero_rtt_mcp_ops.saturating_add(1);
             }
         }
@@ -2544,6 +2574,7 @@ impl ActiveTaskGuard {
     }
 
     pub fn record_zero_rtt_spill_read(&self) {
+        let now_ms = unix_timestamp_ms();
         {
             let mut guard = match self.hub.inner.lock() {
                 Ok(g) => g,
@@ -2552,6 +2583,7 @@ impl ActiveTaskGuard {
             guard.elastic_io.mcp_zero_rtt_spill_reads =
                 guard.elastic_io.mcp_zero_rtt_spill_reads.saturating_add(1);
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
+                let _ = stamp_ttft_if_first(task, now_ms);
                 task.zero_rtt_mcp_ops = task.zero_rtt_mcp_ops.saturating_add(1);
             }
         }
@@ -2559,6 +2591,7 @@ impl ActiveTaskGuard {
     }
 
     pub fn record_zero_rtt_preflight_heal(&self) {
+        let now_ms = unix_timestamp_ms();
         {
             let mut guard = match self.hub.inner.lock() {
                 Ok(g) => g,
@@ -2569,6 +2602,7 @@ impl ActiveTaskGuard {
                 .mcp_zero_rtt_preflight_heals
                 .saturating_add(1);
             if let Some(task) = guard.active_tasks.get_mut(&self.task_id) {
+                let _ = stamp_ttft_if_first(task, now_ms);
                 task.zero_rtt_mcp_ops = task.zero_rtt_mcp_ops.saturating_add(1);
             }
         }

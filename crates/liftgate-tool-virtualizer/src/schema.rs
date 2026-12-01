@@ -122,7 +122,7 @@ pub fn read_context_spill_input_schema() -> Value {
             },
             "max_lines": {
                 "type": "integer",
-                "description": "Maximum lines to return (1..200, default 120)."
+                "description": "Maximum lines to return (1..400, default 250; bounded to <= 9 KB per slice)."
             },
             "query": {
                 "type": "string",

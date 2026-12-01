@@ -531,9 +531,22 @@ pub fn detect_auxiliary_task(
     }
 
     // 3. Session title / topic / branch name generator (Claude Code, Codex, OpenCode & Oh My Pi)
+    let has_active_app_connector_or_tool_history = client_tools
+        .iter()
+        .any(|t| t.name.starts_with("mcp__codex_apps__"))
+        || messages.iter().any(|m| {
+            m.parts
+                .iter()
+                .any(|p| matches!(p, CanonicalPart::ToolCall { .. }))
+        });
     if conv_len <= 2
         && (trimmed_user.starts_with("Generate a concise, single-line task title")
             || sys.contains("Generate a concise, single-line task title")
+            || (!has_active_app_connector_or_tool_history
+                && (trimmed_user.contains("your job is to provide a short title for a task")
+                    || sys.contains("your job is to provide a short title for a task")
+                    || trimmed_user.contains("Generate a concise UI title (")
+                    || sys.contains("Generate a concise UI title (")))
             || trimmed_user.contains("Write the title in the predominant language of the session")
             || sys.contains("Write the title in the predominant language of the session")
             || sys.contains("isNewTopic")
