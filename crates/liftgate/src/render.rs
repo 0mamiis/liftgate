@@ -890,9 +890,17 @@ pub async fn run_config(state_paths: &StatePaths, args: ConfigArgs) -> Result<()
     let out = out_res?;
 
     for item in &out.results {
+        let key_note = item.require_env_key_warn.then_some(match item.target {
+            "dsh" => "Set LIFTGATE_DSH_API_KEY in the DSH launch environment to the gateway key, or to local-agy for a keyless gateway.",
+            "pi" => "Set LIFTGATE_PI_API_KEY in the Pi launch environment to the gateway key, or to local-agy for a keyless gateway.",
+            _ => "Gateway requires an API key. Export AGY_GATEWAY_API_KEY in shells invoking codex directly.",
+        });
         match item.action {
             "printed" => {
                 println!("# --- {} ---", item.config_path.display());
+                if let Some(note) = key_note {
+                    println!("# {note}");
+                }
                 if let Some(preview) = &item.rendered_preview {
                     print!("{preview}");
                     if !preview.ends_with('\n') {
@@ -955,11 +963,8 @@ pub async fn run_config(state_paths: &StatePaths, args: ConfigArgs) -> Result<()
                         "Tip: project `.codex/config.toml` applies once the directory is trusted in Codex (`lg config --global` syncs user-wide).",
                     );
                 }
-                if item.require_env_key_warn {
-                    ui::note(
-                        Tone::Warn,
-                        "Gateway requires an API key: export `AGY_GATEWAY_API_KEY` in shells invoking `codex` directly.",
-                    );
+                if let Some(note) = key_note {
+                    ui::note(Tone::Warn, note);
                 }
             }
         }

@@ -1,10 +1,8 @@
 //! Single-source Pi (`pi`) `providers.agy` data model matching `ModelsConfigSchema` and
 //! `pi.registerProvider("agy", ...)`.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
-use liftgate_types::model::context_limits;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,7 +12,6 @@ use crate::pi::{
     PI_DEFAULT_MAX_OUTPUT_TOKENS, PI_EPHEMERAL_API_KEY_ENV, PI_LOCAL_EXTENSION_FILENAME,
     PI_MANAGED_EXTENSION_SENTINEL, PI_PROVIDER_ID,
 };
-use crate::strip_agy_provider_prefix;
 
 const PI_EXTENSION_EXPORT_HEAD: &str = "export default function liftgateAgyProvider(pi: { registerProvider(name: string, config: Record<string, unknown>): void }): void {";
 
@@ -76,11 +73,7 @@ fn build_pi_model_entry(model_id: &str, display_name: &str, context_window: u64)
     }
     PiModelConfig {
         id: model_id.to_owned(),
-        name: if display_name.is_empty() {
-            model_id.to_owned()
-        } else {
-            display_name.to_owned()
-        },
+        name: display_name.to_owned(),
         api: "openai-responses".to_owned(),
         reasoning: true,
         input,
@@ -100,32 +93,25 @@ pub(crate) fn build_pi_provider_struct(
     api_key_override: Option<&str>,
 ) -> PiProviderConfig {
     let base_v1 = format!("{}/v1", params.gateway_base_url.trim_end_matches('/'));
-    let primary = strip_agy_provider_prefix(&params.primary_model);
-    let fast = strip_agy_provider_prefix(&params.fast_model);
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut models: Vec<PiModelConfig> = Vec::new();
-
-    for dm in &params.discovered_models {
-        let mid = strip_agy_provider_prefix(&dm.id);
-        if mid.is_empty() || !seen.insert(mid.to_owned()) {
-            continue;
-        }
-        let (ctx_win, _) = dm.context_limits();
-        models.push(build_pi_model_entry(mid, &dm.display_name, ctx_win));
-    }
-
-    for fallback_id in [primary, fast] {
-        if !fallback_id.is_empty() && seen.insert(fallback_id.to_owned()) {
-            let (ctx_win, _) = context_limits(fallback_id);
-            models.push(build_pi_model_entry(fallback_id, fallback_id, ctx_win));
-        }
-    }
-
+    let models = params
+        .gateway_models()
+        .map(|(id, name, context_window)| build_pi_model_entry(id, name, context_window))
+        .collect();
     PiProviderConfig {
         name: "Liftgate".to_owned(),
         base_url: base_v1,
-        api_key: api_key_override.map_or_else(|| params.api_key.clone(), str::to_owned),
+        api_key: api_key_override.map_or_else(
+            || {
+                // Escape Pi's expansion syntax when writing a literal gateway credential.
+                let escaped = params.api_key.replace('$', "$$");
+                if escaped.starts_with('!') {
+                    format!("${escaped}")
+                } else {
+                    escaped
+                }
+            },
+            str::to_owned,
+        ),
         api: "openai-responses".to_owned(),
         auth_header: true,
         compat: PiCompatConfig {
@@ -153,13 +139,12 @@ pub fn build_pi_provider_json(
 
 /// Generates a self-contained TypeScript extension registering `agy` via `pi.registerProvider(...)`.
 ///
-/// When `ephemeral` is `true` (`lg pi`), uses `"$LIFTGATE_PI_API_KEY"` interpolation so secrets
-/// never touch temporary files on disk.
+/// When `use_env_key` is true, uses Pi's environment interpolation for project and temporary files.
 pub fn build_pi_provider_extension_ts(
     params: &HarnessSyncParams,
-    ephemeral: bool,
+    use_env_key: bool,
 ) -> Result<String, HarnessError> {
-    let key_expr = ephemeral.then(|| format!("${PI_EPHEMERAL_API_KEY_ENV}"));
+    let key_expr = use_env_key.then(|| format!("${PI_EPHEMERAL_API_KEY_ENV}"));
     let provider_val = build_pi_provider_json(params, key_expr.as_deref())?;
     let json_pretty =
         serde_json::to_string_pretty(&provider_val).map_err(|source| HarnessError::Json {

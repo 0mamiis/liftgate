@@ -909,7 +909,7 @@ pub async fn execute_config_sync(
             fast_model: Some(fast_model.clone()),
             rendered_preview: Some(rendered),
             project_untrusted_codex_note: false,
-            require_env_key_warn: false,
+            require_env_key_warn: !args.global || args.print,
         });
     }
 
@@ -941,7 +941,7 @@ pub async fn execute_config_sync(
             fast_model: Some(fast_model),
             rendered_preview: Some(rendered),
             project_untrusted_codex_note: false,
-            require_env_key_warn: false,
+            require_env_key_warn: !args.global,
         });
     }
 

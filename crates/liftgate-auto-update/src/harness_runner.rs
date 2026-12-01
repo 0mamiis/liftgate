@@ -254,17 +254,20 @@ fn detect_package_manager_fallback(
         || path_str.contains("/Caskroom/")
         || path_str.contains("/linuxbrew/");
 
-    if is_homebrew && let Some(brew) = find_tool_in_path("brew") {
-        let pkg = match target {
-            AutoUpdateTarget::Codex => Some("codex"),
-            AutoUpdateTarget::Claude => Some("claude-code"),
-            AutoUpdateTarget::Opencode => Some("opencode"),
-            AutoUpdateTarget::Omp
-            | AutoUpdateTarget::Pi
-            | AutoUpdateTarget::Dsh
-            | AutoUpdateTarget::Liftgate
-            | AutoUpdateTarget::Agy => None,
-        }?;
+    let brew_package = match target {
+        AutoUpdateTarget::Codex => Some("codex"),
+        AutoUpdateTarget::Claude => Some("claude-code"),
+        AutoUpdateTarget::Opencode => Some("opencode"),
+        AutoUpdateTarget::Omp
+        | AutoUpdateTarget::Pi
+        | AutoUpdateTarget::Dsh
+        | AutoUpdateTarget::Liftgate
+        | AutoUpdateTarget::Agy => None,
+    };
+    if is_homebrew
+        && let Some(pkg) = brew_package
+        && let Some(brew) = find_tool_in_path("brew")
+    {
         return Some((brew, vec!["upgrade".to_owned(), pkg.to_owned()]));
     }
 

@@ -15,8 +15,8 @@ use crate::fs_util::{
 use crate::ledger::{ledger_key_for_path, read_config_sync_ledger, write_config_sync_ledger};
 use crate::pi::provider::{build_pi_provider_extension_ts, build_pi_provider_json};
 use crate::pi::{
-    PI_LOCAL_EXTENSION_FILENAME, PI_MANAGED_EXTENSION_SENTINEL, PI_MODELS_SCHEMA_URL,
-    PI_PROVIDER_ID, PI_SETTINGS_SCHEMA_URL,
+    PI_EPHEMERAL_API_KEY_ENV, PI_LOCAL_EXTENSION_FILENAME, PI_MANAGED_EXTENSION_SENTINEL,
+    PI_MODELS_SCHEMA_URL, PI_PROVIDER_ID, PI_SETTINGS_SCHEMA_URL,
 };
 use crate::strip_agy_provider_prefix;
 
@@ -108,8 +108,13 @@ pub fn inspect_pi_default_model(settings_obj: &Map<String, Value>) -> Option<Str
 pub fn has_liftgate_managed_pi_models_json(models_obj: &Map<String, Value>) -> bool {
     models_obj
         .get("providers")
-        .and_then(Value::as_object)
-        .is_some_and(|p| p.contains_key(PI_PROVIDER_ID))
+        .and_then(|providers| providers.get(PI_PROVIDER_ID))
+        .is_some_and(is_liftgate_provider)
+}
+
+fn is_liftgate_provider(provider: &Value) -> bool {
+    provider.get("name").and_then(Value::as_str) == Some("Liftgate")
+        && provider.get("api").and_then(Value::as_str) == Some("openai-responses")
 }
 
 fn render_json_map_pretty(path: &Path, obj: &Map<String, Value>) -> Result<String, HarnessError> {
@@ -156,11 +161,15 @@ pub fn write_or_update_pi_config_with_ledger(
     let settings_existed = paths.config_path.is_file();
     let aux_existed = paths.auxiliary_path.is_file();
 
-    let mut settings_obj = read_existing_pi_json_object(&paths.config_path)?;
+    let mut settings_obj = if print_only {
+        Map::new()
+    } else {
+        read_existing_pi_json_object(&paths.config_path)?
+    };
     let ledger_key = ledger_key_for_path(&paths.config_path);
     let mut ledger = match ledger_path {
-        Some(lp) => read_config_sync_ledger(lp)?,
-        None => Default::default(),
+        Some(lp) if !print_only => read_config_sync_ledger(lp)?,
+        _ => Default::default(),
     };
     let is_first_record = !ledger.pi.contains_key(&ledger_key);
     let mut record = ledger.pi.remove(&ledger_key).unwrap_or_default();
@@ -212,7 +221,11 @@ pub fn write_or_update_pi_config_with_ledger(
     }
 
     let aux_rendered = if global {
-        let mut models_obj = read_existing_pi_json_object(&paths.auxiliary_path)?;
+        let mut models_obj = if print_only {
+            Map::new()
+        } else {
+            read_existing_pi_json_object(&paths.auxiliary_path)?
+        };
         if is_first_record {
             let prev_prov = models_obj
                 .get("providers")
@@ -228,31 +241,39 @@ pub fn write_or_update_pi_config_with_ledger(
                 Value::String(PI_MODELS_SCHEMA_URL.to_owned()),
             );
         }
-        let prov_val = build_pi_provider_json(params, None)?;
-        let providers_entry = models_obj
+        let key_reference = print_only.then(|| format!("${PI_EPHEMERAL_API_KEY_ENV}"));
+        let prov_val = build_pi_provider_json(params, key_reference.as_deref())?;
+        let providers = models_obj
             .entry("providers".to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !providers_entry.is_object() {
-            *providers_entry = Value::Object(Map::new());
-        }
-        if let Some(pmap) = providers_entry.as_object_mut() {
-            pmap.insert(PI_PROVIDER_ID.to_owned(), prov_val);
-        }
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| HarnessError::PiProvidersNotObject {
+                path: paths.auxiliary_path.clone(),
+            })?;
+        providers.insert(PI_PROVIDER_ID.to_owned(), prov_val);
         render_json_map_pretty(&paths.auxiliary_path, &models_obj)?
     } else {
-        build_pi_provider_extension_ts(params, false)?
+        if !print_only {
+            let (exists, text) = read_optional_utf8_file(&paths.auxiliary_path)?;
+            if exists && !text.starts_with(PI_MANAGED_EXTENSION_SENTINEL) {
+                return Err(HarnessError::PiExtensionOccupied {
+                    path: paths.auxiliary_path.clone(),
+                });
+            }
+        }
+        build_pi_provider_extension_ts(params, true)?
     };
 
     let settings_rendered = render_json_map_pretty(&paths.config_path, &settings_obj)?;
     if !print_only {
         backup_once_if_exists(&paths.config_path)?;
         backup_once_if_exists(&paths.auxiliary_path)?;
-        write_file_atomic(&paths.auxiliary_path, aux_rendered.as_bytes(), true)?;
-        write_file_atomic(&paths.config_path, settings_rendered.as_bytes(), false)?;
         if let Some(lp) = ledger_path {
             ledger.pi.insert(ledger_key, record);
             write_config_sync_ledger(lp, &ledger)?;
         }
+        write_file_atomic(&paths.auxiliary_path, aux_rendered.as_bytes(), true)?;
+        write_file_atomic(&paths.config_path, settings_rendered.as_bytes(), false)?;
     }
     Ok(format!(
         "{settings_rendered}\n# --- {} ---\n{aux_rendered}",
@@ -357,7 +378,7 @@ pub fn uninstall_pi_config_with_ledger(
             if let Some(pmap) = models_obj
                 .get_mut("providers")
                 .and_then(Value::as_object_mut)
-                && pmap.contains_key(PI_PROVIDER_ID)
+                && pmap.get(PI_PROVIDER_ID).is_some_and(is_liftgate_provider)
             {
                 if let Some(prev) = record_opt
                     .as_ref()

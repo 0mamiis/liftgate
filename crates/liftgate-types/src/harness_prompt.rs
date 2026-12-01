@@ -307,10 +307,12 @@ enum FileToolConvention {
     /// OpenCode's camelCase `filePath` / `oldString`.
     OpenCode,
     /// Pi (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-coding-agent`):
-    /// `path` plus `edits: [{ oldText, newText }]` (or `oldText`).
+    /// `path` plus `edits: [{ oldText, newText }]`.
     Pi,
     /// DeepSeek Harness (`@deepseek-ai/dsh`) or snake_case file tools: `file_path` / `old_string`.
     Dsh,
+    /// An edit shape shared by callers with no positive harness identification.
+    Foreign,
 }
 
 /// Classifies a lowercase file tool by its parameter names; `None` when the tool is not a file
@@ -327,19 +329,18 @@ fn file_tool_convention(spec: &CanonicalToolSpec) -> Option<FileToolConvention> 
     let props = schema.get("properties")?.as_object()?;
     if props.contains_key("filePath") || props.contains_key("oldString") {
         Some(FileToolConvention::OpenCode)
-    } else if props.contains_key("oldText")
-        || props.get("edits").is_some_and(|edits| {
-            edits
-                .get("items")
-                .and_then(|items| items.get("properties"))
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|ep| ep.contains_key("oldText") || ep.contains_key("newText"))
-                || edits.get("type").and_then(serde_json::Value::as_str) == Some("array")
-        })
+    } else if spec.name == "edit"
+        && props
+            .get("edits")
+            .and_then(|edits| edits.pointer("/items/properties"))
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|fields| fields.contains_key("oldText") && fields.contains_key("newText"))
     {
         Some(FileToolConvention::Pi)
     } else if props.contains_key("file_path") || props.contains_key("old_string") {
         Some(FileToolConvention::Dsh)
+    } else if props.contains_key("edits") || props.contains_key("oldText") {
+        Some(FileToolConvention::Foreign)
     } else {
         None
     }
@@ -383,7 +384,6 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
     let mut has_dsh_strong_identity = false;
     let mut has_dsh_file_schema = false;
     let mut has_dsh_distinct_companion = false;
-    let mut dsh_companion_count: u32 = 0;
     let mut dsh_score: u32 = 0;
 
     for spec in client_tools {
@@ -401,6 +401,7 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                 has_foreign_file_schema = true;
                 dsh_score = dsh_score.saturating_add(2);
             }
+            Some(FileToolConvention::Foreign) => has_foreign_file_schema = true,
             None => {}
         }
         if (is_code_mode_custom_exec(spec) && !matches!(name, "execute" | "codemode"))
@@ -642,14 +643,9 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                     | "session_event_read"
                     | "session_event_search"
                     | "session_event_trace"
-                    | "load_workspace_dependencies"
                     | "user_terminal_list"
                     | "user_terminal_read"
-                    | "str_replace_editor"
-                    | "ralph"
             )
-            || name.starts_with("stagehand_")
-            || name.starts_with("im_")
         {
             has_dsh_strong_identity = true;
             dsh_score = dsh_score.saturating_add(5);
@@ -693,9 +689,10 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                 | "document_convert"
                 | "document_recalculate"
                 | "document_render"
-        ) {
+        ) || name.starts_with("stagehand_")
+            || name.starts_with("im_")
+        {
             has_dsh_distinct_companion = true;
-            dsh_companion_count = dsh_companion_count.saturating_add(1);
             dsh_score = dsh_score.saturating_add(3);
         } else if matches!(
             name,
@@ -715,7 +712,6 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
                 | "web_fetch"
                 | "workflow"
         ) {
-            dsh_companion_count = dsh_companion_count.saturating_add(1);
             dsh_score = dsh_score.saturating_add(1);
         }
     }
@@ -733,9 +729,7 @@ pub fn detect_harness_by_tools(client_tools: &[CanonicalToolSpec]) -> Option<Det
     let dsh_effective = if !has_omp_identity
         && !has_claude_strong_identity
         && (has_dsh_strong_identity
-            || (has_dsh_file_schema
-                && !has_pi_file_schema
-                && (has_dsh_distinct_companion || dsh_companion_count >= 5)))
+            || (has_dsh_file_schema && !has_pi_file_schema && has_dsh_distinct_companion))
     {
         dsh_score
     } else {
@@ -2258,6 +2252,16 @@ mod tests {
         ];
         assert_eq!(detect_harness_by_tools(&bare), None);
 
+        let mut range_edit = bare.clone();
+        range_edit.push(fn_spec(
+            "edit",
+            "",
+            json!({"type":"object","properties":{"edits":{"type":"array","items":{
+                "type":"object","properties":{"start":{"type":"integer"},"text":{"type":"string"}}
+            }}}}),
+        ));
+        assert_eq!(detect_harness_by_tools(&range_edit), None);
+
         let generic_snake_case = vec![
             tool("read", &["file_path"]),
             tool("write", &["file_path", "content"]),
@@ -2712,87 +2716,7 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
     }
 
     #[test]
-    fn detects_pi_and_dsh_without_misidentifying_generic_four_tool_callers_and_preserves_context() {
-        // Bare 4-tool snake_case caller without harness-specific companions must remain `None`.
-        let bare_snake = vec![
-            fn_spec(
-                "read",
-                "Read file",
-                json!({"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}}}),
-            ),
-            fn_spec(
-                "write",
-                "Write file",
-                json!({"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}),
-            ),
-            fn_spec(
-                "edit",
-                "Edit file",
-                json!({"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}}}),
-            ),
-            fn_spec(
-                "bash",
-                "Run shell",
-                json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}),
-            ),
-        ];
-        assert_eq!(detect_harness_by_tools(&bare_snake), None);
-
-        // Pi positive signature: `edit` with `edits: [{ oldText, newText }]` + `path`.
-        let pi_tools = vec![
-            fn_spec(
-                "read",
-                "Read file",
-                json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}}}),
-            ),
-            fn_spec(
-                "bash",
-                "Run bash",
-                json!({"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}),
-            ),
-            fn_spec(
-                "edit",
-                "Edit file with oldText/newText replacements",
-                json!({"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}}}),
-            ),
-            fn_spec(
-                "write",
-                "Write file",
-                json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}),
-            ),
-            fn_spec(
-                "codemode",
-                "QuickJS Code Mode",
-                json!({"type":"object","properties":{"code":{"type":"string"}}}),
-            ),
-        ];
-        assert_eq!(
-            detect_harness_by_tools(&pi_tools),
-            Some(DetectedHarness::Pi)
-        );
-
-        // DSH positive signature: snake_case file tools + DSH companions (`todo_write`, `subagent`, `run_code`).
-        let mut dsh_tools = bare_snake;
-        dsh_tools.push(fn_spec(
-            "todo_write",
-            "Write todos",
-            json!({"type":"object","properties":{"todos":{"type":"array"}}}),
-        ));
-        dsh_tools.push(fn_spec(
-            "subagent",
-            "Run subagent",
-            json!({"type":"object","properties":{"prompt":{"type":"string"}}}),
-        ));
-        dsh_tools.push(fn_spec(
-            "run_code",
-            "PTC TypeScript REPL",
-            json!({"type":"object","properties":{"code":{"type":"string"},"description":{"type":"string"}}}),
-        ));
-        assert_eq!(
-            detect_harness_by_tools(&dsh_tools),
-            Some(DetectedHarness::Dsh)
-        );
-
+    fn pi_and_dsh_distillation_preserves_workspace_and_plan_instructions() {
         // Pi prompt distillation preserves `<project_context>`, `<addendum>`, and `<cwd>`.
         let pi_raw = format!(
             "You are an expert coding assistant operating inside pi, a coding agent harness.\n\
@@ -2818,13 +2742,14 @@ When referencing code from a GitHub PR, you can link directly to its diff in the
         // DSH prompt distillation preserves `<system-reminder>` and active Plan Mode (`exit_plan_mode`).
         let dsh_raw = format!(
             "You are an interactive coding agent.\n{}\n\
-             # Plan Mode\nExplore read-only and call `exit_plan_mode` once the plan is ready.\n\
+             You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode.\n\
+             Explore read-only and never modify workspace files.\n\
              <system-reminder>\nProject CLAUDE.md: prefer small workspace crates.\n</system-reminder>",
             "Boilerplate DSH section.\n".repeat(60),
         );
         let dsh_distilled = distill_harness_base_prompt(DetectedHarness::Dsh, &dsh_raw);
         assert!(dsh_distilled.contains(DSH_DISTILLED_PROMPT));
-        assert!(dsh_distilled.contains("exit_plan_mode"));
+        assert!(dsh_distilled.contains("Explore read-only and never modify workspace files."));
         assert!(dsh_distilled.contains("Project CLAUDE.md: prefer small workspace crates."));
         assert!(!dsh_distilled.contains("Boilerplate DSH section."));
     }

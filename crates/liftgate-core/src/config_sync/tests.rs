@@ -1146,6 +1146,7 @@ fn pi_global_and_local_sync_respect_print_only_models_schema_and_ledger_uninstal
     )
     .unwrap();
     assert!(preview.contains("\"defaultProvider\": \"agy\""));
+    assert!(!preview.contains("secret-pi-token"));
     assert!(!state_paths.config_sync_ledger_file().exists());
     assert!(
         fs::read_to_string(&global_paths.config_path)
@@ -1208,11 +1209,10 @@ fn pi_global_and_local_sync_respect_print_only_models_schema_and_ledger_uninstal
     let local_paths = resolve_pi_paths(false, Some(&proj_dir)).unwrap();
     write_or_update_pi_config_with_state(Some(&state_paths), false, &local_paths, &params, false)
         .unwrap();
-    assert!(
-        fs::read_to_string(&local_paths.auxiliary_path)
-            .unwrap()
-            .starts_with(PI_MANAGED_EXTENSION_SENTINEL)
-    );
+    let extension = fs::read_to_string(&local_paths.auxiliary_path).unwrap();
+    assert!(extension.starts_with(PI_MANAGED_EXTENSION_SENTINEL));
+    assert!(extension.contains("$LIFTGATE_PI_API_KEY"));
+    assert!(!extension.contains("secret-pi-token"));
     assert!(uninstall_pi_config_with_state(Some(&state_paths), false, &local_paths).unwrap());
     assert!(!local_paths.config_path.exists());
     assert!(!local_paths.auxiliary_path.exists());
@@ -1233,7 +1233,7 @@ fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_
         credentials_path: Some(dsh_home.join(".credentials.yaml")),
     };
     let user_patch = "- id: custom-plugin\n  config:\n    foo: bar\n";
-    let user_creds = "version: 1\nrefs:\n  DEEPSEEK_API_KEY: \"sk-user-orig\"\n";
+    let user_creds = "version: 1\nrefs:\n  DEEPSEEK_API_KEY: \"sk-user-orig\"\n  LIFTGATE_API_KEY: \"old-gateway-key\"\n";
     fs::write(&global_paths.config_path, user_patch).unwrap();
     write_file_atomic(
         global_paths.credentials_path.as_deref().unwrap(),
@@ -1281,7 +1281,7 @@ fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_
     let synced_patch = fs::read_to_string(&global_paths.config_path).unwrap();
     assert!(synced_patch.contains("id: custom-plugin"));
     assert!(synced_patch.contains("id: llm-pi-ai-liftgate"));
-    assert!(synced_patch.contains("id: tool-registry-ptc"));
+    assert!(synced_patch.contains("id: tool-executor-ptc"));
     assert_eq!(
         inspect_dsh_default_model(&synced_patch).as_deref(),
         Some("agy/gemini-4-carbon-high")
@@ -1300,12 +1300,54 @@ fn dsh_global_and_local_sync_preserve_user_patches_enforce_0600_credentials_and_
         assert_eq!(mode, 0o600);
     }
 
+    let changed_credentials = synced_creds.replace("sk-user-orig", "sk-user-rotated")
+        + "records:\n  llm-pi-ai/example:\n    kind: api-key\n    key: independently-added\n";
+    write_file_atomic(creds_path, changed_credentials.as_bytes(), true).unwrap();
     assert!(uninstall_dsh_config_with_state(Some(&state_paths), &global_paths).unwrap());
     assert_eq!(
         fs::read_to_string(&global_paths.config_path).unwrap(),
         user_patch
     );
-    assert_eq!(fs::read_to_string(creds_path).unwrap(), user_creds);
+    assert_eq!(
+        fs::read_to_string(creds_path).unwrap(),
+        changed_credentials.replace("lg:dsh#secret", "old-gateway-key")
+    );
+
+    // A newly created credential file may gain unrelated refs while Liftgate is installed.
+    fs::remove_file(creds_path).unwrap();
+    write_or_update_dsh_config_with_state(
+        Some(&state_paths),
+        true,
+        &global_paths,
+        &params,
+        true,
+        false,
+    )
+    .unwrap();
+    let mut credentials = fs::read_to_string(creds_path).unwrap();
+    credentials.push_str("  DEEPSEEK_API_KEY: added-after-sync\n");
+    write_file_atomic(creds_path, credentials.as_bytes(), true).unwrap();
+    assert!(uninstall_dsh_config_with_state(Some(&state_paths), &global_paths).unwrap());
+    assert!(
+        fs::read_to_string(creds_path)
+            .unwrap()
+            .contains("DEEPSEEK_API_KEY: added-after-sync")
+    );
+
+    let local_paths = resolve_dsh_paths(false, Some(&tmp_root)).unwrap();
+    let patch = write_or_update_dsh_config_with_state(
+        Some(&state_paths),
+        false,
+        &local_paths,
+        &params,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(patch.contains("LIFTGATE_DSH_API_KEY"));
+    assert!(!patch.contains("lg:dsh#secret"));
+    assert!(uninstall_dsh_config_with_state(Some(&state_paths), &local_paths).unwrap());
+    assert!(!local_paths.config_path.exists());
 
     let _ = fs::remove_dir_all(&tmp_root);
 }

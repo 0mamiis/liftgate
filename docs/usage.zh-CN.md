@@ -407,7 +407,7 @@ providers:
 
 推荐使用 `lg pi`（`liftgate pi`，别名 `lg pi-agent`）零副作用启动：Liftgate 通过 `-e <provider.ts>` 注册内存密钥临时扩展（`LIFTGATE_PI_API_KEY`），自动指定 `--provider agy --model <model>`，并在未显式禁用或覆盖工具列表时注入 `--tools +codemode` 启用内置 QuickJS Code Mode。
 
-若需持久化配置，可执行 `lg config pi --global`（无损合并 `providers.agy` 到 `0600` 权限的 `~/.pi/agent/models.json` 并写入 `~/.pi/agent/settings.json`，自动识别 `PI_CODING_AGENT_DIR`），或在项目目录执行 `lg config pi`（生成 `.pi/settings.json` 与 `.pi/extensions/liftgate-agy-provider.ts`）。执行 `lg config pi --uninstall` 可基于台账精准还原原有配置。
+若需持久化配置，可执行 `lg config pi --global`（无损合并 `providers.agy` 到 `0600` 权限的 `~/.pi/agent/models.json` 并写入 `~/.pi/agent/settings.json`，自动识别 `PI_CODING_AGENT_DIR`），或在项目目录执行 `lg config pi`（生成 `.pi/settings.json` 与 `.pi/extensions/liftgate-agy-provider.ts`）。项目配置通过启动环境的 `LIFTGATE_PI_API_KEY` 读取网关密钥，无密钥网关使用 `local-agy`。在 Pi 中批准项目配置后即可使用。执行 `lg config pi --uninstall` 可还原原有配置，全局卸载时加 `--global`。
 
 - **QuickJS `codemode` 与首行 `// @options:` 保护**：`PiToolProfile` 将 `codemode` 固定在 Tier 0，注入 `btoa`/`atob` 垫片时严格保持首行 `// @options:` 位于第 1 行；保留 Pi `edit`（`edits: [{ oldText, newText }]`）不被 V4A 规则拦截，并将 `mcp__<server>__<tool>` 工具折叠进 `ns__*` 路由中心。
 
@@ -415,7 +415,7 @@ providers:
 
 推荐使用 `lg dsh`（`liftgate dsh`，别名 `lg deepseek-harness`）零副作用启动：Liftgate 按照 `@deepseek-ai/dsh` 的两阶段参数语法解析 `--profile`、`--from-default-profile` 与 `--patch`（未指定时默认使用 `web` Profile），并将临时 Cordis 补丁 `--patch <overlay.yml>`（内存凭据 `LIFTGATE_DSH_API_KEY`）严格置于子应用参数之前。
 
-若需持久化配置，可执行 `lg config dsh --global`（将带哨兵标记的 `llm-pi-ai-liftgate`、`agent-default-model` 与 PTC `run_code` 配置写入 `$DSH_HOME/cordis.patch.yml`，并以 `0600` 权限写入符合 `version: 1` + `refs` 规范的 `$DSH_HOME/.credentials.yaml`），或在项目目录执行 `lg config dsh`（生成 `.dsh/liftgate.patch.yml`）。执行 `lg config dsh --uninstall` 可无损移除托管块并恢复原有凭据。
+执行 `lg config dsh --global` 会将 Liftgate provider 加入 `$DSH_HOME/cordis.patch.yml`，并将对应凭据写入仅当前用户可读的 `$DSH_HOME/.credentials.yaml`。在项目目录执行 `lg config dsh` 会生成 `.dsh/liftgate.patch.yml`。运行 `dsh --profile web --patch .dsh/liftgate.patch.yml` 前，请在启动环境中将 `LIFTGATE_DSH_API_KEY` 设为网关密钥。无密钥网关使用 `local-agy`。用 `lg config dsh --uninstall` 卸载项目配置，全局卸载时加 `--global`。
 
 - **PTC TypeScript `run_code` 与 V4A `apply_patch` 自愈**：`DshToolProfile` 将 `run_code`（`{ code, description }`，`inspect(...values)`）固定在 Tier 0 且不改写 TypeScript 类型语法，对 `dsh` 的 `apply_patch`（`input` 字段）执行 0-RTT V4A 校验与尾行补全自愈，并将内置插件族（`terminal_*`、`schedule_*`、`team_task_*`、`stagehand_*`、`im_*`、`document_*`、`job_*`、`session_*`、`goals`）与 `mcp__*` 服务折叠进语义化 `ns__*` 中心。
 

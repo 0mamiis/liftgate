@@ -75,11 +75,21 @@ pub struct DshManagedRecord {
     #[serde(default)]
     pub patch_existed_before_sync: bool,
     #[serde(default)]
-    pub previous_patch_text: Option<String>,
-    #[serde(default)]
     pub credentials_existed_before_sync: bool,
-    #[serde(default)]
+    /// Kept for installs made before the ledger tracked just the managed reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_credentials_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<DshCredentialRecord>,
+}
+
+/// The single credential reference managed by a global DSH installation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DshCredentialRecord {
+    pub previous_value: Option<String>,
+    pub wrote_value: String,
+    pub refs_was_absent: bool,
+    pub previous_header_rhs: Option<String>,
 }
 
 /// Per-target installation record for Oh My Pi (`lg config omp`).

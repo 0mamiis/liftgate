@@ -39,6 +39,12 @@ pub enum HarnessError {
     )]
     ConfigRootNotObject { path: PathBuf },
 
+    #[error("`providers` in Pi models file `{}` must be a JSON object", path.display())]
+    PiProvidersNotObject { path: PathBuf },
+
+    #[error("cannot replace a user-owned extension at `{}`", path.display())]
+    PiExtensionOccupied { path: PathBuf },
+
     #[error("invalid JSON/JSONC in environment variable `{var}`")]
     InvalidEnvConfigJson {
         var: &'static str,

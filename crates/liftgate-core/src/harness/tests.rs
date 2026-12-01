@@ -475,7 +475,7 @@ async fn omp_direct_passthrough_subcommands_do_not_start_gateway()
 }
 
 #[test]
-fn merges_pi_config_files_preserving_existing_entries() {
+fn merges_omp_config_files_preserving_existing_entries() {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let overlay = Path::new("omp-overlay-test.yml");
     assert_eq!(

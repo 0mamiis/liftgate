@@ -586,6 +586,9 @@ pub enum CliError {
         target: AutoUpdateTarget,
         detail: String,
     },
+
+    #[error(transparent)]
+    HarnessConfig(HarnessError),
 }
 
 impl CliError {
@@ -604,6 +607,8 @@ impl From<HarnessError> for CliError {
             HarnessError::Json { path, source } => Self::StateJson { path, source },
             HarnessError::Utf8 { path, source } => Self::StateUtf8 { path, source },
             HarnessError::ConfigRootNotObject { path } => Self::ConfigRootNotObject { path },
+            HarnessError::PiProvidersNotObject { .. }
+            | HarnessError::PiExtensionOccupied { .. } => Self::HarnessConfig(err),
             HarnessError::InvalidEnvConfigJson { var, source } => {
                 Self::InvalidEnvConfigJson { var, source }
             }
