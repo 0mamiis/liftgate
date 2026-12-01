@@ -4,11 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-02
+
 ### Added
 
 - Launch Pi with `lg pi` and DeepSeek Harness with `lg dsh`. The launchers pass the selected gateway route, credentials and model catalog to the child session. The bundled DSH profiles support the PTC `run_code` executor.
 - Sync project or global configuration with `lg config pi` and `lg config dsh`. Project files reference keys in the launch environment. Global DSH uninstall restores the managed credential reference and preserves other current entries.
-- Pi and DSH appear in the dashboard, `lg doctor` and the opt-in idle update fleet. Their Code Mode tools, patch formats and prompt context are handled according to the harness's tool signatures.
+- Pi and DSH appear in the dashboard, `lg doctor` and the opt-in idle update fleet. Liftgate uses their tool signatures to identify the harness and preserve workspace and Plan Mode instructions.
+- Failed tool calls are grouped by diagnostic category in the Tool Calls dashboard. The bounded, owner-only ledger survives restarts and is available through `GET /api/telemetry/tool-failures` and `POST /api/telemetry/tool-failures/clear`. The ledger stores metadata and category counts. Existing captures remain available for tool arguments and output.
+
+### Fixed
+
+- Codex Desktop cross-thread delegations, automation heartbeats and other host outputs without a `call_id` reach the model as user messages. Delegations continue to reuse warm sessions.
+- V4A conversion avoids repeated anchors from unified diffs. Patch failure diagnostics summarize the caller's hunk and identify files affected by an atomic rollback.
+- Code Mode keeps declared `toolSummary` fields on nested tools and removes the MCP-only field where possible. Repair escapes shell-only expansions such as `${var:-default}` while preserving JavaScript interpolations.
 
 ## [0.3.7] - 2026-12-01
 

@@ -1027,18 +1027,24 @@ pub enum ToolCallStatus {
 }
 
 /// Coarse classification of a failed tool call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallErrorKind {
     /// The caller marked the result as an error.
     ToolError,
     /// A CodeMode script (`exec` / `execute` / `eval` / `REPL`) failed at runtime.
     ScriptException,
+    /// A CodeMode script returned `Script completed`, while its nested child script/command
+    /// emitted only a syntax error or unhandled traceback.
+    SubprocessError,
+    /// The caller's command or sandbox policy rejected the invocation (`Rejected(...)`).
+    SandboxRejected,
     /// Gateway preflight rejected the arguments (schema, V4A syntax, unknown action).
     PreflightRejected,
     /// The model invoked a tool that is not active for the turn.
     DisabledTool,
     #[serde(other)]
+    #[default]
     Unknown,
 }
 
@@ -1086,6 +1092,9 @@ pub struct ToolCallRecord {
     pub status: ToolCallStatus,
     #[serde(default)]
     pub error_kind: Option<ToolCallErrorKind>,
+    /// Normalized failure signature when the call did not end `ok`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_fingerprint: Option<String>,
     /// The gateway rewrote a malformed V4A patch before forwarding it.
     #[serde(default)]
     pub v4a_auto_repaired: bool,
@@ -1190,6 +1199,32 @@ pub struct ToolCallTelemetrySummary {
     pub total_recorded: u64,
     #[serde(default)]
     pub total_evicted: u64,
+    /// Number of failed tool-call records currently retained in `tool-failures.jsonl`.
+    #[serde(default)]
+    pub persisted_failures: usize,
+    /// Most frequent normalized failure signatures across retained ledger entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_failure_patterns: Vec<ToolFailurePattern>,
+}
+
+/// Aggregated recurring tool-call failure signature from `tool-failures.jsonl`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolFailurePattern {
+    /// Stable normalized key (`<tool>:<error_kind>:<signature>`).
+    pub fingerprint: String,
+    /// Client or wire tool name (`exec`, `apply_patch`, `exec_command`, ...).
+    pub tool_name: String,
+    #[serde(default)]
+    pub error_kind: ToolCallErrorKind,
+    /// Human-readable normalized failure signature with paths, ids, and line numbers masked.
+    pub signature: String,
+    /// Total occurrences retained in the ledger.
+    pub count: u64,
+    /// Unix timestamp (ms) of the most recent occurrence.
+    pub last_seen_unix_ms: u64,
+    /// `call_id` of the most recent occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_call_id: Option<String>,
 }
 
 /// Response served by `GET /api/telemetry/tool-calls[?since=<revision>]`.
@@ -1624,6 +1659,7 @@ mod tests {
                 code_language: Some("js".to_owned()),
                 status: ToolCallStatus::Ok,
                 error_kind: None,
+                error_fingerprint: None,
                 v4a_auto_repaired: false,
                 output_sanitized: false,
                 output_spilled: false,

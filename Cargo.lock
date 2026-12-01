@@ -756,7 +756,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "liftgate"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "clap",
  "clap_complete",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-harness",
  "liftgate-types",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-auto-update-tui"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "crossterm",
  "liftgate-auto-update",
@@ -803,11 +803,11 @@ dependencies = [
 
 [[package]]
 name = "liftgate-codemode-js"
-version = "0.3.7"
+version = "0.3.8"
 
 [[package]]
 name = "liftgate-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "clap",
  "clap_complete",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-harness"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "dunce",
  "liftgate-types",
@@ -844,14 +844,14 @@ dependencies = [
 
 [[package]]
 name = "liftgate-media-retention"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-types",
 ]
 
 [[package]]
 name = "liftgate-provider-http"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "liftgate-provider-stateful",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-quota"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-provider-stateful",
  "liftgate-types",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-registry"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-provider-stateful"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "libc",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-server"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "axum",
  "bytes",
@@ -919,6 +919,7 @@ dependencies = [
  "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
+ "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",
  "serde",
@@ -934,8 +935,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-tool-failures"
+version = "0.3.8"
+dependencies = [
+ "liftgate-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "liftgate-tool-virtualizer"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-types",
  "serde",
@@ -944,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "liftgate-types"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "liftgate-codemode-js",
  "serde",

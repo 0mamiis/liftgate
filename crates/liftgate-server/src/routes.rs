@@ -341,6 +341,14 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             get(handle_get_tool_call_detail::<B>),
         )
         .route(
+            "/api/telemetry/tool-failures",
+            get(handle_get_tool_failures::<B>),
+        )
+        .route(
+            "/api/telemetry/tool-failures/clear",
+            post(handle_clear_tool_failures::<B>),
+        )
+        .route(
             "/api/telemetry/sessions/{session_id}/tool-catalog",
             get(handle_get_session_tool_catalog::<B>),
         )
@@ -5417,6 +5425,49 @@ async fn handle_get_tool_calls<B: AcpBackend>(
         }
     };
     Json(state.telemetry.tool_calls(since)).into_response()
+}
+
+async fn handle_get_tool_failures<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !dashboard_origin_ok(&headers, state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    let limit = match query_param(&uri, "limit").map(str::parse::<usize>) {
+        None => 100usize,
+        Some(Ok(n)) => n.clamp(1, 500),
+        Some(Err(_)) => {
+            return telemetry_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "`limit` must be a positive integer".to_owned(),
+            );
+        }
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.telemetry.persisted_tool_failures(limit)),
+    )
+        .into_response()
+}
+
+async fn handle_clear_tool_failures<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !dashboard_origin_ok(&headers, state.config.api_key.is_some()) {
+        return forbidden_origin_response();
+    }
+    if let Err(err) = check_auth_with_query(&headers, &uri, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    Json(state.telemetry.clear_persisted_tool_failures()).into_response()
 }
 
 async fn handle_get_tool_call_detail<B: AcpBackend>(

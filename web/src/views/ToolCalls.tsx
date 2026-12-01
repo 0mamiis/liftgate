@@ -52,6 +52,7 @@ import {
   classifyTool,
   countBy,
   displayToolName,
+  errorKindLabel,
   filterToolCalls,
   isFailure,
   isFilterActive,
@@ -621,6 +622,37 @@ export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
         active={filter.harness}
         onToggle={(harness) => patchFilter({ harness: filter.harness === harness ? "all" : harness })}
       />
+
+      {summary && (summary.top_failure_patterns?.length ?? 0) > 0 && (
+        <Card
+          title={t.failurePatternsTitle}
+          sub={t.failurePatternsSub(formatNumber(summary.persisted_failures ?? 0))}
+        >
+          <RankedBars
+            rows={(summary.top_failure_patterns ?? []).slice(0, 6).map((pat) => ({
+              key: pat.fingerprint,
+              label: (
+                <span className="flex min-w-0 items-center gap-2">
+                  <ToolGlyph kind={classifyTool(pat.tool_name)} size="sm" failed />
+                  <span className="lg-num shrink-0 font-medium text-fg">{pat.tool_name}</span>
+                  <span className="shrink-0 text-[11.5px] text-fg-3">
+                    {errorKindLabel(pat.error_kind)}
+                  </span>
+                  <span className="lg-clip text-[12px] text-fg-2" title={pat.signature}>
+                    {pat.signature}
+                  </span>
+                </span>
+              ),
+              value: pat.count,
+              display: formatNumber(pat.count),
+              hint: pat.signature,
+              onClick: () => patchFilter({ query: pat.tool_name, errorsOnly: true }),
+            }))}
+            labelWidth={420}
+            color="var(--lg-err)"
+          />
+        </Card>
+      )}
 
       <Card
         title={t.skyline}

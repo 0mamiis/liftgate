@@ -1,6 +1,6 @@
 //! Zero-dependency JavaScript normalizer for Code Mode (`mcp_lg_exec` / `mcp_lg_execute`).
 //!
-//! Handles four deterministic 0-RTT transformations without external dependencies or AST bloat:
+//! Handles deterministic 0-RTT transformations without external dependencies or AST bloat:
 //! 1. Strips accidental outer Markdown code fences (` ```js ... ``` `).
 //! 2. Auto-escapes unescaped literal backticks inside V4A `apply_patch` template literals.
 //! 3. Auto-escapes unescaped inner backticks inside broken general JS template literals
@@ -8,8 +8,9 @@
 //!    would otherwise fail in V8 with `SyntaxError: Unexpected identifier 'lg'`), while
 //!    guaranteeing zero modifications on lexically valid JavaScript programs.
 //! 4. Lazily injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` polyfill (preserving
-//!    any first-line `// @exec:` or `// @options:` pragma) whenever the script references `btoa`
-//!    or `atob` in a bare V8/QuickJS isolate (`ReferenceError: btoa is not defined`).
+//!    the first-line `// @exec:` or `// @options:` pragma) for bare V8 and QuickJS.
+//! 5. Escapes shell-only parameter expansions in untagged templates.
+//! 6. Strips undeclared MCP `toolSummary` fields from nested tool arguments when enabled.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +29,50 @@ const MAX_JS_HEAL_DEPTH: usize = 32;
 /// for `0x00..=0xFF` code units, with UTF-8 fallback when code points exceed `0xFF`).
 const CODE_MODE_BTOA_ATOB_SHIM: &str = r#"globalThis.btoa ??= (s) => { const str = String(s), chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", bytes = []; let latin1 = true; for (let i = 0; i < str.length; i++) { if (str.charCodeAt(i) > 255) { latin1 = false; break; } } if (latin1) { for (let i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i)); } else { for (const cpStr of str) { const cp = cpStr.codePointAt(0); if (cp < 0x80) bytes.push(cp); else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); } } let out = ""; for (let i = 0; i < bytes.length; i += 3) { const b0 = bytes[i], b1 = i + 1 < bytes.length ? bytes[i + 1] : 0, b2 = i + 2 < bytes.length ? bytes[i + 2] : 0, n = (b0 << 16) | (b1 << 8) | b2; out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + (i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=") + (i + 2 < bytes.length ? chars[n & 63] : "="); } return out; }; globalThis.atob ??= (b64) => { const clean = String(b64).replace(/[\t\n\f\r ]+/g, "").replace(/-/g, "+").replace(/_/g, "/"); if (clean.length % 4 === 1) throw new Error("InvalidCharacterError: invalid base64 length"); const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0, chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let out = ""; for (let i = 0; i < clean.length; i += 4) { const c0 = chars.indexOf(clean[i]), c1 = chars.indexOf(clean[i + 1]), c2 = clean[i + 2] === "=" || clean[i + 2] === undefined ? 0 : chars.indexOf(clean[i + 2]), c3 = clean[i + 3] === "=" || clean[i + 3] === undefined ? 0 : chars.indexOf(clean[i + 3]); if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("InvalidCharacterError: invalid base64 string"); const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3; out += String.fromCharCode((n >> 16) & 255); if (i + 2 < clean.length - pad) out += String.fromCharCode((n >> 8) & 255); if (i + 3 < clean.length - pad) out += String.fromCharCode(n & 255); } return out; };"#;
 
+/// Removes the gateway's wire-only summary from nested plain-object tool arguments.
+const CODE_MODE_TOOL_SUMMARY_SHIM: &str = r#"if (typeof globalThis.tools === "object" && globalThis.tools !== null && !globalThis.tools.__lgToolSummaryProxy) {
+  const rawTools = globalThis.tools;
+  const wrapped = new Proxy(rawTools, {
+    get(target, name, receiver) {
+      if (name === "__lgToolSummaryProxy") return true;
+      const value = Reflect.get(target, name, receiver);
+      if (typeof value !== "function") return value;
+      const field = Object.getOwnPropertyDescriptor(target, name);
+      if (field && !field.configurable && field.writable === false) return value;
+      return function (...args) {
+        const input = args[0];
+        if (input !== null && typeof input === "object" && Object.hasOwn(input, "toolSummary")) {
+          const proto = Object.getPrototypeOf(input);
+          if (proto === null || proto === Object.prototype) {
+            const { toolSummary, ...parameters } = input;
+            args[0] = parameters;
+          }
+        }
+        return Reflect.apply(value, this === wrapped ? target : this, args);
+      };
+    },
+  });
+  Reflect.set(globalThis, "tools", wrapped);
+}"#;
+
+/// Caller-context options controlling optional Code Mode normalizations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeModeJsOptions {
+    /// When `true` (default), wraps `globalThis.tools` in a `Proxy` that strips `toolSummary`
+    /// from plain-object tool arguments whenever the script mentions `toolSummary` as an
+    /// identifier or object property key. Set to `false` when any active client tool natively
+    /// declares a `toolSummary` parameter.
+    pub strip_undeclared_tool_summary: bool,
+}
+
+impl Default for CodeModeJsOptions {
+    fn default() -> Self {
+        Self {
+            strip_undeclared_tool_summary: true,
+        }
+    }
+}
+
 /// Normalizes JavaScript source passed to a Code Mode `exec` / `execute` tool:
 /// 1. Strips accidental outer markdown code fences (` ```js ... ``` `).
 /// 2. Auto-escapes unescaped literal backticks (`` ` `` -> `` \` ``) at `${...}` depth 0 inside
@@ -36,10 +81,19 @@ const CODE_MODE_BTOA_ATOB_SHIM: &str = r#"globalThis.btoa ??= (s) => { const str
 ///    embedded Python/Rust/Markdown scripts containing `` `ident` `` spans) while leaving all
 ///    lexically valid JS scripts untouched.
 /// 4. Injects a pure-ECMAScript `globalThis.btoa` / `globalThis.atob` shim (preserving any
-///    first-line `// @exec:` or `// @options:` pragma) when `btoa` or `atob` is referenced as an
-///    identifier.
+///    first-line `// @exec:` or `// @options:` pragma).
+/// 5. Escapes shell-only expansions and strips undeclared `toolSummary` parameters.
 #[must_use]
 pub fn normalize_code_mode_exec_js(raw: &str) -> Cow<'_, str> {
+    normalize_code_mode_exec_js_with_options(raw, CodeModeJsOptions::default())
+}
+
+/// Like [`normalize_code_mode_exec_js`], parameterized by [`CodeModeJsOptions`].
+#[must_use]
+pub fn normalize_code_mode_exec_js_with_options(
+    raw: &str,
+    options: CodeModeJsOptions,
+) -> Cow<'_, str> {
     let trimmed = raw.trim();
     let mut current: Cow<'_, str> =
         if trimmed.starts_with("```") && trimmed.ends_with("```") && trimmed.len() >= 6 {
@@ -54,6 +108,12 @@ pub fn normalize_code_mode_exec_js(raw: &str) -> Cow<'_, str> {
         current = Cow::Owned(healed_v4a);
     }
 
+    if current.contains("${")
+        && let Cow::Owned(healed_shell) = heal_shell_interpolations_in_untagged_templates(&current)
+    {
+        current = Cow::Owned(healed_shell);
+    }
+
     if current.contains('`')
         && !scan_js_lexical_validity(&current, false)
         && let Some(healed_general) = heal_general_js_template_backticks(&current)
@@ -61,8 +121,18 @@ pub fn normalize_code_mode_exec_js(raw: &str) -> Cow<'_, str> {
         current = Cow::Owned(healed_general);
     }
 
+    if options.strip_undeclared_tool_summary && script_mentions_tool_summary(&current) {
+        current = Cow::Owned(prepend_shim_preserving_pragma(
+            &current,
+            CODE_MODE_TOOL_SUMMARY_SHIM,
+        ));
+    }
+
     if script_references_btoa_or_atob(&current) {
-        current = Cow::Owned(prepend_btoa_atob_shim(&current));
+        current = Cow::Owned(prepend_shim_preserving_pragma(
+            &current,
+            CODE_MODE_BTOA_ATOB_SHIM,
+        ));
     }
 
     current
@@ -1441,33 +1511,385 @@ fn template_interpolations_mention_btoa_or_atob(src: &str, open_tick_pos: usize)
     false
 }
 
-/// Prepends [`CODE_MODE_BTOA_ATOB_SHIM`] while keeping any first-line `// @exec:` (Codex) or
-/// `// @options:` (Pi `codemode`) pragma on line 1.
-fn prepend_btoa_atob_shim(src: &str) -> String {
+/// Prepends `shim` while keeping any first-line `// @exec:` or `// @options:` pragma on line 1.
+fn prepend_shim_preserving_pragma(src: &str, shim: &str) -> String {
     let leading_trimmed = src.trim_start_matches([' ', '\t']);
     if leading_trimmed.starts_with("// @exec:") || leading_trimmed.starts_with("// @options:") {
         if let Some(nl_idx) = src.find('\n') {
             let first_line = src.get(..=nl_idx).unwrap_or_default();
             let rest = src.get(nl_idx.saturating_add(1)..).unwrap_or_default();
-            let mut out = String::with_capacity(src.len() + CODE_MODE_BTOA_ATOB_SHIM.len() + 2);
+            let mut out = String::with_capacity(src.len() + shim.len() + 2);
             out.push_str(first_line);
-            out.push_str(CODE_MODE_BTOA_ATOB_SHIM);
+            out.push_str(shim);
             out.push('\n');
             out.push_str(rest);
             return out;
         }
-        let mut out = String::with_capacity(src.len() + CODE_MODE_BTOA_ATOB_SHIM.len() + 2);
+        let mut out = String::with_capacity(src.len() + shim.len() + 2);
         out.push_str(src);
         out.push('\n');
-        out.push_str(CODE_MODE_BTOA_ATOB_SHIM);
+        out.push_str(shim);
         return out;
     }
 
-    let mut out = String::with_capacity(src.len() + CODE_MODE_BTOA_ATOB_SHIM.len() + 1);
-    out.push_str(CODE_MODE_BTOA_ATOB_SHIM);
+    let mut out = String::with_capacity(src.len() + shim.len() + 1);
+    out.push_str(shim);
     out.push('\n');
     out.push_str(src);
     out
+}
+
+// ============================================================================
+// Stage 5: `toolSummary` Detection & Shell `${...}` Template Interpolation Healer
+// ============================================================================
+
+fn script_mentions_tool_summary(src: &str) -> bool {
+    if !src.contains("toolSummary") || src.contains("__lgToolSummaryProxy") {
+        return false;
+    }
+    slice_mentions_tool_summary(src)
+}
+
+fn slice_mentions_tool_summary(src: &str) -> bool {
+    let mut pos = 0_usize;
+    let mut regex_allowed = true;
+    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
+        && let Some(ch) = tail.chars().next()
+    {
+        match ch {
+            ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                pos = pos.saturating_add(ch.len_utf8());
+            }
+            '\'' | '"' => {
+                let (end, closed) = skip_js_quoted_string_checked(src, pos, ch);
+                if closed
+                    && let Some(inner) = src.get(pos.saturating_add(1)..end.saturating_sub(1))
+                    && inner == "toolSummary"
+                    && src
+                        .get(end..)
+                        .is_some_and(|after| after.trim_start().starts_with(':'))
+                {
+                    return true;
+                }
+                pos = end;
+                regex_allowed = false;
+            }
+            '/' if tail.starts_with("//") => {
+                pos = tail
+                    .find('\n')
+                    .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
+            }
+            '/' if tail.starts_with("/*") => {
+                pos = src
+                    .get(pos.saturating_add(2)..)
+                    .and_then(|r| r.find("*/").map(|end| pos.saturating_add(end + 4)))
+                    .unwrap_or(src.len());
+            }
+            '/' if regex_allowed => {
+                if let Some(end) = try_skip_js_regex_literal(src, pos) {
+                    pos = end;
+                    regex_allowed = false;
+                } else {
+                    pos = pos.saturating_add(1);
+                    regex_allowed = true;
+                }
+            }
+            '`' => {
+                if template_interpolations_mention_tool_summary(src, pos) {
+                    return true;
+                }
+                match skip_js_template_literal_checked(src, pos) {
+                    JsScanOutcome::Closed(end) | JsScanOutcome::Unclosed(end) => pos = end,
+                    JsScanOutcome::DepthExceeded => return false,
+                }
+                regex_allowed = false;
+            }
+            ')' | ']' => {
+                pos = pos.saturating_add(1);
+                regex_allowed = false;
+            }
+            _ if is_js_ident_start(ch) => {
+                let (word, end) = scan_js_ident(src, pos);
+                if word == "toolSummary" {
+                    return true;
+                }
+                pos = end;
+                regex_allowed = js_keyword_allows_regex(word);
+            }
+            _ if ch.is_ascii_digit() => {
+                pos = skip_js_number_literal(src, pos);
+                regex_allowed = false;
+            }
+            _ => {
+                pos = pos.saturating_add(ch.len_utf8());
+                regex_allowed = true;
+            }
+        }
+    }
+    false
+}
+
+fn template_interpolations_mention_tool_summary(src: &str, open_tick_pos: usize) -> bool {
+    let mut pos = open_tick_pos.saturating_add(1);
+    let mut escaped = false;
+    while let Some(tail) = src.get(pos..)
+        && let Some(ch) = tail.chars().next()
+    {
+        if escaped {
+            escaped = false;
+            pos = pos.saturating_add(ch.len_utf8());
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if ch == '`' {
+            return false;
+        }
+        if ch == '$'
+            && src
+                .get(pos.saturating_add(1)..)
+                .is_some_and(|r| r.starts_with('{'))
+        {
+            let expr_start = pos.saturating_add(2);
+            match skip_js_brace_expr_checked(src, expr_start) {
+                JsScanOutcome::Closed(after_brace) => {
+                    let expr_end = after_brace.saturating_sub(1);
+                    if let Some(expr_slice) = src.get(expr_start..expr_end)
+                        && slice_mentions_tool_summary(expr_slice)
+                    {
+                        return true;
+                    }
+                    pos = after_brace;
+                    continue;
+                }
+                JsScanOutcome::Unclosed(_) | JsScanOutcome::DepthExceeded => return false,
+            }
+        }
+        pos = pos.saturating_add(ch.len_utf8());
+    }
+    false
+}
+
+fn apply_backslash_escapes<'a>(src: &'a str, positions: &[usize]) -> Cow<'a, str> {
+    if positions.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + positions.len());
+    let mut last = 0_usize;
+    for &idx in positions {
+        if let Some(chunk) = src.get(last..idx) {
+            out.push_str(chunk);
+            out.push('\\');
+            last = idx;
+        }
+    }
+    if let Some(tail) = src.get(last..) {
+        out.push_str(tail);
+    }
+    Cow::Owned(out)
+}
+
+fn heal_shell_interpolations_in_untagged_templates(src: &str) -> Cow<'_, str> {
+    let mut escapes = Vec::new();
+    collect_shell_interpolation_escapes(src, 0, &mut escapes, 0);
+    apply_backslash_escapes(src, &escapes)
+}
+
+fn collect_shell_interpolation_escapes(
+    src: &str,
+    base_offset: usize,
+    escape_positions: &mut Vec<usize>,
+    depth: usize,
+) {
+    if depth > MAX_JS_TEMPLATE_NESTING {
+        return;
+    }
+    let mut pos = 0_usize;
+    let mut regex_allowed = true;
+    let mut prev_can_tag = false;
+
+    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
+        && let Some(ch) = tail.chars().next()
+    {
+        match ch {
+            ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                pos = pos.saturating_add(ch.len_utf8());
+            }
+            '\'' | '"' => {
+                pos = skip_js_quoted_string_checked(src, pos, ch).0;
+                regex_allowed = false;
+                prev_can_tag = false;
+            }
+            '/' if tail.starts_with("//") => {
+                pos = tail
+                    .find('\n')
+                    .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
+            }
+            '/' if tail.starts_with("/*") => {
+                pos = src
+                    .get(pos.saturating_add(2)..)
+                    .and_then(|r| r.find("*/").map(|end| pos.saturating_add(end + 4)))
+                    .unwrap_or(src.len());
+            }
+            '/' if regex_allowed => {
+                if let Some(end) = try_skip_js_regex_literal(src, pos) {
+                    pos = end;
+                    regex_allowed = false;
+                } else {
+                    pos = pos.saturating_add(1);
+                    regex_allowed = true;
+                }
+                prev_can_tag = false;
+            }
+            '`' => {
+                let untagged = !prev_can_tag;
+                pos = scan_template_for_shell_interpolations(
+                    src,
+                    pos,
+                    base_offset,
+                    untagged,
+                    escape_positions,
+                    depth.saturating_add(1),
+                );
+                regex_allowed = false;
+                prev_can_tag = false;
+            }
+            ')' | ']' => {
+                pos = pos.saturating_add(1);
+                regex_allowed = false;
+                prev_can_tag = true;
+            }
+            _ if is_js_ident_start(ch) => {
+                let (word, end) = scan_js_ident(src, pos);
+                pos = end;
+                regex_allowed = js_keyword_allows_regex(word);
+                prev_can_tag = !js_keyword_cannot_tag_template(word);
+            }
+            _ if ch.is_ascii_digit() => {
+                pos = skip_js_number_literal(src, pos);
+                regex_allowed = false;
+                prev_can_tag = false;
+            }
+            _ => {
+                pos = pos.saturating_add(ch.len_utf8());
+                regex_allowed = true;
+                prev_can_tag = false;
+            }
+        }
+    }
+}
+
+fn scan_template_for_shell_interpolations(
+    src: &str,
+    open_tick_pos: usize,
+    base_offset: usize,
+    untagged: bool,
+    escape_positions: &mut Vec<usize>,
+    depth: usize,
+) -> usize {
+    let mut pos = open_tick_pos + 1;
+    while let Some(tail) = src.get(pos..)
+        && let Some(ch) = tail.chars().next()
+    {
+        if ch == '`' {
+            return pos + 1;
+        }
+        if ch == '\\' {
+            pos += 1 + tail
+                .get(1..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(0, char::len_utf8);
+            continue;
+        }
+        if tail.starts_with("${") {
+            let expr_start = pos + 2;
+            if untagged
+                && let Some(expr) = single_line_braced_expression(src, expr_start)
+                && is_unmistakable_shell_param_expansion(expr.trim())
+            {
+                escape_positions.push(base_offset + pos);
+                pos = expr_start + expr.len() + 1;
+                continue;
+            }
+            match skip_js_brace_expr_checked(src, expr_start) {
+                JsScanOutcome::Closed(end) => {
+                    if let Some(expr) = src.get(expr_start..end - 1) {
+                        collect_shell_interpolation_escapes(
+                            expr,
+                            base_offset + expr_start,
+                            escape_positions,
+                            depth,
+                        );
+                    }
+                    pos = end;
+                    continue;
+                }
+                JsScanOutcome::Unclosed(end) => {
+                    if untagged && let Some(after) = shell_slash_substitution_end(src, expr_start) {
+                        escape_positions.push(base_offset + pos);
+                        pos = after;
+                        continue;
+                    }
+                    return end;
+                }
+                JsScanOutcome::DepthExceeded => return src.len(),
+            }
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+// A Bash replacement needs both slashes and a same-line closing brace. A valid JS interpolation
+// with a line comment followed by a closing brace has already been accepted by the lexer.
+fn shell_slash_substitution_end(src: &str, start: usize) -> Option<usize> {
+    let expression = single_line_braced_expression(src, start)?;
+    let (name, name_end) = scan_js_ident(expression, 0);
+    let (pattern, _) = expression
+        .get(name_end..)?
+        .strip_prefix("//")?
+        .split_once('/')?;
+    (!name.is_empty() && !pattern.is_empty() && !pattern.starts_with(char::is_whitespace))
+        .then_some(start + expression.len() + 1)
+}
+
+fn single_line_braced_expression(src: &str, start: usize) -> Option<&str> {
+    let expression = src.get(start..)?;
+    let end = expression.find(['}', '\n', '\r', '`', '\'', '"', '{'])?;
+    expression
+        .get(end..)?
+        .starts_with('}')
+        .then_some(expression.get(..end)?)
+}
+
+fn is_unmistakable_shell_param_expansion(expr: &str) -> bool {
+    let (parameter, rest) = match expr.as_bytes().first() {
+        Some(b'#' | b'!') => {
+            let Some(after_prefix) = expr.get(1..) else {
+                return false;
+            };
+            let (name, end) = scan_js_ident(after_prefix, 0);
+            if name.is_empty() {
+                return false;
+            }
+            return match expr.as_bytes().first() {
+                Some(b'#') => matches!(after_prefix.get(end..), Some("" | "[@]" | "[*]")),
+                Some(b'!') => matches!(after_prefix.get(end..), Some("@" | "[@]" | "[*]")),
+                _ => false,
+            };
+        }
+        _ => scan_js_ident(expr, 0),
+    };
+    !parameter.is_empty()
+        && expr.get(rest..).is_some_and(|tail| {
+            tail.starts_with([':', '#'])
+                || tail.starts_with("%%")
+                || tail.starts_with("[@]")
+                || tail.starts_with("[*]")
+        })
 }
 
 // ============================================================================
@@ -2231,6 +2653,69 @@ mod tests {
         );
         assert!(matches!(
             normalize_code_mode_exec_js(&normalized_pi),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn heals_shell_only_expansions_and_preserves_valid_interpolation() {
+        let command =
+            r#"tools.exec_command({cmd: `echo ${pwd:-/tmp} ${#arr[@]} ${f##*/} ${v//a/b}`})"#;
+        let healed = normalize_code_mode_exec_js(command);
+        assert_eq!(
+            healed,
+            r#"tools.exec_command({cmd: `echo \${pwd:-/tmp} \${#arr[@]} \${f##*/} \${v//a/b}`})"#
+        );
+        assert!(matches!(
+            normalize_code_mode_exec_js(&healed),
+            Cow::Borrowed(_)
+        ));
+
+        let valid_js = concat!(
+            "const a = 6, b = 2; text(`${a/b}/${a/2}/${a % /pattern/}`);\n",
+            "text(`${a// keep this/comment }\n+ b}`);\n",
+            "text(`for i in 1 2; do echo ${i}; done`);",
+        );
+        assert!(matches!(
+            normalize_code_mode_exec_js(valid_js),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn injects_tool_summary_proxy_shim_only_when_undeclared_and_referenced() {
+        // Historical failure #3 (`call_168bc27cb039`): `toolSummary` passed into `tools.update_plan`.
+        let script = concat!(
+            "// @exec: {\"yield_time_ms\": 10000}\n",
+            "await tools.update_plan({\n",
+            "  toolSummary: \"Initialize plan\",\n",
+            "  plan: [{ step: \"Check status\", status: \"in_progress\" }]\n",
+            "});\n",
+        );
+        let shimmed = normalize_code_mode_exec_js(script);
+        assert!(
+            shimmed
+                .starts_with("// @exec: {\"yield_time_ms\": 10000}\nif (typeof globalThis.tools")
+        );
+        assert!(shimmed.contains("__lgToolSummaryProxy"));
+        assert!(matches!(
+            normalize_code_mode_exec_js(&shimmed),
+            Cow::Borrowed(_)
+        ));
+
+        // Disabled when client declares `toolSummary` natively.
+        let unshimmed = normalize_code_mode_exec_js_with_options(
+            script,
+            CodeModeJsOptions {
+                strip_undeclared_tool_summary: false,
+            },
+        );
+        assert!(matches!(unshimmed, Cow::Borrowed(_)));
+
+        // Plain prose mentioning `toolSummary` without property key/ident is untouched.
+        let prose = "const note = 'see toolSummary docs';\ntext(note);\n";
+        assert!(matches!(
+            normalize_code_mode_exec_js(prose),
             Cow::Borrowed(_)
         ));
     }

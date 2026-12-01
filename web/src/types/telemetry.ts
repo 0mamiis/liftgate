@@ -628,6 +628,8 @@ export type ToolCallStatus =
 export type ToolCallErrorKind =
   | "tool_error"
   | "script_exception"
+  | "subprocess_error"
+  | "sandbox_rejected"
   | "preflight_rejected"
   | "disabled_tool"
   | "unknown";
@@ -659,6 +661,7 @@ export interface ToolCallRecord {
   code_language?: string | null;
   status: ToolCallStatus;
   error_kind?: ToolCallErrorKind | null;
+  error_fingerprint?: string | null;
   v4a_auto_repaired?: boolean;
   output_sanitized?: boolean;
   output_spilled?: boolean;
@@ -712,6 +715,18 @@ export interface ToolCallTelemetrySummary {
   stored_bytes: number;
   total_recorded: number;
   total_evicted: number;
+  persisted_failures?: number;
+  top_failure_patterns?: ToolFailurePattern[];
+}
+
+export interface ToolFailurePattern {
+  fingerprint: string;
+  tool_name: string;
+  error_kind: ToolCallErrorKind;
+  signature: string;
+  count: number;
+  last_seen_unix_ms: number;
+  sample_call_id?: string | null;
 }
 
 export interface ToolCallsResponse {

@@ -1,0 +1,18 @@
+[package]
+name = "liftgate-tool-failures"
+description = "Client tool failure classification, privacy-safe error fingerprinting, and bounded durable JSONL failure ledger for Liftgate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

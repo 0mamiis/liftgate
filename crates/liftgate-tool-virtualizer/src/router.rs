@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use liftgate_types::{
     canonical::{CanonicalToolKind, CanonicalToolSpec},
-    parser::{ApplyPatchPreflightError, normalize_code_mode_exec_js},
+    parser::{
+        ApplyPatchPreflightError, CodeModeJsOptions, normalize_code_mode_exec_js_with_options,
+    },
     session_key::{is_code_mode_custom_exec, is_code_mode_orchestrator_tool},
     telemetry::{CatalogToolEntry, CatalogToolTier, CatalogWireRole, CatalogWireTool},
 };
@@ -17,10 +19,10 @@ use crate::{
     planner::McpSessionCatalog,
     profile::{HarnessToolProfile, ToolPlacement, V4aPatchContract},
     schema::{
-        McpBridgedTool, code_mode_exec_input_schema, coerce_stringified_container_fields,
-        estimate_wire_tool_bytes, extract_custom_tool_input, extract_schema_metadata,
-        normalize_apply_patch_text, normalize_mcp_object_schema, truncate_utf8_prefix,
-        validate_apply_patch_preflight,
+        McpBridgedTool, code_mode_exec_input_schema, code_mode_js_options_for_tools,
+        coerce_stringified_container_fields, estimate_wire_tool_bytes, extract_custom_tool_input,
+        extract_schema_metadata, normalize_apply_patch_text, normalize_mcp_object_schema,
+        truncate_utf8_prefix, validate_apply_patch_preflight,
     },
 };
 
@@ -498,6 +500,14 @@ impl McpRoutingTable {
         self.code_mode_enhancements = enabled;
     }
 
+    fn code_mode_js_options(
+        &self,
+        active_tools: &[CanonicalToolSpec],
+    ) -> Option<CodeModeJsOptions> {
+        self.code_mode_enhancements
+            .then(|| code_mode_js_options_for_tools(active_tools))
+    }
+
     /// Active [`HarnessToolProfile::ID`] (`"codex"`, `"claude-code"`, `"generic"`, etc.).
     #[must_use]
     pub const fn profile_id(&self) -> &'static str {
@@ -788,6 +798,7 @@ impl McpRoutingTable {
             else {
                 return disabled_tool_decision(&bridged.client_name);
             };
+            let code_mode_js = self.code_mode_js_options(active_tools);
             let live_bridged = refresh_bridged_tool_if_changed(bridged, active_spec);
             if live_bridged.is_custom {
                 return resolve_custom_tool_call(
@@ -795,7 +806,7 @@ impl McpRoutingTable {
                     arguments,
                     live_bridged.unwrap_custom_key,
                     live_bridged.v4a_patch,
-                    self.code_mode_enhancements,
+                    code_mode_js,
                 );
             }
             let (serialized, patch_repaired) = match format_direct_tool_arguments(
@@ -803,7 +814,7 @@ impl McpRoutingTable {
                 &live_bridged,
                 active_spec,
                 self.budget.max_single_schema_in_search_bytes,
-                self.code_mode_enhancements,
+                code_mode_js,
             ) {
                 Ok(formatted) => formatted,
                 Err(preflight_msg) => return preflight_error_decision(preflight_msg),
@@ -836,7 +847,7 @@ impl McpRoutingTable {
                 None,
                 true,
                 self.budget.max_single_schema_in_search_bytes,
-                self.code_mode_enhancements,
+                self.code_mode_js_options(active_tools),
             );
         }
 
@@ -912,7 +923,7 @@ impl McpRoutingTable {
             outer_summary,
             true,
             self.budget.max_single_schema_in_search_bytes,
-            self.code_mode_enhancements,
+            self.code_mode_js_options(active_tools),
         )
     }
 
@@ -988,7 +999,7 @@ impl McpRoutingTable {
             outer_summary,
             true,
             self.budget.max_single_schema_in_search_bytes,
-            self.code_mode_enhancements,
+            self.code_mode_js_options(active_tools),
         )
     }
 
@@ -1209,7 +1220,7 @@ fn resolve_custom_tool_call(
     raw_args: &Value,
     unwrap_custom_key: Option<&'static str>,
     v4a_patch: Option<V4aPatchContract>,
-    code_mode_enhancements: bool,
+    code_mode_js: Option<CodeModeJsOptions>,
 ) -> VirtualizedCallDecision {
     let extracted = extract_custom_tool_input(raw_args, unwrap_custom_key);
     if matches!(v4a_patch, Some(V4aPatchContract::CustomFreeform)) {
@@ -1224,8 +1235,10 @@ fn resolve_custom_tool_call(
             is_custom: true,
         };
     }
-    if code_mode_enhancements && unwrap_custom_key == Some("code") {
-        let normalized = normalize_code_mode_exec_js(&extracted);
+    if let Some(js_opts) = code_mode_js
+        && unwrap_custom_key == Some("code")
+    {
+        let normalized = normalize_code_mode_exec_js_with_options(&extracted, js_opts);
         let repaired = normalized.as_ref() != extracted && extracted.contains("*** Begin Patch");
         return VirtualizedCallDecision::ForwardToClient {
             client_name: client_name.to_owned(),
@@ -1386,7 +1399,7 @@ fn format_direct_tool_arguments(
     bridged: &McpBridgedTool,
     active_spec: &CanonicalToolSpec,
     max_schema_bytes: usize,
-    code_mode_enhancements: bool,
+    code_mode_js: Option<CodeModeJsOptions>,
 ) -> Result<(String, bool), String> {
     if bridged.is_custom {
         return Ok((
@@ -1407,13 +1420,13 @@ fn format_direct_tool_arguments(
         if let Some(ref params_json) = bridged.parameters_json {
             let _ = coerce_stringified_container_fields(map, params_json);
         }
-        if code_mode_enhancements
+        if let Some(js_opts) = code_mode_js
             && (liftgate_types::session_key::is_codex_exec_orchestrator_tool(active_spec)
                 || liftgate_types::session_key::is_opencode_execute_orchestrator_tool(active_spec)
                 || liftgate_types::session_key::is_pi_codemode_orchestrator_tool(active_spec))
             && let Some(Value::String(raw_code)) = map.get_mut("code")
         {
-            let normalized = normalize_code_mode_exec_js(raw_code);
+            let normalized = normalize_code_mode_exec_js_with_options(raw_code, js_opts);
             if let std::borrow::Cow::Owned(healed_code) = normalized {
                 if raw_code.contains("*** Begin Patch") {
                     patch_repaired = true;
@@ -1502,7 +1515,7 @@ fn finalize_indexed_tool_call(
     outer_summary_fallback: Option<&str>,
     enforce_required_preflight: bool,
     max_schema_bytes: usize,
-    code_mode_enhancements: bool,
+    code_mode_js: Option<CodeModeJsOptions>,
 ) -> VirtualizedCallDecision {
     if indexed.is_custom {
         return resolve_custom_tool_call(
@@ -1510,7 +1523,7 @@ fn finalize_indexed_tool_call(
             inner_args,
             indexed.unwrap_custom_key,
             indexed.v4a_patch,
-            code_mode_enhancements,
+            code_mode_js,
         );
     }
 

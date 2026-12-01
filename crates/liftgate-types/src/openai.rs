@@ -524,10 +524,26 @@ pub fn normalize_responses_request_with_options(
                     | "mcp_tool_call_output"
                     | "local_shell_call_output"
                     | "apply_patch_call_output" => {
-                        if let Some(call_id) = &item.call_id {
+                        if let Some(call_id) =
+                            item.call_id.as_deref().filter(|s| !s.trim().is_empty())
+                        {
                             has_conversational_input = true;
                             for part in convert_tool_output_parts(call_id, item.output.as_ref())? {
                                 push_part(&mut messages, CanonicalRole::User, part);
+                            }
+                        } else {
+                            let parts = convert_unsolicited_tool_output_parts(
+                                item.namespace.as_deref(),
+                                item.name.as_deref(),
+                                item.output.as_ref(),
+                                strip_billing,
+                            )?;
+                            if !parts.is_empty() {
+                                has_conversational_input = true;
+                                messages.push(CanonicalMessage {
+                                    role: CanonicalRole::User,
+                                    parts,
+                                });
                             }
                         }
                     }
@@ -1167,17 +1183,72 @@ fn convert_tool_output_parts(
     call_id: &str,
     output: Option<&Value>,
 ) -> Result<Vec<CanonicalPart>, ProtocolError> {
+    let (summary_text, image_parts) = extract_tool_output_payload(output)?;
+    let mut out = Vec::with_capacity(1 + image_parts.len());
+    out.push(CanonicalPart::ToolResult {
+        call_id: call_id.to_owned(),
+        output: summary_text,
+        is_error: false,
+    });
+    out.extend(image_parts);
+    Ok(out)
+}
+
+/// Converts host-pushed tool outputs that carry no `call_id` (such as Codex Desktop's
+/// `codex_app.create_thread` / `codex_app.send_message_to_thread` `<codex_delegation>` blocks,
+/// `codex_app.automation_update` `<heartbeat>` prompts, and `agent.*` UI state snapshots) into
+/// standalone `User` message parts so every downstream provider receives the delegated prompt
+/// without seeing an orphan tool result that lacks a preceding assistant tool call.
+fn convert_unsolicited_tool_output_parts(
+    namespace: Option<&str>,
+    name: Option<&str>,
+    output: Option<&Value>,
+    strip_billing: bool,
+) -> Result<Vec<CanonicalPart>, ProtocolError> {
+    let (raw_text, image_parts) = extract_tool_output_payload(output)?;
+    let cleaned = if strip_billing {
+        strip_billing_noise(&raw_text)
+    } else {
+        raw_text
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() && image_parts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut parts = Vec::with_capacity(usize::from(!trimmed.is_empty()) + image_parts.len());
+    if !trimmed.is_empty() {
+        let formatted = if !starts_with_xml_element(trimmed)
+            && let Some(tool_name) = name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let qualified = qualify_namespaced_tool_name(namespace, tool_name)
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
+            format!("<host_tool_output name=\"{qualified}\">\n{trimmed}\n</host_tool_output>")
+        } else {
+            trimmed.to_owned()
+        };
+        parts.push(CanonicalPart::Text(formatted));
+    }
+    parts.extend(image_parts);
+    Ok(parts)
+}
+
+fn starts_with_xml_element(trimmed: &str) -> bool {
+    trimmed.starts_with('<')
+        && trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn extract_tool_output_payload(
+    output: Option<&Value>,
+) -> Result<(String, Vec<CanonicalPart>), ProtocolError> {
     match output {
-        None => Ok(vec![CanonicalPart::ToolResult {
-            call_id: call_id.to_owned(),
-            output: String::new(),
-            is_error: false,
-        }]),
-        Some(Value::String(s)) => Ok(vec![CanonicalPart::ToolResult {
-            call_id: call_id.to_owned(),
-            output: s.clone(),
-            is_error: false,
-        }]),
+        None => Ok((String::new(), Vec::new())),
+        Some(Value::String(s)) => Ok((s.clone(), Vec::new())),
         Some(Value::Array(items)) => {
             let mut text_pieces = Vec::new();
             let mut image_parts = Vec::new();
@@ -1242,31 +1313,16 @@ fn convert_tool_output_parts(
                 }
             }
             if !saw_structured_part {
-                return Ok(vec![CanonicalPart::ToolResult {
-                    call_id: call_id.to_owned(),
-                    output: serde_json::to_string(items)?,
-                    is_error: false,
-                }]);
+                return Ok((serde_json::to_string(items)?, Vec::new()));
             }
             let summary_text = if text_pieces.is_empty() && !image_parts.is_empty() {
                 "[Image attached in tool output]".to_owned()
             } else {
                 text_pieces.join("\n")
             };
-            let mut out = Vec::with_capacity(1 + image_parts.len());
-            out.push(CanonicalPart::ToolResult {
-                call_id: call_id.to_owned(),
-                output: summary_text,
-                is_error: false,
-            });
-            out.extend(image_parts);
-            Ok(out)
+            Ok((summary_text, image_parts))
         }
-        Some(other) => Ok(vec![CanonicalPart::ToolResult {
-            call_id: call_id.to_owned(),
-            output: serde_json::to_string(other)?,
-            is_error: false,
-        }]),
+        Some(other) => Ok((serde_json::to_string(other)?, Vec::new())),
     }
 }
 
@@ -2444,5 +2500,28 @@ mod tests {
             normalize_responses_request(&opaque_req).expect("normalize opaque connector request");
         assert_eq!(opaque_norm.auxiliary_task, None);
         assert_eq!(opaque_norm.client_tools.len(), 1);
+    }
+
+    #[test]
+    fn preserves_heartbeat_and_untagged_host_outputs() -> Result<(), ProtocolError> {
+        let request: CreateResponseRequest = serde_json::from_value(json!({
+            "model": "gemini-4-carbon-high",
+            "input": [
+                {"type": "function_call_output", "name": "automation_update", "output": "<heartbeat>Check status</heartbeat>"},
+                {"type": "function_call_output", "name": "open_page" , "namespace": "agent", "output": {"page_id": null}},
+            ]
+        }))?;
+        let normalized = normalize_responses_request(&request)?;
+        assert_eq!(normalized.messages, [
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text("<heartbeat>Check status</heartbeat>".to_owned())],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::Text("<host_tool_output name=\"agent.open_page\">\n{\"page_id\":null}\n</host_tool_output>".to_owned())],
+            },
+        ]);
+        Ok(())
     }
 }

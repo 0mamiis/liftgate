@@ -1484,7 +1484,9 @@ pub fn normalize_apply_patch_text(raw: &str) -> String {
     coalesce_and_repair_v4a_patch(&framed)
 }
 
-pub use liftgate_codemode_js::normalize_code_mode_exec_js;
+pub use liftgate_codemode_js::{
+    CodeModeJsOptions, normalize_code_mode_exec_js, normalize_code_mode_exec_js_with_options,
+};
 
 /// Structured 0-RTT structural preflight failure for V4A `apply_patch` payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -1872,8 +1874,6 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
                 for ln in lines {
                     if ln.is_empty() {
                         ln.push(' ');
-                    } else if let Some(cleaned_hunk) = normalize_v4a_hunk_header(ln) {
-                        *ln = cleaned_hunk;
                     }
                 }
             }
@@ -1927,6 +1927,12 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
         }
     }
 
+    for op in &mut coalesced {
+        if let V4aOp::Update { lines, .. } = op {
+            normalize_update_hunk_headers(lines);
+        }
+    }
+
     let mut out = String::with_capacity(framed.len() + 16);
     out.push_str("*** Begin Patch\n");
     for op in coalesced {
@@ -1969,10 +1975,12 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
     out
 }
 
-fn normalize_v4a_hunk_header(line: &str) -> Option<String> {
+/// Parses a unified-diff hunk header (`@@ -old +new @@ <trailing>`) or whitespace-padded `@@ `,
+/// returning `Some(trailing_trimmed)`. Returns `None` on native V4A `@@ <context>` headers.
+fn parse_unified_hunk_header_trailing(line: &str) -> Option<&str> {
     let after_at = line.strip_prefix("@@ ")?;
     if after_at.trim().is_empty() {
-        return Some("@@".to_owned());
+        return Some("");
     }
     let after_minus = after_at.strip_prefix('-')?;
     let (old_range, rest) = after_minus.split_once(' ')?;
@@ -1984,11 +1992,57 @@ fn normalize_v4a_hunk_header(line: &str) -> Option<String> {
     if new_range.is_empty() || !new_range.bytes().all(|b| b.is_ascii_digit() || b == b',') {
         return None;
     }
-    let trailing = after_ranges.strip_prefix("@@")?.trim();
-    if trailing.is_empty() {
-        Some("@@".to_owned())
-    } else {
-        Some(format!("@@ {trailing}"))
+    Some(after_ranges.strip_prefix("@@")?.trim())
+}
+
+/// Normalizes unified-diff `@@ -L,C +L,C @@ <xfuncname>` headers across an `Update` file's hunks
+/// after coalescing and EOF reordering.
+///
+/// `git diff` computes `<xfuncname>` by scanning backwards *before* the hunk start line, so a
+/// subsequent hunk often carries an enclosing or previous function header that an earlier hunk
+/// (or its trailing context) already consumed, or repeats the hunk's own first context line.
+/// Because V4A's file cursor advances monotonically, emitting `@@ <xfuncname>` again would fail
+/// with `Failed to find context '<xfuncname>'`. Whenever `<xfuncname>` was already seen in this
+/// file's earlier anchors/old-lines or matches the hunk's own first old-line, we collapse the
+/// unified header to bare `@@` and rely on the hunk's explicit context lines.
+fn normalize_update_hunk_headers(lines: &mut [String]) {
+    if !lines
+        .iter()
+        .any(|line| parse_unified_hunk_header_trailing(line).is_some())
+    {
+        return;
+    }
+    let mut seen_old_or_anchors = std::collections::HashSet::new();
+    for idx in 0..lines.len() {
+        let Some((line, following)) = lines.get_mut(idx..).and_then(<[String]>::split_first_mut)
+        else {
+            break;
+        };
+        if let Some(trailing) = parse_unified_hunk_header_trailing(line) {
+            let drop_anchor = trailing.is_empty()
+                || seen_old_or_anchors.contains(trailing)
+                || following
+                    .iter()
+                    .take_while(|line| {
+                        *line != "@@" && !line.starts_with("@@ ") && !line.starts_with("*** ")
+                    })
+                    .find_map(|line| line.strip_prefix([' ', '-']))
+                    .is_some_and(|old| old.trim() == trailing);
+            if drop_anchor {
+                *line = "@@".to_owned();
+            } else {
+                seen_old_or_anchors.insert(trailing.to_owned());
+                *line = format!("@@ {trailing}");
+            }
+        } else if let Some(anchor) = line
+            .strip_prefix("@@ ")
+            .or_else(|| line.strip_prefix([' ', '-']))
+        {
+            let anchor = anchor.trim();
+            if !anchor.is_empty() {
+                seen_old_or_anchors.insert(anchor.to_owned());
+            }
+        }
     }
 }
 
@@ -2099,7 +2153,12 @@ fn try_convert_unified_diff_to_v4a(text: &str) -> Option<String> {
         }
         if let Some(after_at) = line.strip_prefix("@@ ") {
             if current_mode == Some("update") {
-                if let Some((_, ctx)) = after_at.split_once("@@") {
+                if parse_unified_hunk_header_trailing(line).is_some() {
+                    // Preserve unified range header so `coalesce_and_repair_v4a_patch` can
+                    // deduplicate stale or repeated `xfuncname` anchors across hunks.
+                    out.push_str(line);
+                    out.push('\n');
+                } else if let Some((_, ctx)) = after_at.split_once("@@") {
                     let ctx_trimmed = ctx.trim();
                     if ctx_trimmed.is_empty() {
                         out.push_str("@@\n");
@@ -2818,75 +2877,58 @@ mod tests {
             validate_apply_patch_preflight(bad_eof_mid),
             Err(ApplyPatchPreflightError::TrailingLinesAfterEof { line_no: 7, .. })
         ));
+
+        // Historical regression (`call_8c2686868572` / `call_b15b189c1452`):
+        // Hunk 1 trailing context consumes `def do_test_query_scroll():`, then Hunk 2 carries
+        // `git diff`'s backward `xfuncname` `@@ -168,6 +188,13 @@ def do_test_query_scroll():`
+        // and Hunks 3+ repeat `@@ -185,9 +212,6 @@ def do_test_scroll_remote_snapshot_renewal():`.
+        // All already-consumed unified `xfuncname` anchors must collapse to bare `@@`.
+        let multi_hunk_xfuncname = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: tests/test_scroll.py\n",
+            "@@ -95,4 +95,4 @@ def get_cleaner_entry_lock_count(node):\n",
+            "-    old_insert()\n",
+            "+    new_insert()\n",
+            " \n",
+            " def do_test_query_scroll():\n",
+            "@@ -168,4 +168,5 @@ def do_test_query_scroll():\n",
+            " def do_test_scroll_remote_snapshot_renewal():\n",
+            "     index_name = \"test_scroll\"\n",
+            "+    setup_cluster()\n",
+            "@@ -185,3 +186,3 @@ def do_test_scroll_remote_snapshot_renewal():\n",
+            "     ensure_shard_distribution(index_name)\n",
+            "-    doc_count = 16\n",
+            "+    doc_count = 32\n",
+            "*** End Patch",
+        );
+        let healed_xfunc = normalize_apply_patch_text(multi_hunk_xfuncname);
+        assert_eq!(
+            healed_xfunc,
+            concat!(
+                "*** Begin Patch\n",
+                "*** Update File: tests/test_scroll.py\n",
+                "@@ def get_cleaner_entry_lock_count(node):\n",
+                "-    old_insert()\n",
+                "+    new_insert()\n",
+                " \n",
+                " def do_test_query_scroll():\n",
+                "@@\n",
+                " def do_test_scroll_remote_snapshot_renewal():\n",
+                "     index_name = \"test_scroll\"\n",
+                "+    setup_cluster()\n",
+                "@@\n",
+                "     ensure_shard_distribution(index_name)\n",
+                "-    doc_count = 16\n",
+                "+    doc_count = 32\n",
+                "*** End Patch",
+            )
+        );
+        assert!(validate_apply_patch_preflight(&healed_xfunc).is_ok());
     }
 
     #[test]
-    fn normalize_code_mode_exec_js_heals_unescaped_backticks_in_v4a_templates_and_fences() {
-        // 1. Plain JS without V4A patches stays borrowed with trailing whitespace preserved.
-        let plain =
-            "const r = await tools.exec_command({ cmd: `echo ${1 + 1}` });\ntext(r.output);\n";
-        assert!(matches!(
-            normalize_code_mode_exec_js(plain),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 2. Accidental outer markdown fence is stripped cleanly.
-        let fenced = "```javascript\ntext('ok');\n```";
-        assert_eq!(normalize_code_mode_exec_js(fenced).as_ref(), "text('ok');");
-
-        // 3. Unescaped backticks inside a V4A template literal are escaped while `${wt}` and
-        //    already-escaped `\`exec\`` remain intact, across multi-patch arrays too.
-        let broken = "const patches = [\n  `*** Begin Patch\n*** Update File: ${wt}/CHANGELOG.md\n@@\n+- **Codex `exec` `JSON.parse` fix**: keep \\`escaped\\` intact\n*** End Patch`,\n  `*** Begin Patch\n*** Update File: ${wt}/README.md\n@@\n+- Run `lg cx`\n*** End Patch`\n];\nawait Promise.allSettled(patches.map(p => tools.apply_patch(p)));";
-        let expected = "const patches = [\n  `*** Begin Patch\n*** Update File: ${wt}/CHANGELOG.md\n@@\n+- **Codex \\`exec\\` \\`JSON.parse\\` fix**: keep \\`escaped\\` intact\n*** End Patch`,\n  `*** Begin Patch\n*** Update File: ${wt}/README.md\n@@\n+- Run \\`lg cx\\`\n*** End Patch`\n];\nawait Promise.allSettled(patches.map(p => tools.apply_patch(p)));";
-        let healed = normalize_code_mode_exec_js(broken);
-        assert_eq!(healed.as_ref(), expected);
-        // Idempotent when already valid.
-        assert!(matches!(
-            normalize_code_mode_exec_js(expected),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 4. Valid concatenated, array-joined, `.concat(...)`, and tagged template expressions
-        //    must stay untouched (`Cow::Borrowed`).
-        let valid_concat = "const p = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(p);";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_mid_concat = "const p = `*** Begin Patch\\n*** Update File: ` + path + `\\n@@\\n-old\\n+new\\n*** End Patch`;";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_mid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_paren_mid_concat = "if (ok) {\n  const p = (`*** Begin Patch\\n*** Update File: ` + path) + `\\n@@\\n-old\\n+new\\n*** End Patch`;\n  await tools.apply_patch(p);\n}";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_paren_mid_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_array_join = "const p = [\n  `*** Begin Patch\\n*** Update File: a.txt`,\n  `@@\\n-old\\n+new\\n*** End Patch`,\n].join('\\n');";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_array_join),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_method_concat = "const p = `*** Begin Patch\\n*** Update File: a.txt\\n`.concat(`@@\\n-old\\n+new\\n*** End Patch`);";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_method_concat),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let valid_raw_tag = "const p = String.raw`*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch`;";
-        assert!(matches!(
-            normalize_code_mode_exec_js(valid_raw_tag),
-            std::borrow::Cow::Borrowed(_)
-        ));
-
-        // 5. Mixed script containing a valid concatenated patch, a regex literal with an
-        //    unescaped backtick, a separate header template, AND a broken V4A patch heals ONLY
-        //    the broken V4A patch.
-        let mixed = "const clean = s.replace(/`/g, '\\\\`');\nconst hdr = `*** Begin Patch\\n`;\nconst ok = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: b.md\n@@\n+- Path `/api/v1` and\n+```rust\n+fn f() {}\n+```\n*** End Patch`);";
-        let mixed_expected = "const clean = s.replace(/`/g, '\\\\`');\nconst hdr = `*** Begin Patch\\n`;\nconst ok = `*** Begin Patch\\n` + `*** Update File: a.txt\\n@@\\n-old\\n+new\\n*** End Patch`;\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: b.md\n@@\n+- Path \\`/api/v1\\` and\n+\\`\\`\\`rust\n+fn f() {}\n+\\`\\`\\`\n*** End Patch`);";
-        assert_eq!(normalize_code_mode_exec_js(mixed).as_ref(), mixed_expected);
-
-        // 6. Pathologically deep nested `${`${...}`}` template interpolations never recurse on
+    fn code_mode_js_keeps_pathologically_nested_templates_unchanged() {
+        // Pathologically deep nested `${`${...}`}` template interpolations never recurse on
         //    the call stack and return the input unchanged (`Cow::Borrowed`) once depth exceeds
         //    `MAX_JS_TEMPLATE_NESTING`.
         let depth = 5_000_usize;

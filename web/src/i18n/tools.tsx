@@ -22,6 +22,8 @@ const zh = {
   errorKind: {
     tool_error: "工具返回了错误",
     script_exception: "脚本运行时异常",
+    subprocess_error: "子进程语法或未捕获异常",
+    sandbox_rejected: "调用方策略拦截",
     preflight_rejected: "网关预检拒绝",
     disabled_tool: "调用了未启用的工具",
     failed: "调用失败",
@@ -214,6 +216,8 @@ const zh = {
     pick: "选择一次调用",
     pickHint: "在左侧的调用流或上方的天际线里点一下，这里会展开它的路由、输入与输出。",
     sheetTitle: "工具调用",
+    failurePatternsTitle: "高频失败签名",
+    failurePatternsSub: (total: string) => `持久化账本保留 ${total} 条失败记录`,
   },
 };
 
@@ -243,6 +247,8 @@ const en: ToolsMessages = {
   errorKind: {
     tool_error: "Tool returned an error",
     script_exception: "Script raised an exception",
+    subprocess_error: "Subprocess syntax or traceback error",
+    sandbox_rejected: "Rejected by caller policy",
     preflight_rejected: "Rejected by gateway preflight",
     disabled_tool: "Called a disabled tool",
     failed: "Call failed",
@@ -434,6 +440,8 @@ const en: ToolsMessages = {
     pick: "Pick a call",
     pickHint: "Click a call in the stream or the skyline to see its route, input, and output here.",
     sheetTitle: "Tool call",
+    failurePatternsTitle: "Recurring failure signatures",
+    failurePatternsSub: (total: string) => `${total} failures retained in ledger`,
   },
 };
 

@@ -6,10 +6,27 @@ use std::collections::HashSet;
 pub use liftgate_types::parser::{
     ApplyPatchPreflightError, normalize_apply_patch_text, validate_apply_patch_preflight,
 };
+use liftgate_types::{
+    canonical::{CanonicalToolKind, CanonicalToolSpec},
+    parser::CodeModeJsOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::profile::V4aPatchContract;
+
+/// Policy shared by direct and virtualized Code Mode calls. Preserve all summaries when
+/// the current catalog uses the field, including schemas with nested alternatives.
+#[must_use]
+pub fn code_mode_js_options_for_tools(active_tools: &[CanonicalToolSpec]) -> CodeModeJsOptions {
+    let declared = active_tools.iter().any(|tool| {
+        matches!(&tool.kind, CanonicalToolKind::Function { parameters_json }
+            if parameters_json.contains("\"toolSummary\""))
+    });
+    CodeModeJsOptions {
+        strip_undeclared_tool_summary: !declared,
+    }
+}
 
 /// Wire tool descriptor serialized in MCP `tools/list` responses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,7 +82,7 @@ pub fn code_mode_exec_input_schema() -> Value {
         "properties": {
             "code": {
                 "type": "string",
-                "description": "Raw JavaScript source code to execute in the bare-V8 Code Mode runtime (do not wrap in markdown code fences; no Node `Buffer`/`require`/`fs`/`process`/`console`, while `btoa`/`atob` are available). `tools.exec_command(...)` returns `{ output, exit_code, session_id, wall_time_seconds }` with `stdout` + `stderr` merged in `output` (redirect `2>/dev/null` and emit one JSON document before `JSON.parse(r.output)`). Prefer top-level `mcp_lg_apply_patch` for 1-4 file edits; if passing strings inside JS template literals, escape inner backticks (`\\``) and `${...}`."
+                "description": "Raw JavaScript source code to execute in the bare-V8 Code Mode runtime (do not wrap in markdown code fences; no Node `Buffer`/`require`/`fs`/`process`/`console`, while `btoa`/`atob` are available; never pass `toolSummary` to inner `tools.*` calls). `tools.exec_command(...)` returns `{ output, exit_code, session_id, wall_time_seconds }` with `stdout` + `stderr` merged in `output` (redirect `2>/dev/null` and emit one JSON document before `JSON.parse(r.output)`). Prefer top-level `mcp_lg_apply_patch` for 1-4 file edits, and use `String.raw\\`...\\`` (escaping inner `\\`` and `\\${...}`) for multi-line Bash/Python heredocs so `\\n` and Shell variables are preserved."
             }
         },
         "required": ["code"]
