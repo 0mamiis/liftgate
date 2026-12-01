@@ -1231,7 +1231,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
 pub const LONG_CONTEXT_VISION_OFFLOAD_THRESHOLD_TOKENS: u64 = 300_000;
 
 const VISION_SUBSESSION_SYSTEM_APPEND: &str = "<vision_subagent_rules>\n\
-You are an isolated visual inspection sub-session assisting an active coding session.\n\
+Isolated visual inspection sub-session contract:\n\
 - NEVER invoke any tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `call_mcp_tool`, `mcp_*`) and NEVER emit XML tool blocks.\n\
 - Inspect every attached image thoroughly against the caller context excerpt and respond in concise, exhaustive plain text covering: (1) exact visible text, numbers, labels, and error messages (verbatim OCR); (2) UI layout, component states, colors, alignment, or visual defects; (3) any file paths, stack traces, selectors, or structural relationships shown.\n\
 </vision_subagent_rules>\n";

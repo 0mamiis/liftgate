@@ -232,7 +232,7 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         None => "Top-level `mcp_lg_*` calls execute sequentially (~1.3s overhead per call) — minimize round-trips by combining multi-step read/search/check work into a single compound shell/tool call when available and bounding each tool output to <= 8 KB.".to_owned(),
     };
     header_rules.push_str(
-        "You are serving an external API harness via a structured protocol gateway.\n\
+        "External API gateway protocol contract:\n\
          - NEVER invoke internal host tools (`read_file`, `write_file`, `edit_file`, `run_command`, \
          `manage_task`, `ask_question`, `invoke_subagent`, `define_subagent`, `manage_subagents`, \
          `run_workflow`, `swarm`, `schedule`, `send_message`, `call_mcp_tool`) or any `mcp_*` tool \
@@ -424,7 +424,7 @@ pub fn build_session_system_append_with_sink<S: TruncationSpillSink>(
     let mut out = String::with_capacity(4096);
     out.push_str("<api_gateway_bridge_rules>\n");
     out.push_str(&format!(
-        "You are serving an external API harness via a structured protocol gateway.\n\
+        "External API gateway protocol contract:\n\
          - NEVER invoke internal host or plugin MCP tools (`read_file`, `write_file`, `edit_file`, \
          `run_command`, `manage_task`, `ask_question`, `invoke_subagent`, `define_subagent`, \
          `manage_subagents`, `run_workflow`, `swarm`, `schedule`, `send_message`, `call_mcp_tool`, \

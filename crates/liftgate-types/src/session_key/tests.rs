@@ -1736,3 +1736,59 @@ fn request_resend_fingerprint_matches_only_identical_resends() {
     edited[1] = user("and the docs");
     assert_ne!(fp, request_resend_fingerprint(thread, model, &edited));
 }
+
+#[test]
+fn gateway_bridge_rules_never_inject_persona_identity_sentences() {
+    let tool = CanonicalToolSpec {
+        name: "Bash".to_owned(),
+        description: Some("Run shell command".to_owned()),
+        kind: CanonicalToolKind::Function {
+            parameters_json:
+                "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}"
+                    .to_owned(),
+        },
+    };
+    let mut sink = NoopSpillSink;
+    let bridged = vec![("Bash".to_owned(), "Bash".to_owned())];
+    let (mcp_append, _) = build_session_system_append_for_mcp_with_spill_sink(
+        None,
+        McpBridgePromptSpec {
+            bridged_tools: &bridged,
+            virtualized_hubs: &[],
+            has_virtualized_dispatch: false,
+            has_context_spill_reader: true,
+            orchestrator: Some(McpOrchestratorContract::ClaudeCodeRepl { mcp_name: "REPL" }),
+        },
+        WebToolBridgeConfig::default(),
+        "99aa",
+        &mut sink,
+    );
+    let (xml_append, _) = build_session_system_append_with_spill_sink(
+        None,
+        std::slice::from_ref(&tool),
+        WebToolBridgeConfig::default(),
+        "99aa",
+        &mut sink,
+    );
+    let codex_rules = crate::provider::build_codex_app_server_bridge_rules(
+        &crate::provider::ProviderCapabilities::for_driver(
+            crate::provider::ProviderDriverKind::CodexAppServer,
+        ),
+        None,
+        &[],
+        false,
+    );
+    let grok_rules = crate::provider::build_grok_acp_bridge_rules("lg", None, &[], false);
+
+    for (label, text) in [
+        ("mcp_append", mcp_append.as_str()),
+        ("xml_append", xml_append.as_str()),
+        ("codex_rules", codex_rules.as_str()),
+        ("grok_rules", grok_rules.as_str()),
+    ] {
+        assert!(
+            !text.contains("You are ") && !text.contains("The assistant is "),
+            "{label} still injects persona identity text: {text}"
+        );
+    }
+}

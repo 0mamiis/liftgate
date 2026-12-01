@@ -1218,16 +1218,35 @@ fn compact_codex_app_context(inner: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if !trimmed.starts_with("# Codex desktop context") {
+    if !trimmed.starts_with("# Codex desktop context")
+        && !trimmed.contains("You are running inside the Codex (desktop) app")
+    {
         return Some(format!("<app-context>\n{trimmed}\n</app-context>"));
     }
+
+    let nested_skills =
+        extract_tag_inner(trimmed, "<skills_instructions>", "</skills_instructions>")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("<skills_instructions>\n{s}\n</skills_instructions>"));
+    let stripped_for_scan = transform_tag_blocks(
+        &transform_tag_blocks(
+            trimmed,
+            "<skills_instructions>",
+            "</skills_instructions>",
+            |_| None,
+        ),
+        "<automation-guidelines>",
+        "</automation-guidelines>",
+        |_| None,
+    );
 
     let mut branch_prefix_line: Option<&str> = None;
     let mut extra_sections: Vec<String> = Vec::new();
     let mut current_extra_heading: Option<&str> = None;
     let mut current_extra_lines: Vec<&str> = Vec::new();
 
-    for line in trimmed.lines() {
+    for line in stripped_for_scan.lines() {
         let lt = line.trim();
         if let Some(heading) = lt.strip_prefix("### ") {
             if let Some(prev_h) = current_extra_heading.take() {
@@ -1286,6 +1305,10 @@ fn compact_codex_app_context(inner: &str) -> Option<String> {
     }
     for extra in &extra_sections {
         out.push_str(extra);
+        out.push('\n');
+    }
+    if let Some(skills_xml) = nested_skills {
+        out.push_str(&skills_xml);
         out.push('\n');
     }
     out.push_str("</app-context>");
