@@ -26,8 +26,8 @@ pub use profile::{
     is_omp_input_edit_spec, is_opencode_v4a_patch_spec,
 };
 pub use profiles::{
-    ClaudeCodeToolProfile, CodexToolProfile, GenericToolProfile, OmpToolProfile,
-    OpenCodeToolProfile,
+    ClaudeCodeToolProfile, CodexToolProfile, DshCatalogPrepass, DshToolProfile, GenericToolProfile,
+    OmpToolProfile, OpenCodeToolProfile, PiToolProfile,
 };
 pub use router::{CatalogDescription, LocalReplyKind, McpRoutingTable, VirtualizedCallDecision};
 pub use schema::{

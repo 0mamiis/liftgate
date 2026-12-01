@@ -494,6 +494,8 @@ impl LiftgateSettings {
             AutoUpdateTarget::Claude => self.harness_auto_update.claude,
             AutoUpdateTarget::Opencode => self.harness_auto_update.opencode,
             AutoUpdateTarget::Omp => self.harness_auto_update.omp,
+            AutoUpdateTarget::Pi => self.harness_auto_update.pi,
+            AutoUpdateTarget::Dsh => self.harness_auto_update.dsh,
         }
     }
 
@@ -506,10 +508,12 @@ impl LiftgateSettings {
             AutoUpdateTarget::Claude => self.harness_auto_update.claude = enabled,
             AutoUpdateTarget::Opencode => self.harness_auto_update.opencode = enabled,
             AutoUpdateTarget::Omp => self.harness_auto_update.omp = enabled,
+            AutoUpdateTarget::Pi => self.harness_auto_update.pi = enabled,
+            AutoUpdateTarget::Dsh => self.harness_auto_update.dsh = enabled,
         }
     }
 
-    /// Resets all 6 auto-update switches back to their out-of-the-box defaults
+    /// Resets all 8 auto-update switches back to their out-of-the-box defaults
     /// (`lg` & `agy` enabled; third-party harnesses disabled).
     pub const fn reset_auto_update_defaults(&mut self) {
         self.lg_auto_update = true;
@@ -519,10 +523,12 @@ impl LiftgateSettings {
             claude: false,
             opencode: false,
             omp: false,
+            pi: false,
+            dsh: false,
         };
     }
 
-    /// Snapshots all 6 auto-update switches plus the periodic check interval.
+    /// Snapshots all 8 auto-update switches plus the periodic check interval.
     #[must_use]
     pub const fn auto_update_switches(&self) -> FleetSwitchSnapshot {
         FleetSwitchSnapshot {

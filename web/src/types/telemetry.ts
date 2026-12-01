@@ -524,7 +524,9 @@ export type AutoUpdateTarget =
   | "codex"
   | "claude"
   | "opencode"
-  | "omp";
+  | "omp"
+  | "pi"
+  | "dsh";
 
 export type AutoUpdateLastOutcome =
   | "never_checked"

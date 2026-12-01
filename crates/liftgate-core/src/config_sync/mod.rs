@@ -23,6 +23,11 @@ pub use liftgate_harness::codex::{
     CodexSyncRequest, merge_codex_config_toml, merge_codex_config_toml_with_mode,
     merge_isolated_codex_app_config_toml, strip_codex_config_toml,
 };
+pub use liftgate_harness::dsh::{
+    DSH_EPHEMERAL_API_KEY_ENV, DSH_LOCAL_PATCH_REL_PATH, DSH_PERSISTENT_API_KEY_REF,
+    DSH_PROVIDER_ID, DshResolvedPaths, build_dsh_ephemeral_overlay_yaml,
+    has_liftgate_managed_dsh_patch, inspect_dsh_default_model, render_dsh_managed_patch_block,
+};
 pub use liftgate_harness::fs_util::strip_jsonc_to_json;
 pub use liftgate_harness::omp::{
     OMP_EPHEMERAL_API_KEY_ENV, OMP_LOCAL_EXTENSION_REL_PATH, OMP_MANAGED_EXTENSION_SENTINEL,
@@ -33,6 +38,11 @@ pub use liftgate_harness::omp::{
 pub use liftgate_harness::opencode::{
     OPENCODE_PROVIDER_ID, build_opencode_config_map, has_liftgate_managed_opencode_provider,
     merged_opencode_config_into, strip_opencode_config,
+};
+pub use liftgate_harness::pi::{
+    PI_EPHEMERAL_API_KEY_ENV, PI_LOCAL_EXTENSION_REL_PATH, PI_MANAGED_EXTENSION_SENTINEL,
+    PI_PROVIDER_ID, PiResolvedPaths, build_pi_provider_extension_ts, build_pi_provider_json,
+    has_liftgate_managed_pi_models_json, inspect_pi_default_model,
 };
 pub use liftgate_harness::{
     DiscoveredModel, HarnessSyncParams, OmpCodeModePolicy, resolve_fast_model,
@@ -80,6 +90,16 @@ pub struct ConfigSyncInspection {
     pub omp_exists: bool,
     pub omp_managed: bool,
     pub omp_model: Option<String>,
+    pub pi_path: PathBuf,
+    pub pi_auxiliary_path: PathBuf,
+    pub pi_exists: bool,
+    pub pi_managed: bool,
+    pub pi_model: Option<String>,
+    pub dsh_path: PathBuf,
+    pub dsh_credentials_path: Option<PathBuf>,
+    pub dsh_exists: bool,
+    pub dsh_managed: bool,
+    pub dsh_model: Option<String>,
 }
 
 pub fn resolve_claude_config_path(
@@ -253,6 +273,135 @@ pub fn uninstall_omp_config_with_state(
     )?)
 }
 
+pub fn resolve_pi_paths(
+    global: bool,
+    project_dir: Option<&Path>,
+) -> Result<PiResolvedPaths, CliError> {
+    Ok(liftgate_harness::pi::resolve_pi_paths(global, project_dir)?)
+}
+
+pub fn write_or_update_pi_config(
+    global: bool,
+    paths: &PiResolvedPaths,
+    params: &HarnessSyncParams,
+    print_only: bool,
+) -> Result<String, CliError> {
+    write_or_update_pi_config_with_state(None, global, paths, params, print_only)
+}
+
+pub fn write_or_update_pi_config_with_state(
+    state_paths: Option<&StatePaths>,
+    global: bool,
+    paths: &PiResolvedPaths,
+    params: &HarnessSyncParams,
+    print_only: bool,
+) -> Result<String, CliError> {
+    let ledger_path = match state_paths {
+        Some(sp) => {
+            if !print_only {
+                sp.ensure_root_dir()?;
+            }
+            Some(sp.config_sync_ledger_file())
+        }
+        None => None,
+    };
+    Ok(liftgate_harness::pi::write_or_update_pi_config_with_ledger(
+        ledger_path.as_deref(),
+        paths,
+        global,
+        params,
+        print_only,
+    )?)
+}
+
+pub fn uninstall_pi_config(global: bool, paths: &PiResolvedPaths) -> Result<bool, CliError> {
+    uninstall_pi_config_with_state(None, global, paths)
+}
+
+pub fn uninstall_pi_config_with_state(
+    state_paths: Option<&StatePaths>,
+    global: bool,
+    paths: &PiResolvedPaths,
+) -> Result<bool, CliError> {
+    let ledger_path = state_paths.map(StatePaths::config_sync_ledger_file);
+    Ok(liftgate_harness::pi::uninstall_pi_config_with_ledger(
+        ledger_path.as_deref(),
+        paths,
+        global,
+    )?)
+}
+
+pub fn resolve_dsh_paths(
+    global: bool,
+    project_dir: Option<&Path>,
+) -> Result<DshResolvedPaths, CliError> {
+    Ok(liftgate_harness::dsh::resolve_dsh_paths(
+        global,
+        project_dir,
+    )?)
+}
+
+pub fn write_or_update_dsh_config(
+    global: bool,
+    paths: &DshResolvedPaths,
+    params: &HarnessSyncParams,
+    enable_ptc_code_mode: bool,
+    print_only: bool,
+) -> Result<String, CliError> {
+    write_or_update_dsh_config_with_state(
+        None,
+        global,
+        paths,
+        params,
+        enable_ptc_code_mode,
+        print_only,
+    )
+}
+
+pub fn write_or_update_dsh_config_with_state(
+    state_paths: Option<&StatePaths>,
+    global: bool,
+    paths: &DshResolvedPaths,
+    params: &HarnessSyncParams,
+    enable_ptc_code_mode: bool,
+    print_only: bool,
+) -> Result<String, CliError> {
+    let ledger_path = match state_paths {
+        Some(sp) => {
+            if !print_only {
+                sp.ensure_root_dir()?;
+            }
+            Some(sp.config_sync_ledger_file())
+        }
+        None => None,
+    };
+    Ok(
+        liftgate_harness::dsh::write_or_update_dsh_config_with_ledger(
+            ledger_path.as_deref(),
+            paths,
+            global,
+            params,
+            enable_ptc_code_mode,
+            print_only,
+        )?,
+    )
+}
+
+pub fn uninstall_dsh_config(paths: &DshResolvedPaths) -> Result<bool, CliError> {
+    uninstall_dsh_config_with_state(None, paths)
+}
+
+pub fn uninstall_dsh_config_with_state(
+    state_paths: Option<&StatePaths>,
+    paths: &DshResolvedPaths,
+) -> Result<bool, CliError> {
+    let ledger_path = state_paths.map(StatePaths::config_sync_ledger_file);
+    Ok(liftgate_harness::dsh::uninstall_dsh_config_with_ledger(
+        ledger_path.as_deref(),
+        paths,
+    )?)
+}
+
 pub fn build_offline_codex_catalog_bytes_with_mode(
     discovered: &[DiscoveredModel],
     primary_model: &str,
@@ -347,6 +496,36 @@ pub fn inspect_config_sync(
         || (global && has_omp_agy_provider_yaml(&omp_aux_text))
         || (!global && omp_aux_text.starts_with(OMP_MANAGED_EXTENSION_SENTINEL));
 
+    let pi_paths = resolve_pi_paths(global, project_dir)?;
+    let pi_exists = pi_paths.config_path.is_file() || pi_paths.auxiliary_path.is_file();
+    let pi_settings_obj = liftgate_harness::pi::read_existing_pi_json_object(&pi_paths.config_path)
+        .unwrap_or_default();
+    let pi_model = inspect_pi_default_model(&pi_settings_obj);
+    let pi_managed = pi_settings_obj
+        .get("defaultProvider")
+        .and_then(Value::as_str)
+        == Some(PI_PROVIDER_ID)
+        || if global {
+            let pi_models_obj =
+                liftgate_harness::pi::read_existing_pi_json_object(&pi_paths.auxiliary_path)
+                    .unwrap_or_default();
+            has_liftgate_managed_pi_models_json(&pi_models_obj)
+        } else {
+            fs::read_to_string(&pi_paths.auxiliary_path)
+                .unwrap_or_default()
+                .starts_with(PI_MANAGED_EXTENSION_SENTINEL)
+        };
+
+    let dsh_paths = resolve_dsh_paths(global, project_dir)?;
+    let dsh_exists = dsh_paths.config_path.is_file()
+        || dsh_paths
+            .credentials_path
+            .as_deref()
+            .is_some_and(Path::is_file);
+    let dsh_patch_text = fs::read_to_string(&dsh_paths.config_path).unwrap_or_default();
+    let dsh_managed = has_liftgate_managed_dsh_patch(&dsh_patch_text);
+    let dsh_model = inspect_dsh_default_model(&dsh_patch_text);
+
     Ok(ConfigSyncInspection {
         global,
         claude_path,
@@ -368,6 +547,16 @@ pub fn inspect_config_sync(
         omp_exists,
         omp_managed,
         omp_model,
+        pi_path: pi_paths.config_path,
+        pi_auxiliary_path: pi_paths.auxiliary_path,
+        pi_exists,
+        pi_managed,
+        pi_model,
+        dsh_path: dsh_paths.config_path,
+        dsh_credentials_path: dsh_paths.credentials_path,
+        dsh_exists,
+        dsh_managed,
+        dsh_model,
     })
 }
 
@@ -379,7 +568,9 @@ pub async fn execute_config_sync(
     let want_codex = matches!(args.target, ConfigTarget::All | ConfigTarget::Codex);
     let want_opencode = matches!(args.target, ConfigTarget::All | ConfigTarget::Opencode);
     let want_omp = matches!(args.target, ConfigTarget::All | ConfigTarget::Omp);
-    let mut results = Vec::with_capacity(4);
+    let want_pi = matches!(args.target, ConfigTarget::All | ConfigTarget::Pi);
+    let want_dsh = matches!(args.target, ConfigTarget::All | ConfigTarget::Dsh);
+    let mut results = Vec::with_capacity(6);
 
     if args.uninstall {
         if want_claude {
@@ -436,6 +627,37 @@ pub async fn execute_config_sync(
                 action: if removed { "removed" } else { "not_present" },
                 config_path: omp_paths.config_path,
                 catalog_path: Some(omp_paths.auxiliary_path),
+                primary_model: None,
+                fast_model: None,
+                rendered_preview: None,
+                project_untrusted_codex_note: false,
+                require_env_key_warn: false,
+            });
+        }
+        if want_pi {
+            let pi_paths = resolve_pi_paths(args.global, args.dir.as_deref())?;
+            let removed =
+                uninstall_pi_config_with_state(Some(state_paths), args.global, &pi_paths)?;
+            results.push(ConfigSyncTargetResult {
+                target: "pi",
+                action: if removed { "removed" } else { "not_present" },
+                config_path: pi_paths.config_path,
+                catalog_path: Some(pi_paths.auxiliary_path),
+                primary_model: None,
+                fast_model: None,
+                rendered_preview: None,
+                project_untrusted_codex_note: false,
+                require_env_key_warn: false,
+            });
+        }
+        if want_dsh {
+            let dsh_paths = resolve_dsh_paths(args.global, args.dir.as_deref())?;
+            let removed = uninstall_dsh_config_with_state(Some(state_paths), &dsh_paths)?;
+            results.push(ConfigSyncTargetResult {
+                target: "dsh",
+                action: if removed { "removed" } else { "not_present" },
+                config_path: dsh_paths.config_path,
+                catalog_path: dsh_paths.credentials_path,
                 primary_model: None,
                 fast_model: None,
                 rendered_preview: None,
@@ -632,13 +854,13 @@ pub async fn execute_config_sync(
     if want_omp {
         let omp_paths = resolve_omp_paths(args.global, args.dir.as_deref())?;
         let params = HarnessSyncParams {
-            gateway_base_url,
-            api_key: claude_auth_token,
+            gateway_base_url: gateway_base_url.clone(),
+            api_key: claude_auth_token.clone(),
             primary_model: primary_model.clone(),
             fast_model: fast_model.clone(),
             no_bypass: args.no_bypass,
             no_code_mode: args.no_code_mode,
-            discovered_models,
+            discovered_models: discovered_models.clone(),
         };
         let rendered = write_or_update_omp_config_with_state(
             Some(state_paths),
@@ -652,11 +874,74 @@ pub async fn execute_config_sync(
             action: if args.print { "printed" } else { "synced" },
             config_path: omp_paths.config_path,
             catalog_path: Some(omp_paths.auxiliary_path),
+            primary_model: Some(primary_model.clone()),
+            fast_model: Some(fast_model.clone()),
+            rendered_preview: Some(rendered),
+            project_untrusted_codex_note: false,
+            require_env_key_warn: false,
+        });
+    }
+
+    if want_pi {
+        let pi_paths = resolve_pi_paths(args.global, args.dir.as_deref())?;
+        let params = HarnessSyncParams {
+            gateway_base_url: gateway_base_url.clone(),
+            api_key: claude_auth_token.clone(),
+            primary_model: primary_model.clone(),
+            fast_model: fast_model.clone(),
+            no_bypass: args.no_bypass,
+            no_code_mode: args.no_code_mode,
+            discovered_models: discovered_models.clone(),
+        };
+        let rendered = write_or_update_pi_config_with_state(
+            Some(state_paths),
+            args.global,
+            &pi_paths,
+            &params,
+            args.print,
+        )?;
+        results.push(ConfigSyncTargetResult {
+            target: "pi",
+            action: if args.print { "printed" } else { "synced" },
+            config_path: pi_paths.config_path,
+            catalog_path: Some(pi_paths.auxiliary_path),
+            primary_model: Some(primary_model.clone()),
+            fast_model: Some(fast_model.clone()),
+            rendered_preview: Some(rendered),
+            project_untrusted_codex_note: false,
+            require_env_key_warn: !args.global || args.print,
+        });
+    }
+
+    if want_dsh {
+        let dsh_paths = resolve_dsh_paths(args.global, args.dir.as_deref())?;
+        let params = HarnessSyncParams {
+            gateway_base_url,
+            api_key: claude_auth_token,
+            primary_model: primary_model.clone(),
+            fast_model: fast_model.clone(),
+            no_bypass: args.no_bypass,
+            no_code_mode: args.no_code_mode,
+            discovered_models,
+        };
+        let rendered = write_or_update_dsh_config_with_state(
+            Some(state_paths),
+            args.global,
+            &dsh_paths,
+            &params,
+            !args.no_code_mode,
+            args.print,
+        )?;
+        results.push(ConfigSyncTargetResult {
+            target: "dsh",
+            action: if args.print { "printed" } else { "synced" },
+            config_path: dsh_paths.config_path,
+            catalog_path: dsh_paths.credentials_path,
             primary_model: Some(primary_model),
             fast_model: Some(fast_model),
             rendered_preview: Some(rendered),
             project_untrusted_codex_note: false,
-            require_env_key_warn: false,
+            require_env_key_warn: !args.global,
         });
     }
 

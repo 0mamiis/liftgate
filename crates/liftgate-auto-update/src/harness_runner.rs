@@ -10,9 +10,11 @@ use liftgate_harness::{
     ResolvedCommand,
     claude::resolve_claude_command,
     codex::resolve_codex_command,
+    dsh::resolve_dsh_command,
     fs_util::{canonicalize_clean, split_expanded_path_var},
     omp::resolve_omp_command,
     opencode::resolve_opencode_command,
+    pi::resolve_pi_command,
 };
 use liftgate_types::{config::AutoUpdateTarget, telemetry::AutoUpdateLastOutcome};
 use tokio::io::AsyncReadExt as _;
@@ -59,6 +61,8 @@ pub fn resolve_harness_for_target(target: AutoUpdateTarget) -> Option<ResolvedCo
         AutoUpdateTarget::Claude => resolve_claude_command(None).ok(),
         AutoUpdateTarget::Opencode => resolve_opencode_command(None).ok(),
         AutoUpdateTarget::Omp => resolve_omp_command(None).ok(),
+        AutoUpdateTarget::Pi => resolve_pi_command(None).ok(),
+        AutoUpdateTarget::Dsh => resolve_dsh_command(None).ok(),
         AutoUpdateTarget::Liftgate | AutoUpdateTarget::Agy => None,
     }
 }
@@ -114,28 +118,37 @@ pub async fn run_harness_target_pass(
         };
     }
 
-    let primary_args: &[&str] = match target {
-        AutoUpdateTarget::Codex => &["update"],
-        AutoUpdateTarget::Claude => &["update"],
-        AutoUpdateTarget::Opencode => &["upgrade"],
+    // DeepSeek Harness (`dsh`) treats positional tokens as `--profile <name>` and has no built-in
+    // self-updater, so it upgrades directly through its owning Node package manager.
+    let primary_args: Option<&[&str]> = match target {
+        AutoUpdateTarget::Codex => Some(&["update"]),
+        AutoUpdateTarget::Claude => Some(&["update"]),
+        AutoUpdateTarget::Opencode => Some(&["upgrade"]),
         AutoUpdateTarget::Omp => {
             if check_only {
-                &["update", "--check"]
+                Some(&["update", "--check"])
             } else {
-                &["update"]
+                Some(&["update"])
             }
         }
-        AutoUpdateTarget::Liftgate | AutoUpdateTarget::Agy => &[],
+        AutoUpdateTarget::Pi => Some(&["update"]),
+        AutoUpdateTarget::Dsh => None,
+        AutoUpdateTarget::Liftgate | AutoUpdateTarget::Agy => Some(&[]),
     };
 
-    let mut exec_res = run_supervised_resolved_command(
-        &resolved,
-        primary_args,
-        HARNESS_UPDATE_TIMEOUT,
-        supervisor,
-        stop_rx,
-    )
-    .await;
+    let mut exec_res = match primary_args {
+        Some(args) => {
+            run_supervised_resolved_command(
+                &resolved,
+                args,
+                HARNESS_UPDATE_TIMEOUT,
+                supervisor,
+                stop_rx,
+            )
+            .await
+        }
+        None => Err("no built-in self-update subcommand; delegating to package manager".to_owned()),
+    };
 
     if exec_res.is_err()
         && !check_only
@@ -241,14 +254,72 @@ fn detect_package_manager_fallback(
         || path_str.contains("/Caskroom/")
         || path_str.contains("/linuxbrew/");
 
-    if is_homebrew && let Some(brew) = find_tool_in_path("brew") {
-        let pkg = match target {
-            AutoUpdateTarget::Codex => Some("codex"),
-            AutoUpdateTarget::Claude => Some("claude-code"),
-            AutoUpdateTarget::Opencode => Some("opencode"),
-            AutoUpdateTarget::Omp | AutoUpdateTarget::Liftgate | AutoUpdateTarget::Agy => None,
-        }?;
+    let brew_package = match target {
+        AutoUpdateTarget::Codex => Some("codex"),
+        AutoUpdateTarget::Claude => Some("claude-code"),
+        AutoUpdateTarget::Opencode => Some("opencode"),
+        AutoUpdateTarget::Omp
+        | AutoUpdateTarget::Pi
+        | AutoUpdateTarget::Dsh
+        | AutoUpdateTarget::Liftgate
+        | AutoUpdateTarget::Agy => None,
+    };
+    if is_homebrew
+        && let Some(pkg) = brew_package
+        && let Some(brew) = find_tool_in_path("brew")
+    {
         return Some((brew, vec!["upgrade".to_owned(), pkg.to_owned()]));
+    }
+
+    if matches!(target, AutoUpdateTarget::Pi | AutoUpdateTarget::Dsh) {
+        let npm_pkg = match target {
+            AutoUpdateTarget::Pi => {
+                if path_str.contains("@mariozechner/pi-coding-agent")
+                    || path_str.contains("@mariozechner\\pi-coding-agent")
+                {
+                    "@mariozechner/pi-coding-agent@latest"
+                } else {
+                    "@earendil-works/pi-coding-agent@latest"
+                }
+            }
+            AutoUpdateTarget::Dsh => "@deepseek-ai/dsh@latest",
+            _ => unreachable!("guarded by matches! above"),
+        };
+        let lower_path = path_str.to_ascii_lowercase().replace('\\', "/");
+        if (lower_path.contains("/pnpm/") || lower_path.contains("/.pnpm/"))
+            && let Some(pnpm) = find_tool_in_path("pnpm")
+        {
+            return Some((
+                pnpm,
+                vec!["add".to_owned(), "-g".to_owned(), npm_pkg.to_owned()],
+            ));
+        }
+        if (lower_path.contains("/.bun/") || lower_path.contains("/bun/"))
+            && let Some(bun) = find_tool_in_path("bun")
+        {
+            return Some((
+                bun,
+                vec!["install".to_owned(), "-g".to_owned(), npm_pkg.to_owned()],
+            ));
+        }
+        if let Some(npm) = find_tool_in_path("npm") {
+            return Some((
+                npm,
+                vec!["install".to_owned(), "-g".to_owned(), npm_pkg.to_owned()],
+            ));
+        }
+        if let Some(pnpm) = find_tool_in_path("pnpm") {
+            return Some((
+                pnpm,
+                vec!["add".to_owned(), "-g".to_owned(), npm_pkg.to_owned()],
+            ));
+        }
+        if let Some(bun) = find_tool_in_path("bun") {
+            return Some((
+                bun,
+                vec!["install".to_owned(), "-g".to_owned(), npm_pkg.to_owned()],
+            ));
+        }
     }
 
     if target == AutoUpdateTarget::Codex

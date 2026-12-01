@@ -28,7 +28,8 @@ use crate::client::{DiscoveredModel, GatewayClient, percent_encode_query_compone
 use crate::config_sync::resolve_fast_model;
 use crate::error::{CliError, DaemonStopError, GatewayTransportError};
 use crate::harness::{
-    resolve_claude_command, resolve_codex_command, resolve_omp_command, resolve_opencode_command,
+    resolve_claude_command, resolve_codex_command, resolve_dsh_command, resolve_omp_command,
+    resolve_opencode_command, resolve_pi_command,
 };
 use crate::serve::{ENV_ALLOW_NO_AGY, ENV_SHUTDOWN_TOKEN, active_embedded_ui};
 use crate::state::{
@@ -1742,6 +1743,34 @@ pub async fn inspect_doctor(
             status: "optional",
             tone: ReportTone::Muted,
             detail: "not detected in PATH (`bun i -g @oh-my-pi/pi-coding-agent`)".to_owned(),
+        }),
+    }
+    match resolve_pi_command(None) {
+        Ok(cmd) => checks.push(DoctorCheckItem {
+            name: "Pi CLI (pi)",
+            status: "found",
+            tone: ReportTone::Ok,
+            detail: cmd.program.display().to_string(),
+        }),
+        Err(_) => checks.push(DoctorCheckItem {
+            name: "Pi CLI (pi)",
+            status: "optional",
+            tone: ReportTone::Muted,
+            detail: "not detected in PATH (`npm i -g @earendil-works/pi-coding-agent`)".to_owned(),
+        }),
+    }
+    match resolve_dsh_command(None) {
+        Ok(cmd) => checks.push(DoctorCheckItem {
+            name: "DeepSeek Harness (dsh)",
+            status: "found",
+            tone: ReportTone::Ok,
+            detail: cmd.program.display().to_string(),
+        }),
+        Err(_) => checks.push(DoctorCheckItem {
+            name: "DeepSeek Harness (dsh)",
+            status: "optional",
+            tone: ReportTone::Muted,
+            detail: "not detected in PATH (`npm i -g @deepseek-ai/dsh`)".to_owned(),
         }),
     }
     match crate::desktop::resolve_claude_desktop(None) {

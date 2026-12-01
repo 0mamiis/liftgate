@@ -51,6 +51,20 @@ pub enum McpOrchestratorContract<'a> {
         /// and folded into `eval` (`tool.<name>(args)` / `sh(...)`), matching Codex Code Mode.
         elided_subordinate_tools: bool,
     },
+    /// Pi (`@earendil-works/pi-coding-agent` / `@mariozechner/pi-coding-agent`) `codemode`
+    /// QuickJS sandbox (`tools.<name>(args)`, `ALL_TOOLS`, `searchTools`, `text()`, `store`/`load`).
+    PiCodemode {
+        /// Sanitized MCP tool name mounted on `lg` (e.g. `"codemode"` -> `mcp_lg_codemode`).
+        mcp_name: &'a str,
+        /// `true` when `codemode.mode == "only"` hid direct workspace tools (`read`/`bash`/`edit`/`write`).
+        only_mode: bool,
+    },
+    /// DeepSeek Harness (`@deepseek-ai/dsh`) PTC `run_code` TypeScript REPL (`await tools.<name>(args)`,
+    /// `inspect(...values)`, persistent top-level bindings).
+    DshRunCode {
+        /// Sanitized MCP tool name mounted on `lg` (e.g. `"run_code"` -> `mcp_lg_run_code`).
+        mcp_name: &'a str,
+    },
 }
 
 impl McpOrchestratorContract<'_> {
@@ -70,6 +84,13 @@ impl McpOrchestratorContract<'_> {
                 ..
             } => "opencode_execute",
             Self::OmpPolyglotEval { .. } => "omp_eval",
+            Self::PiCodemode {
+                only_mode: true, ..
+            } => "pi_codemode_only",
+            Self::PiCodemode {
+                only_mode: false, ..
+            } => "pi_codemode",
+            Self::DshRunCode { .. } => "dsh_run_code",
         }
     }
 
@@ -80,9 +101,11 @@ impl McpOrchestratorContract<'_> {
     #[must_use]
     pub const fn batches_workspace_calls(&self) -> bool {
         match self {
-            Self::CodexExec { .. } | Self::ClaudeCodeRepl { .. } | Self::OmpPolyglotEval { .. } => {
-                true
-            }
+            Self::CodexExec { .. }
+            | Self::ClaudeCodeRepl { .. }
+            | Self::OmpPolyglotEval { .. }
+            | Self::PiCodemode { .. }
+            | Self::DshRunCode { .. } => true,
             Self::OpenCodeExecute { full_code_mode, .. } => *full_code_mode,
             Self::ClaudeBashFirst { .. } => false,
         }
@@ -153,12 +176,13 @@ Execute Python (\"py\") or JavaScript/Bun (\"js\") in persistent Code Mode kerne
 - `read(path, offset?, limit?)` / `write(path, content)` (JS: `await read(...)` / `await write(...)`): raw file & URI helpers.\n\
 </prelude>";
 
-/// Returns `true` when `tool` is a Codex Code Mode custom JavaScript `exec` tool
-/// (`CanonicalToolKind::Custom` named `"exec"` or `"*.exec"`).
+/// Returns `true` when `tool` is a freeform JavaScript Code Mode tool (`CanonicalToolKind::Custom`
+/// named `"exec"`, `"*.exec"`, `"execute"`, or `"codemode"`).
 #[must_use]
 pub fn is_code_mode_custom_exec(tool: &CanonicalToolSpec) -> bool {
     matches!(tool.kind, CanonicalToolKind::Custom { .. })
-        && (matches!(tool.name.as_str(), "exec" | "execute") || tool.name.ends_with(".exec"))
+        && (matches!(tool.name.as_str(), "exec" | "execute" | "codemode")
+            || tool.name.ends_with(".exec"))
 }
 
 /// Returns `true` when `tool` is OpenAI Codex's V8 JavaScript Code Mode `exec` orchestrator
@@ -318,6 +342,79 @@ pub fn split_code_mode_ts_declaration(raw_desc: &str) -> (&str, Option<&str>) {
 /// signature block from Codex `code_mode_host` are excluded so they are not misclassified as
 /// top-tier orchestrators.
 #[must_use]
+pub fn is_pi_codemode_orchestrator_tool(tool: &CanonicalToolSpec) -> bool {
+    if tool.name != "codemode" {
+        return false;
+    }
+    if matches!(tool.kind, CanonicalToolKind::Custom { .. }) {
+        return true;
+    }
+    let has_pi_desc = tool.description.as_deref().is_some_and(|desc| {
+        desc.contains("ALL_TOOLS")
+            || desc.contains("// @options:")
+            || desc.contains("searchTools(")
+            || desc.contains("describeTool(")
+            || desc.contains("QuickJS")
+            || desc.contains("Script completed")
+    });
+    if has_pi_desc {
+        return true;
+    }
+    match &tool.kind {
+        CanonicalToolKind::Custom { .. } => true,
+        CanonicalToolKind::Function { parameters_json } => {
+            parameters_json.contains("\"code\"")
+                && serde_json::from_str::<serde_json::Value>(parameters_json)
+                    .ok()
+                    .and_then(|val| {
+                        val.get("properties")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|props| {
+                                props.contains_key("code")
+                                    && props.keys().all(|k| matches!(k.as_str(), "code"))
+                            })
+                    })
+                    .unwrap_or(false)
+        }
+    }
+}
+
+/// Returns `true` when `tool` is DeepSeek Harness (`@deepseek-ai/dsh`)'s PTC `run_code`
+/// TypeScript orchestrator (`{ code, description }`, `await tools.<name>(args)`, `inspect(...)`).
+#[must_use]
+pub fn is_dsh_run_code_orchestrator_tool(tool: &CanonicalToolSpec) -> bool {
+    if tool.name != "run_code" {
+        return false;
+    }
+    let desc_matches = tool.description.as_deref().is_some_and(|desc| {
+        desc.contains("inspect(")
+            || desc.contains("await tools.")
+            || desc.contains("TypeScript program against the available tools")
+            || desc.contains("TypeScript REPL statements")
+    });
+    match &tool.kind {
+        CanonicalToolKind::Custom { format_json } => {
+            desc_matches
+                || format_json
+                    .as_deref()
+                    .is_some_and(|fmt| fmt.contains("inspect(") || fmt.contains("tools."))
+        }
+        CanonicalToolKind::Function { parameters_json } => {
+            desc_matches
+                && parameters_json.contains("\"code\"")
+                && serde_json::from_str::<serde_json::Value>(parameters_json)
+                    .ok()
+                    .and_then(|val| {
+                        val.get("properties")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|props| props.contains_key("code"))
+                    })
+                    .unwrap_or(false)
+        }
+    }
+}
+
+#[must_use]
 pub fn is_code_mode_orchestrator_tool(tool: &CanonicalToolSpec) -> bool {
     if tool.name == "REPL" {
         return true;
@@ -325,6 +422,8 @@ pub fn is_code_mode_orchestrator_tool(tool: &CanonicalToolSpec) -> bool {
     if is_code_mode_custom_exec(tool)
         || is_opencode_execute_orchestrator_tool(tool)
         || is_omp_eval_orchestrator_tool(tool)
+        || is_pi_codemode_orchestrator_tool(tool)
+        || is_dsh_run_code_orchestrator_tool(tool)
     {
         return true;
     }

@@ -1422,7 +1422,8 @@ fn format_direct_tool_arguments(
         }
         if let Some(js_opts) = code_mode_js
             && (liftgate_types::session_key::is_codex_exec_orchestrator_tool(active_spec)
-                || liftgate_types::session_key::is_opencode_execute_orchestrator_tool(active_spec))
+                || liftgate_types::session_key::is_opencode_execute_orchestrator_tool(active_spec)
+                || liftgate_types::session_key::is_pi_codemode_orchestrator_tool(active_spec))
             && let Some(Value::String(raw_code)) = map.get_mut("code")
         {
             let normalized = normalize_code_mode_exec_js_with_options(raw_code, js_opts);

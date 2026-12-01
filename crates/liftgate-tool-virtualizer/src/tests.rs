@@ -2183,3 +2183,100 @@ fn codex_exec_strips_undeclared_tool_summary_and_heals_shell_interpolations() {
         other => panic!("expected ForwardToClient, got {other:?}"),
     }
 }
+
+#[test]
+fn pi_and_dsh_route_their_own_tool_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    let pi_tools = [
+        fn_tool(
+            "codemode",
+            "QuickJS Code Mode",
+            json!({
+                "type":"object", "properties":{"code":{"type":"string"}}, "required":["code"]
+            }),
+        ),
+        fn_tool(
+            "edit",
+            "Edit file",
+            json!({
+                "type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array"}},
+                "required":["path","edits"]
+            }),
+        ),
+    ];
+    let pi = partition_tools_for_mcp(&pi_tools, &mut NoopSpillSink);
+    assert_eq!(pi.profile_id, "pi");
+    let VirtualizedCallDecision::ForwardToClient { arguments, .. } = pi.routing_table.resolve_call(
+        "codemode",
+        &json!({"code": "// @options: {}\ntext(btoa('ok'));"}),
+        &pi_tools,
+    ) else {
+        return Err("Pi should route the codemode call".into());
+    };
+    let payload: Value = serde_json::from_str(&arguments)?;
+    assert!(
+        payload
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| code.starts_with("// @options: {}\nglobalThis.btoa"))
+    );
+    assert!(matches!(
+        pi.routing_table.resolve_call(
+            "edit",
+            &json!({"path":"example.txt","edits":[{"oldText":"a","newText":"b"}]}),
+            &pi_tools,
+        ),
+        VirtualizedCallDecision::ForwardToClient {
+            patch_repaired: false,
+            ..
+        }
+    ));
+
+    let dsh_tools = [
+        fn_tool(
+            "run_code",
+            "Execute a TypeScript program against the available tools.",
+            json!({
+                "type":"object","properties":{"code":{"type":"string"},"description":{"type":"string"}},
+                "required":["code","description"]
+            }),
+        ),
+        fn_tool(
+            "apply_patch",
+            "Apply V4A patch",
+            json!({
+                "type":"object","properties":{"input":{"type":"string"}},"required":["input"]
+            }),
+        ),
+    ];
+    let dsh = partition_tools_for_mcp(&dsh_tools, &mut NoopSpillSink);
+    assert_eq!(dsh.profile_id, "dsh");
+    let source = "const values: string[] = [btoa('x')]; inspect(values);";
+    let VirtualizedCallDecision::ForwardToClient { arguments, .. } =
+        dsh.routing_table.resolve_call(
+            "run_code",
+            &json!({"code":source,"description":"Inspect a list"}),
+            &dsh_tools,
+        )
+    else {
+        return Err("DSH should route the PTC call".into());
+    };
+    let payload: Value = serde_json::from_str(&arguments)?;
+    assert_eq!(payload.get("code").and_then(Value::as_str), Some(source));
+    assert!(matches!(
+        dsh.routing_table.resolve_call(
+            "apply_patch",
+            &json!({"input":"*** Begin Patch\n*** Add File: hello.txt\n+hi\n"}),
+            &dsh_tools,
+        ),
+        VirtualizedCallDecision::ForwardToClient {
+            patch_repaired: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        dsh.routing_table
+            .resolve_call("apply_patch", &json!({"input":"not a patch"}), &dsh_tools,),
+        VirtualizedCallDecision::LocalReply { is_error: true, .. }
+    ));
+    Ok(())
+}

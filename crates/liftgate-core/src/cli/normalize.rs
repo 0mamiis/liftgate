@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use liftgate_harness::{
     claude::rewrite_claude_session_aliases, codex::rewrite_codex_session_aliases,
     omp::rewrite_omp_session_aliases, opencode::rewrite_opencode_session_aliases,
+    pi::rewrite_pi_session_aliases,
 };
 
 /// Normalizes `liftgate claude ...` and `liftgate codex ...` argv sequences so callers can pass
@@ -120,7 +121,10 @@ pub fn normalize_harness_args(raw_args: impl IntoIterator<Item = OsString>) -> V
             HarnessSubcommand::Codex => rewrite_codex_session_aliases(&mut child_args),
             HarnessSubcommand::Opencode => rewrite_opencode_session_aliases(&mut child_args),
             HarnessSubcommand::Omp => rewrite_omp_session_aliases(&mut child_args),
-            HarnessSubcommand::ClaudeDesktop | HarnessSubcommand::CodexApp => {}
+            HarnessSubcommand::Pi => rewrite_pi_session_aliases(&mut child_args),
+            HarnessSubcommand::Dsh
+            | HarnessSubcommand::ClaudeDesktop
+            | HarnessSubcommand::CodexApp => {}
         }
     }
 
@@ -144,6 +148,8 @@ enum HarnessSubcommand {
     CodexApp,
     Opencode,
     Omp,
+    Pi,
+    Dsh,
 }
 
 impl HarnessSubcommand {
@@ -155,6 +161,8 @@ impl HarnessSubcommand {
             "codex-app" | "cxa" | "codex-desktop" => Some(Self::CodexApp),
             "opencode" | "oc" => Some(Self::Opencode),
             "omp" | "oh-my-pi" => Some(Self::Omp),
+            "pi" | "pi-agent" => Some(Self::Pi),
+            "dsh" | "deepseek-harness" => Some(Self::Dsh),
             _ => None,
         }
     }
@@ -163,7 +171,10 @@ impl HarnessSubcommand {
 fn detect_desktop_mode(kind: HarnessSubcommand, pre_dd: &[OsString]) -> bool {
     match kind {
         HarnessSubcommand::ClaudeDesktop | HarnessSubcommand::CodexApp => true,
-        HarnessSubcommand::Opencode | HarnessSubcommand::Omp => false,
+        HarnessSubcommand::Opencode
+        | HarnessSubcommand::Omp
+        | HarnessSubcommand::Pi
+        | HarnessSubcommand::Dsh => false,
         HarnessSubcommand::Codex => pre_dd
             .iter()
             .any(|t| matches!(t.to_str(), Some("--app" | "--desktop"))),
@@ -269,6 +280,32 @@ fn harness_value_flags(kind: HarnessSubcommand) -> &'static [&'static str] {
             "--fast-model",
             "--omp-bin",
         ],
+        HarnessSubcommand::Pi => &[
+            "--state-dir",
+            "--listen",
+            "--remote",
+            "--api-key",
+            "-P",
+            "--provider",
+            "--opt",
+            "-m",
+            "--model",
+            "--fast-model",
+            "--pi-bin",
+        ],
+        HarnessSubcommand::Dsh => &[
+            "--state-dir",
+            "--listen",
+            "--remote",
+            "--api-key",
+            "-P",
+            "--provider",
+            "--opt",
+            "-m",
+            "--model",
+            "--fast-model",
+            "--dsh-bin",
+        ],
     }
 }
 
@@ -336,6 +373,7 @@ fn harness_bool_flags(kind: HarnessSubcommand, is_desktop_mode: bool) -> &'stati
             "--code-mode-only",
             "--no-code-mode",
         ],
+        HarnessSubcommand::Pi | HarnessSubcommand::Dsh => &["--no-bypass", "--no-code-mode"],
     }
 }
 
@@ -458,6 +496,32 @@ fn native_single_value_flags(kind: HarnessSubcommand) -> &'static [&'static str]
             "--approval-mode",
             "--kind",
         ],
+        HarnessSubcommand::Pi => &[
+            "--mode",
+            "--system-prompt",
+            "--append-system-prompt",
+            "-n",
+            "--name",
+            "--session",
+            "--session-id",
+            "--fork",
+            "--session-dir",
+            "--agent-dir",
+            "--models",
+            "-t",
+            "--tools",
+            "-xt",
+            "--exclude-tools",
+            "--thinking",
+            "-e",
+            "--extension",
+            "--skill",
+            "--prompt-template",
+            "--theme",
+            "--tui-mode",
+            "--export",
+        ],
+        HarnessSubcommand::Dsh => &["--profile", "--from-default-profile", "--patch"],
         HarnessSubcommand::ClaudeDesktop | HarnessSubcommand::CodexApp => &[],
     }
 }

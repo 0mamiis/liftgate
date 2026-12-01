@@ -25,8 +25,9 @@
 
 Liftgate is a local gateway between coding agents (harnesses) and the models
 behind them. Codex CLI and App, Claude Code and Desktop, OpenCode, Oh My Pi
-(`omp`) and SDK code keep speaking OpenAI Responses or Anthropic Messages, and
-Liftgate runs each turn on the provider you choose. You drive it with `lg`
+(`omp`), Pi (`pi`), DeepSeek Harness (`dsh`) and SDK code keep speaking OpenAI
+Responses or Anthropic Messages, and Liftgate runs each turn on the provider
+you choose. You drive it with `lg`
 (the same program as `liftgate`), which bundles a CLI, a terminal dashboard
 and a web dashboard.
 
@@ -42,7 +43,8 @@ and a web dashboard.
 2. **Every model at its best in every harness.** Liftgate distills bulky
    system prompts, folds oversized tool catalogs into searchable namespace
    hubs, steers each harness's Code Mode (Codex `exec`, OpenCode `execute`,
-   Oh My Pi `eval`) and repairs broken scripts and patches before the harness
+   Oh My Pi `eval`, Pi `codemode`, DeepSeek Harness `run_code`) and repairs
+   broken scripts and patches before the harness
    runs them. It also handles each provider's specifics, such as Anthropic
    cache breakpoints, Gemini thought signatures and `previous_response_id`
    history. `passthrough` mode forwards the context verbatim so you can
@@ -212,7 +214,9 @@ lg cx                            # Codex CLI in this directory (lg cxa: Codex Ap
 lg cc                            # Claude Code (lg cd: Claude Desktop)
 lg oc                            # OpenCode
 lg omp                           # Oh My Pi
-lg cx resume                     # resume a session (also lg cc -r, lg oc -c, lg omp -c)
+lg pi                            # Pi (QuickJS codemode)
+lg dsh                           # DeepSeek Harness (web profile + PTC run_code)
+lg cx resume                     # resume a session (also lg cc -r, lg oc -c, lg omp -c, lg pi -c)
 ```
 
 Launchers start the background gateway if needed and leave your configs as

@@ -4,8 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-02
+
 ### Added
 
+- Launch Pi with `lg pi` and DeepSeek Harness with `lg dsh`. The launchers pass the selected gateway route, credentials and model catalog to the child session. The bundled DSH profiles support the PTC `run_code` executor.
+- Sync project or global configuration with `lg config pi` and `lg config dsh`. Project files reference keys in the launch environment. Global DSH uninstall restores the managed credential reference and preserves other current entries.
+- Pi and DSH appear in the dashboard, `lg doctor` and the opt-in idle update fleet. Liftgate uses their tool signatures to identify the harness and preserve workspace and Plan Mode instructions.
 - Failed tool calls are grouped by diagnostic category in the Tool Calls dashboard. The bounded, owner-only ledger survives restarts and is available through `GET /api/telemetry/tool-failures` and `POST /api/telemetry/tool-failures/clear`. The ledger stores metadata and category counts. Existing captures remain available for tool arguments and output.
 
 ### Fixed
