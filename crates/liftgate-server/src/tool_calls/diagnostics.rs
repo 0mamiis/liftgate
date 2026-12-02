@@ -19,11 +19,36 @@ pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -
         .trim_start();
     let (header, body) = failure.split_once('\n').unwrap_or((failure, ""));
     let header = header.trim();
+    let patch_text = patch_arguments.map(extract_patch_field);
+
     let mut out = if header.starts_with("Failed to find context '") {
-        format!(
+        let mut msg = format!(
             "apply_patch verification failed: {} (atomic: no files were modified).\n",
             header.get(..header.floor_char_boundary(400))?
-        )
+        );
+        if let Some(after_pfx) = header.strip_prefix("Failed to find context '")
+            && let Some((anchor, _)) = after_pfx.rsplit_once("' in ")
+            && let Some(ref patch) = patch_text
+        {
+            let anchor_occurrences = patch
+                .lines()
+                .filter(|line| {
+                    line.strip_prefix("@@ ")
+                        .is_some_and(|rest| rest.trim() == anchor.trim())
+                })
+                .count();
+            if anchor_occurrences > 1 {
+                msg.push_str(&format!(
+                    "  `@@ {}` appeared {anchor_occurrences} times; V4A searches monotonically forward from the previous hunk, so a second hunk with the same `@@ <header>` cannot match.\n",
+                    anchor.get(..anchor.floor_char_boundary(120)).unwrap_or_default()
+                ));
+            } else {
+                msg.push_str(
+                    "  `@@ <header>` must match a line at or after the previous hunk's position; prefer bare `@@` with 1-3 exact context lines.\n",
+                );
+            }
+        }
+        msg
     } else {
         let path = header
             .strip_prefix("Failed to find expected lines in ")?
@@ -37,8 +62,21 @@ pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -
             return None;
         }
         let path = path.get(..path.floor_char_boundary(200))?;
+        let hunk_loc = patch_text
+            .as_deref()
+            .and_then(|patch| locate_failed_hunk_in_patch(patch, expected))
+            .map(|(file_hunk_idx, file_hunk_total, global_idx, global_total)| {
+                if global_total > file_hunk_total {
+                    format!(
+                        "; failed at hunk {file_hunk_idx}/{file_hunk_total} of target (hunk {global_idx}/{global_total} overall)"
+                    )
+                } else {
+                    format!("; failed at hunk {file_hunk_idx}/{file_hunk_total}")
+                }
+            })
+            .unwrap_or_default();
         let mut out = format!(
-            "apply_patch verification failed: Failed to find expected lines in {path} (atomic: no files were modified; expected hunk had {count} line(s)).\n"
+            "apply_patch verification failed: Failed to find expected lines in {path} (atomic: no files were modified; expected hunk had {count} line(s){hunk_loc}).\n"
         );
         let mut append_lines = |lines: &mut dyn Iterator<Item = &str>| {
             for line in lines {
@@ -67,11 +105,15 @@ pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -
                 out.push('\n');
             }
         }
+        if count >= 35 {
+            out.push_str(
+                "Large monolithic hunk failed: do NOT regenerate a full-file diff; read the exact target slice (`mcp_lg_read_context_spill` if spilled) and use small `@@` hunks (1-3 context lines).\n",
+            );
+        }
         out
     };
 
-    if let Some(arguments) = patch_arguments {
-        let patch = extract_patch_field(arguments);
+    if let Some(ref patch) = patch_text {
         let mut targets = Vec::new();
         for path in patch.lines().filter_map(|line| {
             ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
@@ -105,6 +147,82 @@ pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -
     }
     out.push_str("[Hint: Re-read the target in the caller's workspace and use a small V4A hunk with exact unchanged context. V4A searches from the previous hunk's position.]");
     Some(out)
+}
+
+/// Matches `expected_body` (from Codex's verification error) against hunks in `patch` without
+/// touching the filesystem, returning `(1-based hunk in file, total hunks in file, 1-based global hunk, total global hunks)`.
+fn locate_failed_hunk_in_patch(
+    patch: &str,
+    expected_body: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let expected_lines: Vec<&str> = expected_body.lines().collect();
+    if expected_lines.is_empty() {
+        return None;
+    }
+    let mut file_hunks: Vec<(usize, Vec<&str>)> = Vec::new();
+    let mut cur_file_id = 0usize;
+    let mut in_update = false;
+    let mut cur_old: Option<Vec<&str>> = None;
+
+    for line in patch.lines() {
+        if line.starts_with("*** Update File: ") {
+            if let Some(old) = cur_old.take() {
+                file_hunks.push((cur_file_id, old));
+            }
+            cur_file_id += 1;
+            in_update = true;
+            continue;
+        }
+        if line.starts_with("*** ") {
+            if line != "*** End of File" && !line.starts_with("*** Move to: ") {
+                if let Some(old) = cur_old.take() {
+                    file_hunks.push((cur_file_id, old));
+                }
+                in_update = false;
+            }
+            continue;
+        }
+        if !in_update {
+            continue;
+        }
+        if line == "@@" || line.starts_with("@@ ") {
+            if let Some(old) = cur_old.take() {
+                file_hunks.push((cur_file_id, old));
+            }
+            cur_old = Some(Vec::new());
+            continue;
+        }
+        let bucket = cur_old.get_or_insert_with(Vec::new);
+        if let Some(rest) = line.strip_prefix([' ', '-']) {
+            bucket.push(rest);
+        } else if line.is_empty() {
+            bucket.push("");
+        }
+    }
+    if let Some(old) = cur_old.take() {
+        file_hunks.push((cur_file_id, old));
+    }
+
+    let global_total = file_hunks.len();
+    let matched_pos = file_hunks
+        .iter()
+        .position(|(_, old)| *old == expected_lines)?;
+    let target_file_id = file_hunks.get(matched_pos)?.0;
+    let file_total = file_hunks
+        .iter()
+        .filter(|(fid, _)| *fid == target_file_id)
+        .count();
+    let file_idx = file_hunks
+        .get(..=matched_pos)?
+        .iter()
+        .filter(|(fid, _)| *fid == target_file_id)
+        .count();
+    Some((
+        file_idx,
+        file_total,
+        matched_pos.saturating_add(1),
+        global_total,
+    ))
 }
 
 /// Script language of a CodeMode call when the arguments or tool kind reveal it.

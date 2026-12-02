@@ -524,6 +524,7 @@ fn coalesce_and_repair_v4a_patch(framed: &str) -> String {
     for op in &mut coalesced {
         if let V4aOp::Update { lines, .. } = op {
             normalize_update_hunk_headers(lines);
+            compact_and_split_update_hunks(lines);
         }
     }
 
@@ -589,20 +590,29 @@ fn parse_unified_hunk_header_trailing(line: &str) -> Option<&str> {
     Some(after_ranges.strip_prefix("@@")?.trim())
 }
 
-/// Normalizes unified-diff `@@ -L,C +L,C @@ <xfuncname>` headers across an `Update` file's hunks
-/// after coalescing and EOF reordering.
+/// Extracts the trailing context anchor from either a unified-diff header (`@@ -L,C +L,C @@ <ctx>`)
+/// or a native V4A hunk header (`@@` / `@@ <ctx>`).
+fn extract_hunk_header_anchor(line: &str) -> Option<&str> {
+    if line == "@@" {
+        return Some("");
+    }
+    if let Some(trailing) = parse_unified_hunk_header_trailing(line) {
+        return Some(trailing);
+    }
+    line.strip_prefix("@@ ").map(str::trim)
+}
+
+/// Normalizes unified-diff (`@@ -L,C +L,C @@ <xfuncname>`) and native V4A (`@@ <ctx>`) headers
+/// across an `Update` file's hunks after coalescing, splitting, and EOF reordering.
 ///
-/// `git diff` computes `<xfuncname>` by scanning backwards *before* the hunk start line, so a
-/// subsequent hunk often carries an enclosing or previous function header that an earlier hunk
-/// (or its trailing context) already consumed, or repeats the hunk's own first context line.
-/// Because V4A's file cursor advances monotonically, emitting `@@ <xfuncname>` again would fail
-/// with `Failed to find context '<xfuncname>'`. Whenever `<xfuncname>` was already seen in this
-/// file's earlier anchors/old-lines or matches the hunk's own first old-line, we collapse the
-/// unified header to bare `@@` and rely on the hunk's explicit context lines.
+/// Because V4A's file cursor advances monotonically, repeating an earlier `@@ <ctx>` anchor or
+/// duplicating the hunk's own first context/removed line fails with `Failed to find context`.
+/// Whenever `<ctx>` was already seen in earlier anchors/old-lines or matches the hunk's first
+/// old-line, we collapse the header to bare `@@` and rely on the hunk's explicit context lines.
 fn normalize_update_hunk_headers(lines: &mut [String]) {
     if !lines
         .iter()
-        .any(|line| parse_unified_hunk_header_trailing(line).is_some())
+        .any(|line| extract_hunk_header_anchor(line).is_some())
     {
         return;
     }
@@ -612,7 +622,7 @@ fn normalize_update_hunk_headers(lines: &mut [String]) {
         else {
             break;
         };
-        if let Some(trailing) = parse_unified_hunk_header_trailing(line) {
+        if let Some(trailing) = extract_hunk_header_anchor(line) {
             let drop_anchor = trailing.is_empty()
                 || seen_old_or_anchors.contains(trailing)
                 || following
@@ -628,14 +638,234 @@ fn normalize_update_hunk_headers(lines: &mut [String]) {
                 seen_old_or_anchors.insert(trailing.to_owned());
                 *line = format!("@@ {trailing}");
             }
-        } else if let Some(anchor) = line
-            .strip_prefix("@@ ")
-            .or_else(|| line.strip_prefix([' ', '-']))
-        {
+        } else if let Some(anchor) = line.strip_prefix([' ', '-']) {
             let anchor = anchor.trim();
             if !anchor.is_empty() {
                 seen_old_or_anchors.insert(anchor.to_owned());
             }
+        }
+    }
+}
+
+/// Minimum consecutive unchanged context lines between two edit clusters before splitting a
+/// single oversized V4A hunk into two surgical `@@` hunks.
+const SPLIT_INTERNAL_CONTEXT_RUN_MIN_LINES: usize = 7;
+
+/// Maximum outer unchanged context lines retained when the inner 3 lines adjacent to the edit
+/// already form a strong, unambiguous anchor.
+const MAX_OUTER_CONTEXT_LINES_BEFORE_TRIM: usize = 4;
+const SURGICAL_CONTEXT_KEEP_LINES: usize = 3;
+
+struct ParsedUpdateHunk {
+    header: Option<String>,
+    body: Vec<String>,
+    has_eof: bool,
+}
+
+fn is_trivial_structural_line(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "" | "{"
+            | "}"
+            | "};"
+            | "},"
+            | ")"
+            | ");"
+            | "),"
+            | "]"
+            | "];"
+            | "],"
+            | "else {"
+            | "} else {"
+            | "break;"
+            | "continue;"
+            | "return;"
+            | "Ok(())"
+            | "---"
+            | "```"
+    )
+}
+
+fn context_slice_is_strong_anchor(ctx_lines: &[String]) -> bool {
+    let mut meaningful_chars = 0usize;
+    let mut max_line_chars = 0usize;
+    for line in ctx_lines {
+        let content = line
+            .strip_prefix([' ', '-'])
+            .unwrap_or(line.as_str())
+            .trim();
+        if is_trivial_structural_line(content) {
+            continue;
+        }
+        let non_ws = content.chars().filter(|c| !c.is_whitespace()).count();
+        meaningful_chars = meaningful_chars.saturating_add(non_ws);
+        max_line_chars = max_line_chars.max(non_ws);
+    }
+    meaningful_chars >= 26 && max_line_chars >= 14
+}
+
+/// Splits bloated multi-edit hunks across long unchanged ` ` runs (`>= 7` lines) and trims
+/// excessive outer context (`> 4` lines) down to the 3 nearest lines when those 3 lines already
+/// form a high-entropy anchor, preventing stale lines far from the edit site from aborting the
+/// entire atomic `apply_patch` call.
+fn compact_and_split_update_hunks(lines: &mut Vec<String>) {
+    if lines.len() <= MAX_OUTER_CONTEXT_LINES_BEFORE_TRIM + 2 {
+        return;
+    }
+    let mut raw_hunks: Vec<ParsedUpdateHunk> = Vec::new();
+    for line in mem::take(lines) {
+        if line == "@@" || line.starts_with("@@ ") {
+            raw_hunks.push(ParsedUpdateHunk {
+                header: Some(line),
+                body: Vec::new(),
+                has_eof: false,
+            });
+            continue;
+        }
+        if line == "*** End of File" {
+            if let Some(last) = raw_hunks.last_mut() {
+                last.has_eof = true;
+            }
+            continue;
+        }
+        if raw_hunks.is_empty() {
+            raw_hunks.push(ParsedUpdateHunk {
+                header: None,
+                body: Vec::new(),
+                has_eof: false,
+            });
+        }
+        if let Some(cur) = raw_hunks.last_mut() {
+            cur.body.push(line);
+        }
+    }
+
+    let mut split_hunks: Vec<ParsedUpdateHunk> = Vec::with_capacity(raw_hunks.len());
+    for hunk in raw_hunks {
+        split_hunk_on_long_context_runs(hunk, &mut split_hunks);
+    }
+
+    for hunk in &mut split_hunks {
+        trim_excess_outer_hunk_context(hunk);
+    }
+
+    for hunk in split_hunks {
+        if let Some(hdr) = hunk.header {
+            lines.push(hdr);
+        }
+        lines.extend(hunk.body);
+        if hunk.has_eof {
+            lines.push("*** End of File".to_owned());
+        }
+    }
+}
+
+fn split_hunk_on_long_context_runs(hunk: ParsedUpdateHunk, out: &mut Vec<ParsedUpdateHunk>) {
+    let ParsedUpdateHunk {
+        mut header,
+        body,
+        has_eof,
+    } = hunk;
+    let has_change = body.iter().any(|l| l.starts_with(['+', '-']));
+    if !has_change || body.len() < SPLIT_INTERNAL_CONTEXT_RUN_MIN_LINES + 2 {
+        out.push(ParsedUpdateHunk {
+            header,
+            body,
+            has_eof,
+        });
+        return;
+    }
+
+    let mut seg_start = 0usize;
+    let mut idx = 0usize;
+    let mut saw_change_in_seg = false;
+    while idx < body.len() {
+        if !body.get(idx).is_some_and(|line| line.starts_with(' ')) {
+            saw_change_in_seg = true;
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while body.get(idx).is_some_and(|line| line.starts_with(' ')) {
+            idx += 1;
+        }
+        let run_end = idx;
+        let run_len = run_end - run_start;
+        let has_later_change = body
+            .get(run_end..)
+            .is_some_and(|rest| rest.iter().any(|l| l.starts_with(['+', '-'])));
+        if saw_change_in_seg
+            && has_later_change
+            && run_len >= SPLIT_INTERNAL_CONTEXT_RUN_MIN_LINES
+            && let Some(right_head) =
+                body.get(run_end.saturating_sub(SURGICAL_CONTEXT_KEEP_LINES)..run_end)
+            && context_slice_is_strong_anchor(right_head)
+        {
+            let left_end = run_start + SURGICAL_CONTEXT_KEEP_LINES;
+            if let Some(left_slice) = body.get(seg_start..left_end) {
+                out.push(ParsedUpdateHunk {
+                    header: header.take().or_else(|| Some("@@".to_owned())),
+                    body: left_slice.to_vec(),
+                    has_eof: false,
+                });
+            }
+            header = Some("@@".to_owned());
+            seg_start = run_end - SURGICAL_CONTEXT_KEEP_LINES;
+            saw_change_in_seg = false;
+        }
+    }
+
+    if let Some(rem) = body.get(seg_start..) {
+        out.push(ParsedUpdateHunk {
+            header,
+            body: rem.to_vec(),
+            has_eof,
+        });
+    }
+}
+
+fn trim_excess_outer_hunk_context(hunk: &mut ParsedUpdateHunk) {
+    let Some(first_change) = hunk.body.iter().position(|l| l.starts_with(['+', '-'])) else {
+        return;
+    };
+    if first_change > MAX_OUTER_CONTEXT_LINES_BEFORE_TRIM {
+        let keep_start = first_change - SURGICAL_CONTEXT_KEEP_LINES;
+        if hunk
+            .body
+            .get(keep_start..first_change)
+            .is_some_and(context_slice_is_strong_anchor)
+        {
+            hunk.body.drain(..keep_start);
+            if hunk.header.is_none() {
+                hunk.header = Some("@@".to_owned());
+            }
+        }
+    }
+
+    if hunk.has_eof {
+        return;
+    }
+    let Some(last_change) = hunk.body.iter().rposition(|l| l.starts_with(['+', '-'])) else {
+        return;
+    };
+    let trail_start = last_change + 1;
+    let trail_len = hunk.body.len().saturating_sub(trail_start);
+    if trail_len > MAX_OUTER_CONTEXT_LINES_BEFORE_TRIM {
+        let keep_end = trail_start + SURGICAL_CONTEXT_KEEP_LINES;
+        let head_or_del_anchor = hunk.body.get(..=last_change).is_some_and(|pre| {
+            let old_lines: Vec<String> = pre
+                .iter()
+                .filter(|l| l.starts_with([' ', '-']))
+                .cloned()
+                .collect();
+            context_slice_is_strong_anchor(&old_lines)
+        });
+        let trail_anchor = hunk
+            .body
+            .get(trail_start..keep_end)
+            .is_some_and(context_slice_is_strong_anchor);
+        if head_or_del_anchor || trail_anchor {
+            hunk.body.truncate(keep_end);
         }
     }
 }
@@ -869,4 +1099,109 @@ pub fn unescape_lenient_json_string(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_repeated_and_redundant_native_v4a_hunk_headers() {
+        let raw = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: tests/integration/test_scroll/test.py\n",
+            "@@ def do_test_scroll_remote_snapshot_renewal():\n",
+            " def do_test_scroll_remote_snapshot_renewal():\n",
+            "-    old_setup()\n",
+            "+    new_setup()\n",
+            "@@ def do_test_scroll_remote_snapshot_renewal():\n",
+            "     step_two()\n",
+            "-    old_assert()\n",
+            "+    new_assert()\n",
+            "@@ def do_test_scroll_remote_snapshot_renewal():\n",
+            "     step_three()\n",
+            "-    old_tail()\n",
+            "+    new_tail()\n",
+            "*** End Patch",
+        );
+        let normalized = normalize_apply_patch_text(raw);
+        assert_eq!(
+            normalized,
+            concat!(
+                "*** Begin Patch\n",
+                "*** Update File: tests/integration/test_scroll/test.py\n",
+                "@@\n",
+                " def do_test_scroll_remote_snapshot_renewal():\n",
+                "-    old_setup()\n",
+                "+    new_setup()\n",
+                "@@\n",
+                "     step_two()\n",
+                "-    old_assert()\n",
+                "+    new_assert()\n",
+                "@@\n",
+                "     step_three()\n",
+                "-    old_tail()\n",
+                "+    new_tail()\n",
+                "*** End Patch",
+            )
+        );
+        assert!(validate_apply_patch_preflight(&normalized).is_ok());
+    }
+
+    #[test]
+    fn trims_bloated_outer_context_and_splits_long_internal_unchanged_runs() {
+        let raw = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: crates/liftgate-server/src/telemetry.rs\n",
+            "@@\n",
+            "         let (capturing, stale_outer_line) = {\n",
+            "             let mut guard = self.lock_inner();\n",
+            "             guard.metrics.total_requests += 1;\n",
+            "             if guard.tool_calls.pending_count() > 0 {\n",
+            "                 guard.tool_calls.sweep_stale(now_ms);\n",
+            "                 let _ = guard.tool_calls.complete_from_messages(messages, now_ms);\n",
+            "             }\n",
+            "+            let pending_flush = guard.tool_calls.take_pending_failure_flush();\n",
+            "             guard.active_tasks.insert(task_id.clone(), snapshot);\n",
+            "             guard.metrics.active_requests = guard.active_tasks.len();\n",
+            "             let unrelated_middle_1 = compute_alpha();\n",
+            "             let unrelated_middle_2 = compute_beta();\n",
+            "             let unrelated_middle_3 = compute_gamma();\n",
+            "             let unrelated_middle_4 = compute_delta();\n",
+            "             let unrelated_middle_5 = compute_epsilon();\n",
+            "             let anchor_before_second_edit = guard.context_store.is_capturing();\n",
+            "-            old_call();\n",
+            "+            new_call(pending_flush);\n",
+            "             self.notify_change();\n",
+            "*** End Patch",
+        );
+        let normalized = normalize_apply_patch_text(raw);
+        assert!(!normalized.contains("stale_outer_line"));
+        assert!(!normalized.contains("unrelated_middle_2"));
+        assert_eq!(
+            normalized.lines().filter(|&l| l == "@@").count(),
+            2,
+            "expected long internal context run to split into 2 surgical hunks:\n{normalized}"
+        );
+        assert!(validate_apply_patch_preflight(&normalized).is_ok());
+    }
+
+    #[test]
+    fn preserves_low_entropy_brace_only_context_lines_without_trimming() {
+        let raw = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/lib.rs\n",
+            "@@\n",
+            "                 }\n",
+            "             }\n",
+            "         }\n",
+            "     }\n",
+            " }\n",
+            "-const OLD: usize = 1;\n",
+            "+const OLD: usize = 2;\n",
+            "*** End Patch",
+        );
+        let normalized = normalize_apply_patch_text(raw);
+        assert_eq!(normalized, raw);
+    }
 }

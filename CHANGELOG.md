@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **V4A `apply_patch` header deduplication, hunk splitting, and failure diagnostics**: `normalize_apply_patch_text` now strips duplicate or redundant native V4A `@@ <header>` anchors (in addition to unified-diff `xfuncname` headers), splits oversized multi-edit hunks across long runs of unchanged context lines, and trims bloated outer context when adjacent lines already form a high-entropy anchor. `diagnose_apply_patch_failure` pinpoints the failing hunk ordinal without touching caller paths on the gateway and warns against regenerating monolithic full-file diffs.
+- **Codex Desktop (`codex_desktop`) working indicator during slow tool calls**: `is_interactive_codex_ui` now recognizes `originator: codex_desktop` and `codex_tui` alongside `codex-tui`, `codex_vscode`, and `Codex Desktop` so pre-tool commentary closes on idle pause and restores the UI working indicator while large tool calls generate.
+- **Code Mode `String.raw` heredoc & empty `${}` template healing**: `liftgate-codemode-js` rejects empty `${}` interpolations, avoids splitting multi-line broken templates on prose `in` / `instanceof` tokens, and losslessly rewrites broken `String.raw` heredocs without injecting literal backslashes before backticks or regex braces.
+
 ## [0.3.10] - 2026-12-02
 
 ### Changed

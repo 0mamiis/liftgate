@@ -544,7 +544,8 @@ pub(super) fn truncate_head_tail_lines_from_source<S: TruncationSpillSink>(
     // For oversized tool outputs, rescue buried compiler/test failure lines from the omitted
     // middle so the model sees root-cause diagnostics inline without an extra file-read turn.
     let mut diag_excerpt: Option<String> = None;
-    if matches!(kind_label, "tool output" | "archival tool output")
+    if (matches!(kind_label, "tool output" | "archival tool output")
+        || kind_label.starts_with("tool_result:"))
         && usable >= 2_400
         && omitted_slice.contains('\n')
     {
@@ -586,7 +587,7 @@ pub(super) fn truncate_head_tail_lines_from_source<S: TruncationSpillSink>(
         let omitted_lines = last_omitted.saturating_sub(first_omitted) + 1;
         if let Some(path) = &spilled_path {
             format!(
-                "\n... [Gateway truncated {kind_label}: {total_bytes} bytes ({total_lines} lines) total; omitted middle {omitted_bytes} bytes ({omitted_lines} lines, lines {first_omitted}..={last_omitted}) to fit single-turn limit. Full lossless content saved locally at `{path}` — beginning and end are preserved intact; inspect `{path}` (e.g. lines {first_omitted}..={last_omitted}, or in 0-RTT via `mcp_lg_read_context_spill`) if the omitted middle section is needed.] ...\n"
+                "\n... [Gateway truncated {kind_label}: {total_bytes} bytes ({total_lines} lines) total; omitted middle {omitted_bytes} bytes ({omitted_lines} lines, lines {first_omitted}..={last_omitted}) to fit single-turn limit. Full lossless content saved locally at `{path}` — beginning and end are preserved intact; inspect `{path}` (e.g. lines {first_omitted}..={last_omitted}, or in 0-RTT via `mcp_lg_read_context_spill`) if the omitted middle section is needed (always read omitted lines before patching across them).] ...\n"
             )
         } else {
             format!(

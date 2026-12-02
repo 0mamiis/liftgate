@@ -5,8 +5,8 @@ use super::*;
 // ============================================================================
 
 /// Codex names the client in an `originator` header on every model request: `codex-tui`,
-/// `codex_vscode` and `Codex Desktop` are interactive UIs, while `codex exec` (`codex_exec`)
-/// and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
+/// `codex_tui`, `codex_vscode`, `codex_desktop` and `Codex Desktop` are interactive UIs, while
+/// `codex exec` (`codex_exec`) and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
 /// (`x-openai-subagent`) hand their final answer to the parent agent, so they count as
 /// non-interactive too.
 pub(super) fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
@@ -17,7 +17,10 @@ pub(super) fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
         .get("originator")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|originator| {
-            matches!(originator, "codex-tui" | "codex_vscode") || originator.starts_with("Codex ")
+            matches!(
+                originator,
+                "codex-tui" | "codex_tui" | "codex_vscode" | "codex_desktop"
+            ) || originator.starts_with("Codex ")
         })
 }
 
@@ -283,4 +286,43 @@ pub(super) fn check_auth_with_query(
         return Ok(());
     }
     Err(GatewayError::Unauthorized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn interactive_codex_ui_recognizes_desktop_variants_and_rejects_headless_or_subagents() {
+        for interactive in [
+            "codex-tui",
+            "codex_tui",
+            "codex_vscode",
+            "codex_desktop",
+            "Codex Desktop",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("originator", HeaderValue::from_static(interactive));
+            assert!(
+                is_interactive_codex_ui(&headers),
+                "{interactive} must be treated as an interactive Codex UI"
+            );
+
+            headers.insert("x-openai-subagent", HeaderValue::from_static("1"));
+            assert!(
+                !is_interactive_codex_ui(&headers),
+                "subagent header must disable interactive commentary closing for {interactive}"
+            );
+        }
+
+        for non_interactive in ["codex_exec", "codex_sdk_ts", "codex_cli_rs"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("originator", HeaderValue::from_static(non_interactive));
+            assert!(
+                !is_interactive_codex_ui(&headers),
+                "{non_interactive} must not be treated as an interactive Codex UI"
+            );
+        }
+    }
 }

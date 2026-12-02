@@ -113,7 +113,7 @@ pub fn apply_patch_input_schema() -> Value {
         "properties": {
             "patch": {
                 "type": "string",
-                "description": "Raw V4A patch text starting with '*** Begin Patch' and ending with '*** End Patch'. Keep '@@' hunks surgical (1-3 exact context lines) and combine multiple edits to the same file under a single '*** Update File: <path>' header."
+                "description": "Raw V4A patch text starting with '*** Begin Patch' and ending with '*** End Patch'. Keep '@@' hunks surgical (1-3 exact context lines per hunk; split distant edits into separate bare '@@' hunks without repeating '@@ <header>') and combine edits to the same file under a single '*** Update File: <path>' header."
             }
         },
         "required": ["patch"]

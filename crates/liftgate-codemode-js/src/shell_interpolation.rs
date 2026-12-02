@@ -174,6 +174,9 @@ fn single_line_braced_expression(src: &str, start: usize) -> Option<&str> {
 }
 
 fn is_unmistakable_shell_param_expansion(expr: &str) -> bool {
+    if expr.is_empty() {
+        return true;
+    }
     let (parameter, rest) = match expr.as_bytes().first() {
         Some(b'#' | b'!') => {
             let Some(after_prefix) = expr.get(1..) else {
