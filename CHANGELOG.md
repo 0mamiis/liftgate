@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow positive `max_uses` iteration caps (such as Claude Code and Claude Desktop's built-in `WebSearch` `max_uses: 8`) on closed web-search dialects while still rejecting `max_uses: 0`, domain filters, and offline restrictions (#54).
+- Unwrap Google Search `https://vertexaisearch.cloud.google.com/grounding-api-redirect/` tokens via allowlisted non-following `HEAD` `Location` probes in a dedicated `liftgate-grounding-redirect` crate so `WebSearch` -> `WebFetch` workflows in Claude Code and Claude Desktop receive direct destination URLs in both `web_search_tool_result` and `Sources:` without fetching target pages (#54).
+
 ## [0.3.13] - 2026-12-03
 
 ### Fixed

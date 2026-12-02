@@ -160,10 +160,12 @@ pub(super) fn build_openai_responses_request(
         if policy.offline_only {
             tool["external_web_access"] = Value::Bool(false);
         }
-        let limits = if policy.search == Default::default() {
-            &policy.fetch
+        let search = policy.search.without_positive_max_uses();
+        let fetch = policy.fetch.without_positive_max_uses();
+        let limits = if search == Default::default() {
+            &fetch
         } else {
-            &policy.search
+            &search
         };
         if !limits.allowed_domains.is_empty() || !limits.blocked_domains.is_empty() {
             tool["filters"] = json!(limits);

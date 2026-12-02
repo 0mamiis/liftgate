@@ -138,6 +138,8 @@ pub(super) struct TurnStreamState {
     pub(super) latest_context_used: u64,
     pub(super) step_thought_chars: usize,
     pub(super) step_text_chars: usize,
+    pub(super) grounding_rewriter: Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
+    pub(super) grounding_deadline: Instant,
 }
 
 impl TurnStreamState {
@@ -164,6 +166,51 @@ impl TurnStreamState {
             latest_context_used: initial_context_used,
             step_thought_chars: 0,
             step_text_chars: 0,
+            grounding_rewriter: None,
+            grounding_deadline: Instant::now(),
+        }
+    }
+
+    pub(super) fn attach_grounding_rewriter(
+        mut self,
+        task_guard: &ActiveTaskGuard,
+        optimization: &OptimizationPolicy,
+        deadline: Instant,
+    ) -> Self {
+        self.grounding_deadline = deadline;
+        if !matches!(
+            optimization.mode(),
+            liftgate_types::provider::OptimizationMode::Passthrough
+        ) {
+            let pid = task_guard.provider_id();
+            let reg = task_guard.hub().provider_registry();
+            let (proxy, force_direct) = reg.proxy_config_for(&pid);
+            self.grounding_rewriter = Some(reg.grounding_redirects().rewriter(proxy, force_direct));
+        }
+        self
+    }
+
+    pub(super) async fn rewrite_grounding_delta<'a>(
+        &mut self,
+        delta: &'a str,
+        cancel: &CancellationToken,
+    ) -> std::borrow::Cow<'a, str> {
+        if !self.seen_search_ids.is_empty()
+            && let Some(ref mut rw) = self.grounding_rewriter
+        {
+            rw.push_chunk(delta, self.grounding_deadline, cancel).await
+        } else {
+            std::borrow::Cow::Borrowed(delta)
+        }
+    }
+
+    pub(super) async fn finish_grounding_tail(&mut self, cancel: &CancellationToken) -> String {
+        if let Some(ref mut rw) = self.grounding_rewriter
+            && rw.has_pending_tail()
+        {
+            rw.finish(self.grounding_deadline, cancel).await
+        } else {
+            String::new()
         }
     }
 
@@ -235,8 +282,34 @@ pub(super) async fn emit_commentary_boundary_if_needed(
     events_tx: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
 ) -> bool {
+    let tail = state.finish_grounding_tail(cancel).await;
+    if !tail.is_empty() {
+        state.push_visible_text(&tail, false);
+        if !send_cancel_safe(events_tx, TurnEvent::TextDelta(tail), cancel).await {
+            return false;
+        }
+    }
     if state.flush_commentary_part() {
         return send_cancel_safe(events_tx, TurnEvent::CommentaryBoundary, cancel).await;
+    }
+    true
+}
+
+pub(super) async fn flush_pending_grounding_text(
+    req: &NormalizedTurnRequest,
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    cancel: &CancellationToken,
+) -> bool {
+    let tail = state.finish_grounding_tail(cancel).await;
+    if !tail.is_empty() {
+        let allow_idle_flush = allows_idle_commentary(req);
+        task_guard.record_text(&tail);
+        state.push_visible_text(&tail, allow_idle_flush);
+        if !send_cancel_safe(events_tx, TurnEvent::TextDelta(tail), cancel).await {
+            return false;
+        }
     }
     true
 }

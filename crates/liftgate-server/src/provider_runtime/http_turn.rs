@@ -443,6 +443,21 @@ pub(super) async fn execute_stateless_http_turn(
             let mut step_text = String::new();
             let mut emitted_raw_calls: Vec<(String, String, String, bool)> = Vec::new();
             let mut stream_err: Option<PlatformApiError> = None;
+            let mut gemini_grounding_rewriter =
+                (matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
+                    && req.enable_native_web_search
+                    && hosted_web
+                    && !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough))
+                .then(|| {
+                    telemetry_for_worker
+                        .provider_registry()
+                        .grounding_redirects()
+                        .rewriter(
+                            resolved.effective_proxy.clone(),
+                            resolved.profile.force_direct_proxy,
+                        )
+                });
+            let grounding_deadline = tokio::time::Instant::from_std(turn_deadline);
 
             loop {
                 tokio::select! {
@@ -479,9 +494,18 @@ pub(super) async fn execute_stateless_http_turn(
                                         events_tx.send(TurnEvent::RedactedThinking(data)).await;
                                 }
                                 NativeStreamEvent::TextDelta(d) => {
-                                    step_text.push_str(&d);
-                                    task_guard.record_text(&d);
-                                    let _ = events_tx.send(TurnEvent::TextDelta(d)).await;
+                                    let d = if let Some(ref mut rw) = gemini_grounding_rewriter {
+                                        rw.push_chunk(&d, grounding_deadline, &cancel_child)
+                                            .await
+                                            .into_owned()
+                                    } else {
+                                        d
+                                    };
+                                    if !d.is_empty() {
+                                        step_text.push_str(&d);
+                                        task_guard.record_text(&d);
+                                        let _ = events_tx.send(TurnEvent::TextDelta(d)).await;
+                                    }
                                 }
                                 NativeStreamEvent::HostedFetchResult { url, content } => {
                                     let fetch = HostedWebActivity::Fetch { id: String::new(), url, pattern: None };
@@ -534,6 +558,18 @@ pub(super) async fn execute_stateless_http_turn(
                                     total_usage.total_tokens = total_usage.total_tokens.saturating_add(u.total_tokens);
                                 }
                                 NativeStreamEvent::AnswerComplete => {
+                                    if let Some(ref mut rw) = gemini_grounding_rewriter
+                                        && rw.has_pending_tail()
+                                    {
+                                        let tail =
+                                            rw.finish(grounding_deadline, &cancel_child).await;
+                                        if !tail.is_empty() {
+                                            step_text.push_str(&tail);
+                                            task_guard.record_text(&tail);
+                                            let _ =
+                                                events_tx.send(TurnEvent::TextDelta(tail)).await;
+                                        }
+                                    }
                                     let _ = events_tx.send(TurnEvent::AnswerComplete).await;
                                 }
                                 NativeStreamEvent::Completed { stop_reason } => {
@@ -576,6 +612,17 @@ pub(super) async fn execute_stateless_http_turn(
                 );
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
                 return;
+            }
+
+            if let Some(ref mut rw) = gemini_grounding_rewriter
+                && rw.has_pending_tail()
+            {
+                let tail = rw.finish(grounding_deadline, &cancel_child).await;
+                if !tail.is_empty() {
+                    step_text.push_str(&tail);
+                    task_guard.record_text(&tail);
+                    let _ = events_tx.send(TurnEvent::TextDelta(tail)).await;
+                }
             }
 
             if emitted_raw_calls.is_empty() {

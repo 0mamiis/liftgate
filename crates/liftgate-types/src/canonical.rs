@@ -248,6 +248,25 @@ pub struct HostedWebLimits {
     pub options: serde_json::Map<String, serde_json::Value>,
 }
 
+impl HostedWebLimits {
+    /// Clears a positive `max_uses` budget while retaining `Some(0)` and all domain or
+    /// dialect-specific restrictions.
+    ///
+    /// Anthropic harnesses (`WebSearch` in Claude Code / Claude Desktop sends `max_uses: 8`)
+    /// attach a positive per-turn iteration cap by default; closed dialects cannot cap internal
+    /// provider search iterations mid-turn, whereas `max_uses: Some(0)`, domain filters and
+    /// extra options restrict reachable content and must never be dropped silently.
+    #[must_use]
+    pub fn without_positive_max_uses(&self) -> Self {
+        Self {
+            max_uses: self.max_uses.filter(|&n| n == 0),
+            allowed_domains: self.allowed_domains.clone(),
+            blocked_domains: self.blocked_domains.clone(),
+            options: self.options.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct HostedWebPolicy {
     pub search: HostedWebLimits,
@@ -265,16 +284,18 @@ impl HostedWebPolicy {
     ) -> Result<(), crate::error::ProtocolError> {
         use crate::provider::ProviderDriverKind as D;
         let empty = HostedWebLimits::default();
+        let search = self.search.without_positive_max_uses();
+        let fetch = self.fetch.without_positive_max_uses();
         let supported = match driver {
             D::AnthropicMessages => !self.offline_only,
             D::OpenAiResponses => {
-                (self.search == empty || self.fetch == empty || self.search == self.fetch)
-                    && [&self.search, &self.fetch]
+                (search == empty || fetch == empty || search == fetch)
+                    && [&search, &fetch]
                         .iter()
                         .all(|l| l.max_uses.is_none() && l.options.is_empty())
             }
             D::GoogleGemini | D::AgyAcp | D::CodexAppServer | D::GrokAcp => {
-                !self.offline_only && self.fetch == empty && self.search == empty
+                !self.offline_only && fetch == empty && search == empty
             }
         };
         if supported {
@@ -846,7 +867,7 @@ pub fn extract_markdown_links(text: &str) -> Vec<MarkdownLinkSpan> {
             let Some((_, after_mid)) = from_mid.split_at_checked(2) else {
                 break;
             };
-            if let Some(close_paren) = after_mid.find(')') {
+            if let Some(close_paren) = find_markdown_url_close_paren(after_mid) {
                 let Some((raw_url_part, from_close_paren)) =
                     after_mid.split_at_checked(close_paren)
                 else {
@@ -891,6 +912,24 @@ pub fn extract_markdown_links(text: &str) -> Vec<MarkdownLinkSpan> {
     }
 
     results
+}
+
+fn find_markdown_url_close_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'\n' | b'\r' => return None,
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    s.find(')')
 }
 
 /// Parses a `data:<mime>;base64,<payload>` URL into `(media_type, base64_data)`.

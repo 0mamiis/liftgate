@@ -61,10 +61,14 @@ fn write_temp_request_body(bytes: &[u8]) -> Result<TempBodyGuard, PlatformApiErr
 fn build_curl_stdin_config(req: &HttpRequestSpec, body_file: Option<&std::path::Path>) -> String {
     let mut cfg = String::with_capacity(1024);
     cfg.push_str(&format!("url = {}\n", escape_curl_config_string(&req.url)));
-    cfg.push_str(&format!(
-        "request = {}\n",
-        escape_curl_config_string(req.method)
-    ));
+    if req.method.eq_ignore_ascii_case("HEAD") {
+        cfg.push_str("head\n");
+    } else {
+        cfg.push_str(&format!(
+            "request = {}\n",
+            escape_curl_config_string(req.method)
+        ));
+    }
     for (k, v) in &req.headers {
         cfg.push_str(&format!(
             "header = {}\n",
@@ -408,5 +412,149 @@ pub(super) async fn send_curl_buffered(
         status: headers.status,
         retry_after_ms: headers.retry_after_ms,
         body,
+    })
+}
+
+pub(super) async fn send_curl_head(
+    req: HttpRequestSpec,
+) -> Result<HttpHeadResponse, PlatformApiError> {
+    let config_text = build_curl_stdin_config(&req, None);
+
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl_bin);
+    let connect_secs = req.connect_timeout.as_secs().max(1).to_string();
+    let max_secs = req.total_timeout.as_secs().max(1).to_string();
+    cmd.args([
+        "-sS",
+        "--proto",
+        "=http,https",
+        "--suppress-connect-headers",
+        "--connect-timeout",
+        &connect_secs,
+        "--max-time",
+        &max_secs,
+        "--config",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if req.force_direct_proxy && req.proxy.is_none() {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
+    configure_command_group(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| PlatformApiError::Transport {
+        message: "failed to spawn curl".to_owned(),
+        source: Some(e),
+    })?;
+    let _group = ProcessGroupGuard::attach(&child).ok();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(config_text.as_bytes()).await;
+        drop(stdin);
+    }
+    const MAX_CURL_HEAD_STDOUT_BYTES: usize = 64 * 1024;
+    const MAX_CURL_STDERR_BYTES: usize = 16 * 1024;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let read_res = timeout(req.total_timeout, async {
+        let stdout_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(pipe, &mut chunk)
+                        .await
+                        .map_err(|e| PlatformApiError::Transport {
+                            message: "curl stdout read failed".to_owned(),
+                            source: Some(e),
+                        })?;
+                    if n == 0 {
+                        break;
+                    }
+                    let Some(slice) = chunk.get(..n) else {
+                        break;
+                    };
+                    if buf.len().saturating_add(slice.len()) > MAX_CURL_HEAD_STDOUT_BYTES {
+                        return Err(PlatformApiError::Protocol {
+                            message: format!(
+                                "upstream curl HEAD headers exceeded {MAX_CURL_HEAD_STDOUT_BYTES} byte limit"
+                            ),
+                        });
+                    }
+                    buf.extend_from_slice(slice);
+                }
+            }
+            Ok::<Vec<u8>, PlatformApiError>(buf)
+        };
+        let stderr_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(pipe, &mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(slice) = chunk.get(..n) {
+                        let remaining = MAX_CURL_STDERR_BYTES.saturating_sub(buf.len());
+                        let take = remaining.min(slice.len());
+                        if let Some(sub) = slice.get(..take) {
+                            buf.extend_from_slice(sub);
+                        }
+                    }
+                }
+            }
+            Ok::<Vec<u8>, PlatformApiError>(buf)
+        };
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| PlatformApiError::Transport {
+                message: "curl wait failed".to_owned(),
+                source: Some(e),
+            })?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), PlatformApiError>((
+            status,
+            stdout_bytes,
+            stderr_bytes,
+        ))
+    })
+    .await;
+    let (exit_status, stdout_bytes, stderr_bytes) = match read_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            let _ = child.start_kill();
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            return Err(PlatformApiError::Timeout {
+                elapsed_ms: u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+    };
+
+    if !exit_status.success() && stdout_bytes.is_empty() {
+        return Err(PlatformApiError::Transport {
+            message: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
+            source: None,
+        });
+    }
+    let mut reader = BufReader::new(stdout_bytes.as_slice());
+    let headers = read_http_response_headers(&mut reader).await?;
+    Ok(HttpHeadResponse {
+        status: headers.status,
+        location: headers.location,
+        retry_after_ms: headers.retry_after_ms,
     })
 }

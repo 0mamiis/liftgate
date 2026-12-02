@@ -65,18 +65,26 @@ async fn emit_parsed_items_inner(
                     if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
                         && !clean_prefix.is_empty()
                     {
-                        let allow_idle_flush = allows_idle_commentary(req);
-                        task_guard.record_text(clean_prefix);
-                        state.push_visible_text(clean_prefix, allow_idle_flush);
-                        if !send_cancel_safe(
-                            events_tx,
-                            TurnEvent::TextDelta(clean_prefix.to_owned()),
-                            cancel,
-                        )
-                        .await
-                        {
-                            return false;
+                        let rewritten = state.rewrite_grounding_delta(clean_prefix, cancel).await;
+                        if !rewritten.is_empty() {
+                            let allow_idle_flush = allows_idle_commentary(req);
+                            task_guard.record_text(&rewritten);
+                            state.push_visible_text(&rewritten, allow_idle_flush);
+                            if !send_cancel_safe(
+                                events_tx,
+                                TurnEvent::TextDelta(rewritten.into_owned()),
+                                cancel,
+                            )
+                            .await
+                            {
+                                return false;
+                            }
                         }
+                    }
+                    if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel)
+                        .await
+                    {
+                        return false;
                     }
                     tracing::warn!(
                         "detected simulated role/tool-result boundary in assistant text; halting turn immediately"
@@ -86,11 +94,17 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
-                let allow_idle_flush = allows_idle_commentary(req);
-                task_guard.record_text(&delta);
-                state.push_visible_text(&delta, allow_idle_flush);
-                if !send_cancel_safe(events_tx, TurnEvent::TextDelta(delta), cancel).await {
-                    return false;
+                let rewritten = state
+                    .rewrite_grounding_delta(&delta, cancel)
+                    .await
+                    .into_owned();
+                if !rewritten.is_empty() {
+                    let allow_idle_flush = allows_idle_commentary(req);
+                    task_guard.record_text(&rewritten);
+                    state.push_visible_text(&rewritten, allow_idle_flush);
+                    if !send_cancel_safe(events_tx, TurnEvent::TextDelta(rewritten), cancel).await {
+                        return false;
+                    }
                 }
             }
             ParsedStreamItem::ToolCallStart { name, is_raw_input } => {
@@ -111,6 +125,9 @@ async fn emit_parsed_items_inner(
                     continue;
                 }
 
+                if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel).await {
+                    return false;
+                }
                 state.flush_text_part();
                 let matched_spec = req.client_tools.iter().find(|t| t.name == name);
                 let is_custom = match matched_spec {
@@ -181,6 +198,9 @@ async fn emit_parsed_items_inner(
                     continue;
                 }
 
+                if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel).await {
+                    return false;
+                }
                 state.flush_text_part();
                 state.emitted_client_tool = true;
 

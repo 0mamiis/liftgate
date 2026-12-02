@@ -852,6 +852,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-grounding-redirect"
+version = "0.3.13"
+dependencies = [
+ "liftgate-http-transport",
+ "liftgate-types",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "liftgate-harness"
 version = "0.3.13"
 dependencies = [
@@ -965,6 +976,7 @@ dependencies = [
  "liftgate-acp-banners",
  "liftgate-context-capture",
  "liftgate-desktop-catalog",
+ "liftgate-grounding-redirect",
  "liftgate-media-retention",
  "liftgate-provider-http",
  "liftgate-provider-quota",
