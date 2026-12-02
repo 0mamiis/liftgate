@@ -2,10 +2,15 @@ name: Syntax Check
 
 on:
   push:
-    branches: [ "**" ]
-    tags-ignore: [ "**" ]
+    branches: [ "main", "master" ]
   pull_request:
     branches: [ "main", "master" ]
+  workflow_dispatch:
+
+# Superseded PR revisions can stop. Each main push and manual run keeps its own checks.
+concurrency:
+  group: syntax-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -147,7 +152,12 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Cache Windows Rust dependencies
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+
       - name: Cache Rust dependencies
+        if: runner.os != 'Windows'
         uses: actions/cache@v6
         with:
           path: |
