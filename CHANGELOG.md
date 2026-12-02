@@ -4,10 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-03
+
 ### Fixed
 
-- Warm and tool-resumed `agy acp` sessions that stall silently before the first token now retire the wedged worker after 60–90 seconds and replay the turn onto a fresh session, while cold turns fail fast after 90–150 seconds instead of hanging up to the 30-minute turn ceiling.
-- Cancelling a multi-step `agy acp` MCP turn clamps cumulative token usage to the active window so warm sessions are not falsely retired as compacted on the next turn, and `session/close` calls on the background abort worker time out after 5 seconds.
+- When a warm or tool-resumed `agy acp` session stays silent for 60–90 seconds, Liftgate replays the conversation once on a fresh worker within the original deadline. Fresh workers that stay silent time out after 90–150 seconds. Output and upstream errors already queued at the deadline take precedence over replay.
+- Cancelling a multi-step `agy acp` MCP turn clamps cumulative token usage to the active window so warm sessions are not falsely retired as compacted on the next turn, and the background worker bounds each cancel or close operation to 5 seconds.
 
 ### Changed
 

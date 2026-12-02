@@ -153,6 +153,7 @@ pub(super) fn record_mcp_forwarded_tools(task_guard: &ActiveTaskGuard, handle: &
     reason = "internal helper wires promoted MCP continuation step without extra heap indirection"
 )]
 pub(super) fn spawn_resumed_mcp_continuation<B: AcpBackend>(
+    protocol: TaskProtocol,
     backend: Arc<B>,
     mut promoted: PromotedMcpSession,
     step_lease: SessionLeaseGuard<B>,
@@ -295,6 +296,7 @@ pub(super) fn spawn_resumed_mcp_continuation<B: AcpBackend>(
         let sid = step_lease.session_id().clone();
         let raw_lease = step_lease.into_raw_parts();
         let resumed = McpResumedStepInput {
+            protocol,
             raw_lease,
             task_guard,
             req,
@@ -310,6 +312,7 @@ pub(super) fn spawn_resumed_mcp_continuation<B: AcpBackend>(
             spill_store,
             optimization,
             retire_after_turn: false,
+            deadline,
             timeout_secs,
         };
         if let Err(McpDriverCommand::ResumeStep(failed_box)) = promoted

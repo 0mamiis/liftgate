@@ -226,38 +226,33 @@ pub(super) async fn run_abort_worker(
         let Some(cmd) = cmd else {
             break;
         };
-        match cmd {
-            AbortCommand::CancelOnly(sid) => {
-                inner
-                    .send_notification(
-                        "session/cancel",
-                        SessionCancelParams {
-                            session_id: sid.as_str(),
-                        },
-                    )
-                    .await;
-            }
-            AbortCommand::CancelAndClose(sid) => {
-                inner
-                    .send_notification(
-                        "session/cancel",
-                        SessionCancelParams {
-                            session_id: sid.as_str(),
-                        },
-                    )
-                    .await;
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    inner.call_rpc::<_, serde::de::IgnoredAny>(
+        let (sid, close) = match cmd {
+            AbortCommand::CancelOnly(sid) => (sid, false),
+            AbortCommand::CancelAndClose(sid) => (sid, true),
+        };
+        // The stdin queue may also be stalled. Bound enqueueing the cancellation
+        // and waiting for the close acknowledgement under the same deadline.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            inner
+                .send_notification(
+                    "session/cancel",
+                    SessionCancelParams {
+                        session_id: sid.as_str(),
+                    },
+                )
+                .await;
+            if close {
+                let _ = inner
+                    .call_rpc::<_, serde::de::IgnoredAny>(
                         "session/close",
                         SessionCloseParams {
                             session_id: sid.as_str(),
                         },
-                    ),
-                )
-                .await;
+                    )
+                    .await;
             }
-        }
+        })
+        .await;
     }
 }
 

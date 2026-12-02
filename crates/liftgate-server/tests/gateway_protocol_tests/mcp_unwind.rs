@@ -765,63 +765,43 @@ async fn mcp_warm_session_silent_first_token_stall_replays_onto_fresh_session() 
     ]);
 
     // Turn 1 (`sess_1`)
-    let r1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "tools": tools,
-                        "input": [{
-                            "type": "message",
-                            "role": "user",
-                            "content": "优化器怎么选索引？"
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r1 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "优化器怎么选索引？"
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r1.status(), StatusCode::OK);
     let b1: Value =
         serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let resp1_id = b1["id"].as_str().unwrap().to_owned();
 
     // Turn 2 (`previous_response_id: resp1_id`) on warm `sess_1` -> stalls before first token
-    let r2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "previous_response_id": resp1_id,
-                        "tools": tools,
-                        "input": [{
-                            "type": "message",
-                            "role": "user",
-                            "content": "所以优化器是会把走倒排和走 projection 的方式放在一起比较是吧？"
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r2 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "previous_response_id": resp1_id,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "所以优化器是会把走倒排和走 projection 的方式放在一起比较是吧？"
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r2.status(), StatusCode::OK);
 
     warm_stalled.notified().await;
@@ -852,33 +832,29 @@ async fn mcp_warm_session_silent_first_token_stall_replays_onto_fresh_session() 
     assert_eq!(backend.aborted_count.load(Ordering::SeqCst), 1);
 
     // Turn 3 (`previous_response_id: resp2_id`) reuses `sess_2` warmly (delta-only).
-    let r3 = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "previous_response_id": resp2_id,
-                        "tools": tools,
-                        "input": [{
-                            "type": "message",
-                            "role": "user",
-                            "content": "那过滤条件呢？"
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r3 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "previous_response_id": resp2_id,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "那过滤条件呢？"
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r3.status(), StatusCode::OK);
 
+    let registrations = backend.session_mcp_servers.lock().unwrap();
+    let [(_, old), (_, fresh)] = registrations.as_slice() else {
+        panic!("expected exactly two registered workers");
+    };
+    assert_ne!(old.first().unwrap().url, fresh.first().unwrap().url);
     let prompts = backend.recorded_prompts.lock().unwrap();
     assert_eq!(prompts.len(), 4);
     assert_eq!(prompts[0].session_id, "sess_1");
@@ -955,31 +931,21 @@ async fn mcp_resumed_continuation_silent_first_token_stall_replays_onto_fresh_se
     ]);
 
     // Step 0 (`sess_1` calls `exec_command` and suspends)
-    let r1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "tools": tools,
-                        "input": [{
-                            "type": "message",
-                            "role": "user",
-                            "content": "帮我在代码里找一下代价比较实现。"
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r1 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "tools": tools,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "帮我在代码里找一下代价比较实现。"
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r1.status(), StatusCode::OK);
     let b1: Value =
         serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -995,32 +961,22 @@ async fn mcp_resumed_continuation_silent_first_token_stall_replays_onto_fresh_se
 
     // Resumed continuation (`previous_response_id: resp1_id`) stalls on `sess_1` after receiving
     // tool result -> watchdog retires `sess_1` at 60s and cold-replays full history onto `sess_2`!
-    let r2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "previous_response_id": resp1_id,
-                        "tools": tools,
-                        "input": [{
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": "src/planner/cost_model.rs:88: fn compare_access_paths()"
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r2 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "previous_response_id": resp1_id,
+            "tools": tools,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": "src/planner/cost_model.rs:88: fn compare_access_paths()"
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r2.status(), StatusCode::OK);
 
     resumed_stalled.notified().await;
@@ -1142,26 +1098,17 @@ async fn mcp_multistep_cancel_clamps_cumulative_usage_without_false_compaction_r
     let mut messages = vec![json!({ "role": "user", "content": "List workspace files." })];
 
     // Step 0 (`sess_1` suspends on `Bash`)
-    let r1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 1024,
-                        "tools": tools,
-                        "messages": messages,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r1 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
     assert_eq!(r1.status(), StatusCode::OK);
     let b1: Value =
         serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -1185,27 +1132,18 @@ async fn mcp_multistep_cancel_clamps_cumulative_usage_without_false_compaction_r
     }));
 
     // Step 1 streams text on `sess_1`, then client disconnects mid-stream (soft-cancel with 220,893 total_tokens).
-    let sse_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "max_tokens": 1024,
-                        "tools": tools,
-                        "messages": messages,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let sse_resp = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
     assert_eq!(sse_resp.status(), StatusCode::OK);
     let mut sse_body = sse_resp.into_body();
     let mut saw_text_delta = false;
@@ -1238,26 +1176,17 @@ async fn mcp_multistep_cancel_clamps_cumulative_usage_without_false_compaction_r
 
     // Follow-up warm turn after `Esc` (discards partial assistant text, appends user prompt).
     messages.push(json!({ "role": "user", "content": "Continue workspace summary." }));
-    let r2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 1024,
-                        "tools": tools,
-                        "messages": messages,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r2 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
     assert_eq!(r2.status(), StatusCode::OK);
     let b2: Value =
         serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -1274,25 +1203,17 @@ async fn mcp_multistep_cancel_clamps_cumulative_usage_without_false_compaction_r
         "content": [{ "type": "text", "text": "Workspace check finished." }]
     }));
     messages.push(json!({ "role": "user", "content": "One more check." }));
-    let r3 = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 1024,
-                        "tools": tools,
-                        "messages": messages,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r3 = post_turn(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 1024,
+            "tools": tools,
+            "messages": messages,
+        }),
+    )
+    .await;
     assert_eq!(r3.status(), StatusCode::OK);
     let prompts = backend.recorded_prompts.lock().unwrap();
     assert!(

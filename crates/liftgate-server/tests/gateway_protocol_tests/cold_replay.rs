@@ -673,26 +673,16 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
     })];
 
     // Turn 1 warms `sess_1`.
-    let r1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "input": input,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r1 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "input": input,
+        }),
+    )
+    .await;
     assert_eq!(r1.status(), StatusCode::OK);
     let b1: Value =
         serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -716,26 +706,16 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
     // Turn 2 wedges on warm `sess_1`, cuts off at 60s (despite 1800s turn ceiling and pre-LLM
     // `UsageUpdate`/`Unknown` frames), and replays full history onto fresh `sess_2`.
     let t_warm = tokio::time::Instant::now();
-    let r2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": true,
-                        "input": input,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r2 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": true,
+            "input": input,
+        }),
+    )
+    .await;
     assert_eq!(r2.status(), StatusCode::OK);
     let sse_bytes = r2.into_body().collect().await.unwrap().to_bytes();
     let warm_elapsed = t_warm.elapsed();
@@ -760,26 +740,16 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
         "role": "user",
         "content": "那过滤条件的选择率怎么算？"
     }));
-    let r3 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "input": input,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r3 = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "input": input,
+        }),
+    )
+    .await;
     assert_eq!(r3.status(), StatusCode::OK);
 
     {
@@ -801,29 +771,20 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
 
     // Part 2: Cold session hanging silently before first token fails fast at 90s (not 1800s).
     let t_cold = tokio::time::Instant::now();
-    let r_cold = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .header("originator", "Codex Desktop")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "stream": false,
-                        "input": [{
-                            "type": "message",
-                            "role": "user",
-                            "content": "Brand new cold request that wedges upstream."
-                        }],
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let r_cold = post_turn(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "stream": false,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": "Brand new cold request that wedges upstream."
+            }],
+        }),
+    )
+    .await;
     assert_eq!(r_cold.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(
         t_cold.elapsed(),
@@ -843,34 +804,67 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
 
 #[tokio::test(start_paused = true)]
 async fn first_activity_deadline_preserves_ready_output_errors_and_session_cleanup() {
+    const CAPACITY_ERROR: &str =
+        "⚠ API error (attempt 1/8): RESOURCE_EXHAUSTED (code 429): No capacity available";
     for mcp in [false, true] {
         for (script, status, expected_aborts) in [
-            (MockScript::QueuedAtDeadline("ready answer".into()), StatusCode::OK, 0),
-            (MockScript::QueuedAtDeadline("⚠ API error (attempt 1/8): RESOURCE_EXHAUSTED (code 429): No capacity available".into()), StatusCode::TOO_MANY_REQUESTS, 1),
+            (
+                MockScript::QueuedAtDeadline("ready answer".into()),
+                StatusCode::OK,
+                0,
+            ),
+            (
+                MockScript::QueuedAtDeadline(CAPACITY_ERROR.into()),
+                StatusCode::TOO_MANY_REQUESTS,
+                1,
+            ),
             (MockScript::HangForever, StatusCode::BAD_GATEWAY, 2),
+            (MockScript::HangForever, StatusCode::GATEWAY_TIMEOUT, 2),
         ] {
             let mut backend = MockAcpBackend::new(vec![
-                MockScript::Immediate { thoughts: vec![], chunks_template: vec!["warm".into()] },
+                MockScript::Immediate {
+                    thoughts: vec![],
+                    chunks_template: vec!["warm".into()],
+                },
                 script,
+                MockScript::HangForever,
             ]);
-            backend.fail_model_on_session = Some("sess_2");
+            if status == StatusCode::BAD_GATEWAY {
+                backend.fail_model_on_session = Some("sess_2");
+            }
             let backend = Arc::new(backend);
             let app = if mcp {
-                build_router(test_state_with_mcp(Arc::clone(&backend), 1800, None).await)
+                build_router(test_state_with_mcp(Arc::clone(&backend), 100, None).await)
             } else {
-                test_app(Arc::clone(&backend), 1800)
+                test_app(Arc::clone(&backend), 100)
             };
-            let (warm_status, first) = post_json(&app, "/v1/responses", json!({"input":"first"})).await;
+            let (warm_status, first) =
+                post_json(&app, "/v1/responses", json!({"input":"first"})).await;
             assert_eq!(warm_status, StatusCode::OK, "{first}");
-            let (actual, reply) = post_json(&app, "/v1/responses", json!({
-                "previous_response_id": first["id"], "input":"next"
-            })).await;
+            let started = tokio::time::Instant::now();
+            let (actual, reply) = post_json(
+                &app,
+                "/v1/responses",
+                json!({
+                    "previous_response_id": first["id"], "input":"next"
+                }),
+            )
+            .await;
             assert_eq!(actual, status, "mcp={mcp}: {reply}");
             if status == StatusCode::OK {
                 assert_eq!(reply["output"][0]["content"][0]["text"], "ready answer");
             }
-            assert_eq!(backend.aborted_count.load(Ordering::SeqCst), expected_aborts);
-            assert_eq!(backend.recorded_prompts.lock().unwrap().len(), 2);
+            let prompt_count = backend.recorded_prompts.lock().unwrap().len();
+            if status == StatusCode::GATEWAY_TIMEOUT {
+                assert_eq!(started.elapsed(), Duration::from_secs(100));
+                assert_eq!(prompt_count, 3, "one retry within the original deadline");
+            } else {
+                assert_eq!(prompt_count, 2);
+            }
+            assert_eq!(
+                backend.aborted_count.load(Ordering::SeqCst),
+                expected_aborts
+            );
         }
     }
 }

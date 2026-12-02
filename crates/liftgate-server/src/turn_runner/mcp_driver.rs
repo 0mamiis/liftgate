@@ -5,6 +5,9 @@ use super::*;
     reason = "internal MCP session driver owns explicit moved state across multi-step tool suspensions"
 )]
 pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
+    server: Option<Arc<LoopbackMcpServer>>,
+    mut protocol: TaskProtocol,
+    mut step_deadline: Instant,
     backend: Arc<B>,
     pool: Weak<SessionPool>,
     initial_lease: SessionLeaseGuard<B>,
@@ -27,7 +30,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
     initial_events_tx: mpsc::Sender<TurnEvent>,
     initial_cancel: CancellationToken,
 ) {
-    let Some(mcp_handle) = initial_lease.mcp_handle().cloned() else {
+    let Some(mut mcp_handle) = initial_lease.mcp_handle().cloned() else {
         return;
     };
     let mut session_id = initial_lease.session_id().clone();
@@ -70,13 +73,12 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             .iter()
             .any(|b| matches!(b, AcpPromptBlock::Image { .. }))
     {
-        let vision_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
         match offload_images_via_ephemeral_session(
             &backend,
             &step.outbound_blocks,
             &active_model,
             &acp_mode,
-            vision_deadline,
+            step_deadline,
             channel_cap,
             &mut cur_spill_store,
             &cur_cancel,
@@ -114,8 +116,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
     {
         let mut recorded_prompt_tool_turn = false;
-        let mut replayed_fresh_worker = false;
-        let mut resumed_step = false;
+        let mut reused_existing_worker = initial_session_reused;
         let mut cascade_tainted = false;
         let mut peak_context_used: u64 = step.lease.last_context_used();
 
@@ -133,10 +134,6 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
         'step_loop: loop {
             let step_started_ms = unix_timestamp_ms();
-            let step_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
-            let reused_existing_worker =
-                (usage.initial_session_reused || usage.llm_step_idx > 0 || resumed_step)
-                    && !replayed_fresh_worker;
             let first_activity_budget = acp_first_activity_budget(
                 reused_existing_worker,
                 estimate_acp_blocks_bytes(&step.outbound_blocks),
@@ -512,220 +509,94 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
                 if first_activity_timed_out {
                     let stalled_secs = first_activity_budget.as_secs().max(1);
-                    let can_replay_fresh_worker = reused_existing_worker
-                        && !replayed_fresh_worker
+                    if reused_existing_worker
                         && step.req.auxiliary_task.is_none()
                         && !step.retire_after_turn
                         && !cascade_tainted
-                        && !step.full_messages.is_empty();
-                    if can_replay_fresh_worker {
-                        let fresh_nonce = gateway_process_tool_nonce();
-                        let catalog = mcp_handle.catalog();
-                        let (system_append, initial_tools_spill) = if matches!(
-                            step.optimization.mode(),
-                            liftgate_types::provider::OptimizationMode::Passthrough
-                        ) {
-                            (
-                                step.req.system_instructions.clone().unwrap_or_default(),
-                                None,
-                            )
-                        } else {
-                            build_session_system_append_for_mcp_with_spill_sink(
-                                step.req.system_instructions.as_deref(),
-                                McpBridgePromptSpec {
-                                    bridged_tools: &catalog.bridged_pairs,
-                                    virtualized_hubs: &catalog.virtualized_hubs,
-                                    has_virtualized_dispatch: catalog.has_virtualized_dispatch,
-                                    has_context_spill_reader: catalog.has_context_spill_reader,
-                                    orchestrator: catalog.orchestrator_contract(),
-                                },
-                                step.web_cfg,
-                                &fresh_nonce,
-                                &mut cur_spill_store,
-                            )
-                        };
-                        let outbound_messages = crate::provider_runtime::retain_outbound_media(
-                            step.req.render_message_slice_for_outbound(
-                                &step.full_messages,
-                                0,
-                                step.route_meta.distill_harness,
-                            ),
+                        && !step.full_messages.is_empty()
+                        && let Some(server) = server.as_deref()
+                        && let Ok(plan) = ColdSessionPlan::prepare(
+                            &step.req,
+                            &step.full_messages,
+                            &active_model,
+                            step.web_cfg,
                             &step.optimization,
-                        );
-                        if let Ok(fresh_blocks) = build_acp_prompt_plan_with_options(
-                            &outbound_messages,
-                            &fresh_nonce,
-                            true,
-                            initial_tools_spill.as_deref(),
-                            step.optimization.strip_billing_noise,
+                            step.route_meta.distill_harness,
+                            Some((server, protocol)),
                             &mut cur_spill_store,
-                        ) {
-                            tracing::warn!(
-                                stalled_session_id = %session_id,
-                                model = %active_model,
-                                llm_step_idx = usage.llm_step_idx,
-                                stalled_secs,
-                                message_count = step.full_messages.len(),
-                                "warm `agy acp` session stalled before first token; retiring wedged worker and replaying onto a fresh session"
-                            );
-                            drop(std::mem::replace(
-                                &mut prompt_fut,
-                                Box::pin(std::future::pending()),
-                            ));
-                            while call_rx_guard.try_recv().is_ok() {}
-                            mcp_handle.sync_client_tools(&step.req.client_tools);
-
-                            let setup_outcome = tokio::select! {
-                                biased;
-                                () = cur_cancel.cancelled() => None,
-                                res = timeout_at(step_deadline, async {
-                                    let created = backend
-                                        .create_session_with_mcp(
-                                            &system_append,
-                                            std::slice::from_ref(mcp_handle.server_config()),
-                                        )
-                                        .await?;
-                                    let pool_arc = Arc::clone(step.lease.pool());
-                                    let fresh_lease = SessionLeaseGuard::new_fresh(
-                                        created.session_id,
-                                        Arc::clone(&fresh_nonce),
-                                        active_model.clone(),
-                                        step.req.client_tools.clone(),
-                                        step.full_messages.len(),
-                                        pool_arc,
-                                        Arc::clone(&backend),
-                                    )
-                                    .with_mcp_handle(Some(Arc::clone(&mcp_handle)));
-                                    configure_new_session(
-                                        backend.as_ref(),
-                                        fresh_lease.session_id(),
-                                        &active_model,
-                                        &acp_mode,
-                                        created.modes.current_mode_id.as_deref(),
-                                    )
-                                    .await?;
-                                    Ok::<_, AcpError>(fresh_lease)
-                                }) => Some(res),
-                            };
-
-                            match setup_outcome {
-                                None => {
-                                    step.lease.finish_ephemeral();
+                        )
+                    {
+                        tracing::warn!(%session_id, %active_model, stalled_secs, "replaying stalled MCP step on a fresh session");
+                        let pool = Arc::clone(step.lease.pool());
+                        drop(prompt_fut);
+                        drop(call_rx_guard);
+                        drop(mcp_handle);
+                        step.lease.finish_ephemeral();
+                        let result = tokio::select! {
+                            biased;
+                            () = cur_cancel.cancelled() => return,
+                            result = plan.open(&backend, &pool, &acp_mode, step.task_guard.hub(),
+                                step_deadline, cur_timeout_secs, false) => result,
+                        };
+                        match result {
+                            Ok((fresh, blocks, route)) => {
+                                let Some(handle) = fresh.mcp_handle().cloned() else {
                                     return;
-                                }
-                                Some(Err(_)) => {
-                                    step.lease.finish_ephemeral();
-                                    let err = AcpError::TurnTimeout {
-                                        seconds: cur_timeout_secs,
-                                    };
-                                    step.task_guard.fail_with_context(
-                                        format_error_chain(&err),
-                                        Some(turn_diagnostics(
-                                            &step.route_meta,
-                                            &step.req,
-                                            step.web_cfg,
-                                            &step.outbound_blocks,
-                                            &step.full_messages,
-                                        )),
-                                    );
-                                    let _ =
-                                        step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
-                                    return;
-                                }
-                                Some(Ok(Err(err))) => {
-                                    step.lease.finish_ephemeral();
-                                    let err = upgrade_acp_error(err, &active_model);
-                                    step.task_guard.fail_with_context(
-                                        format_error_chain(&err),
-                                        Some(turn_diagnostics(
-                                            &step.route_meta,
-                                            &step.req,
-                                            step.web_cfg,
-                                            &step.outbound_blocks,
-                                            &step.full_messages,
-                                        )),
-                                    );
-                                    let _ =
-                                        step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
-                                    return;
-                                }
-                                Some(Ok(Ok(fresh_lease))) => {
-                                    let new_session_id = fresh_lease.session_id().clone();
-                                    let base_state_hash = hash_conversation_state(
-                                        step.req.system_instructions.as_deref(),
-                                        &step.req.client_tools,
+                                };
+                                mcp_handle = handle;
+                                call_rx_guard = mcp_handle.call_rx().lock().await;
+                                session_id = fresh.session_id().clone();
+                                step.lease = fresh;
+                                step.task_guard.bind_session(
+                                    session_id.as_str(),
+                                    false,
+                                    active_model.as_str(),
+                                );
+                                let catalog = mcp_handle.catalog();
+                                step.task_guard.set_tool_context(
+                                    catalog.profile_id,
+                                    catalog.orchestrator_contract().map(|c| c.mode_id()),
+                                    1,
+                                );
+                                step.route_meta = route;
+                                step.outbound_blocks = blocks.into();
+                                usage = CascadeUsage {
+                                    usage_epoch: step.task_guard.hub().usage_epoch(),
+                                    initial_context_used: 0,
+                                    latest_context_used: 0,
+                                    prev_prompt_tokens: 0,
+                                    accounted_usage: AcpUsage::default(),
+                                    llm_step_idx: 0,
+                                    initial_session_reused: false,
+                                };
+                                peak_context_used = 0;
+                                reused_existing_worker = false;
+                                recorded_prompt_tool_turn = false;
+                                let (tx, rx) = mpsc::channel(channel_cap);
+                                acp_rx = rx;
+                                acp_closed = false;
+                                let prompt_backend = Arc::clone(&backend);
+                                let sid = session_id.clone();
+                                let blocks = Arc::clone(&step.outbound_blocks);
+                                prompt_fut = Box::pin(async move {
+                                    prompt_backend.start_prompt(&sid, &blocks, tx).await
+                                });
+                                continue 'step_loop;
+                            }
+                            Err(err) => {
+                                let err = upgrade_acp_error(err, &active_model);
+                                step.task_guard.fail_with_context(
+                                    format_error_chain(&err),
+                                    Some(turn_diagnostics(
+                                        &step.route_meta,
+                                        &step.req,
                                         step.web_cfg,
-                                        &active_model,
+                                        &step.outbound_blocks,
                                         &step.full_messages,
-                                    );
-                                    let dialogue_hash =
-                                        hash_dialogue_state(&active_model, &step.full_messages);
-
-                                    fresh_lease
-                                        .set_in_flight_hashes(vec![base_state_hash, dialogue_hash]);
-
-                                    let old_lease = std::mem::replace(&mut step.lease, fresh_lease);
-                                    old_lease.finish_ephemeral();
-                                    session_id = new_session_id;
-
-                                    step.task_guard.bind_session(
-                                        session_id.as_str(),
-                                        false,
-                                        active_model.as_str(),
-                                    );
-                                    step.task_guard.set_tool_context(
-                                        catalog.profile_id,
-                                        catalog.orchestrator_contract().map(|c| c.mode_id()),
-                                        1,
-                                    );
-                                    let has_prior_assistant = step
-                                        .full_messages
-                                        .iter()
-                                        .any(|m| m.role == CanonicalRole::Assistant);
-                                    step.route_meta.routing_strategy = if has_prior_assistant {
-                                        LowCacheRoutingStrategy::ColdMidConversationRebuild
-                                    } else {
-                                        LowCacheRoutingStrategy::ColdNewSession
-                                    };
-                                    step.route_meta.delta_start_index = 0;
-                                    step.route_meta.session_turn_index = 1;
-                                    step.route_meta.session_idle_ms = None;
-                                    step.route_meta.previous_session_context_tokens = 0;
-                                    step.route_meta.model_switched = false;
-                                    step.route_meta.previous_model = None;
-                                    step.route_meta.base_state_hash_hex =
-                                        format_conversation_hash_hex(&base_state_hash);
-                                    step.route_meta.acp_system_append = Some(system_append);
-                                    step.route_meta.tools_delta_xml = initial_tools_spill;
-                                    step.outbound_blocks = Arc::from(fresh_blocks);
-
-                                    usage = CascadeUsage {
-                                        usage_epoch: step.task_guard.hub().usage_epoch(),
-                                        initial_context_used: 0,
-                                        latest_context_used: 0,
-                                        prev_prompt_tokens: 0,
-                                        accounted_usage: AcpUsage::default(),
-                                        llm_step_idx: 0,
-                                        initial_session_reused: false,
-                                    };
-                                    peak_context_used = 0;
-                                    replayed_fresh_worker = true;
-                                    resumed_step = false;
-
-                                    let (new_acp_tx, new_acp_rx) =
-                                        mpsc::channel::<SessionUpdatePayload>(channel_cap);
-                                    acp_rx = new_acp_rx;
-                                    acp_closed = false;
-                                    let prompt_backend = Arc::clone(&backend);
-                                    let prompt_sid = session_id.clone();
-                                    let rpc_blocks = Arc::clone(&step.outbound_blocks);
-                                    prompt_fut = Box::pin(async move {
-                                        prompt_backend
-                                            .start_prompt(&prompt_sid, &rpc_blocks, new_acp_tx)
-                                            .await
-                                    });
-                                    continue 'step_loop;
-                                }
+                                    )),
+                                );
+                                let _ = step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                                return;
                             }
                         }
                     }
@@ -1068,6 +939,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             match cmd_res {
                                 Ok(McpDriverCommand::ResumeStep(next_step)) => {
                                     let McpResumedStepInput {
+                                        protocol: next_protocol,
                                         raw_lease,
                                         task_guard: next_tg,
                                         req: next_req,
@@ -1084,6 +956,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         optimization: next_opt,
                                         retire_after_turn: next_retire,
                                         timeout_secs: next_tsecs,
+                                        deadline: next_deadline,
                                     } = *next_step;
 
                                     step.lease = SessionLeaseGuard::from_raw_parts(
@@ -1104,8 +977,9 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     step.optimization = next_opt;
                                     step.retire_after_turn = next_retire || cascade_tainted;
                                     cur_timeout_secs = next_tsecs;
-                                    replayed_fresh_worker = false;
-                                    resumed_step = true;
+                                    reused_existing_worker = true;
+                                    step_deadline = next_deadline;
+                                    protocol = next_protocol;
 
                                     let mut reply_map: HashMap<String, McpToolCallReply> =
                                         tool_replies.into_iter().collect();

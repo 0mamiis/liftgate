@@ -956,6 +956,17 @@ fn test_state(
     }
 }
 
+async fn post_turn(app: &axum::Router, uri: &str, body: Value) -> axum::response::Response {
+    let mut request = Request::post(uri).header("content-type", "application/json");
+    if uri == "/v1/responses" {
+        request = request.header("originator", "Codex Desktop");
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
 fn test_app(backend: Arc<MockAcpBackend>, timeout_secs: u64) -> axum::Router {
     test_app_with_key(backend, timeout_secs, None)
 }
