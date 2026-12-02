@@ -133,9 +133,11 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             .await
         });
 
+        let mut acp_closed = false;
         let mut prompt_outcome: Option<Result<PromptTurnResult, AcpError>> = None;
         let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
         let mut first_activity_timed_out = false;
+        let mut queued_at_deadline = None;
 
         loop {
             tokio::select! {
@@ -238,12 +240,18 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                     }
                 }
                 () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
-                    first_activity_timed_out = true;
-                    break;
+                    // Drain only the updates queued at expiry. A metadata flood cannot
+                    // extend the deadline, and an already-ready prompt result wins.
+                    first_activity_deadline = None;
+                    queued_at_deadline = Some(acp_rx.len());
                 }
-                maybe_upd = acp_rx.recv() => {
+                maybe_upd = acp_rx.recv(), if !acp_closed && queued_at_deadline != Some(0) => {
                     if let Some(upd) = maybe_upd {
+                        if let Some(remaining) = &mut queued_at_deadline {
+                            *remaining -= 1;
+                        }
                         if is_meaningful_acp_step_activity(&upd, &state) {
+                            queued_at_deadline = None;
                             first_activity_deadline = None;
                         }
                         if !forward_acp_update(
@@ -357,8 +365,9 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                             }
                             break;
                         }
-                    } else if prompt_outcome.is_some() {
-                        break;
+                    } else {
+                        acp_closed = true;
+                        if prompt_outcome.is_some() { break; }
                     }
                 }
                 res = &mut prompt_fut, if prompt_outcome.is_none() => {
@@ -367,11 +376,19 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         Err(_) => Err(AcpError::TurnTimeout { seconds: timeout_secs }),
                     };
                     prompt_outcome = Some(mapped);
+                    first_activity_deadline = None;
+                    queued_at_deadline = None;
+                    if acp_closed { break; }
+                }
+                () = std::future::ready(()), if queued_at_deadline == Some(0) => {
+                    first_activity_timed_out = true;
+                    break;
                 }
             }
         }
 
-        if upstream_abort.is_none() && !state.halted_post_tool_runaway {
+        if !first_activity_timed_out && upstream_abort.is_none() && !state.halted_post_tool_runaway
+        {
             while let Ok(upd) = acp_rx.try_recv() {
                 if !forward_acp_update(
                     upd,
@@ -506,15 +523,24 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         () = cancel.cancelled() => None,
                         res = timeout_at(deadline, async {
                             let created = backend.create_session(&system_append).await?;
+                            let fresh_lease = SessionLeaseGuard::new_fresh(
+                                created.session_id,
+                                Arc::clone(&fresh_nonce),
+                                active_model.clone(),
+                                req.client_tools.clone(),
+                                full_messages.len(),
+                                pool_arc,
+                                Arc::clone(&backend),
+                            );
                             configure_new_session(
                                 backend.as_ref(),
-                                &created.session_id,
+                                fresh_lease.session_id(),
                                 &active_model,
                                 &acp_mode,
                                 created.modes.current_mode_id.as_deref(),
                             )
                             .await?;
-                            Ok::<_, AcpError>(created.session_id)
+                            Ok::<_, AcpError>(fresh_lease)
                         }) => Some(res),
                     };
 
@@ -563,7 +589,8 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                             let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                             return;
                         }
-                        Some(Ok(Ok(new_session_id))) => {
+                        Some(Ok(Ok(fresh_lease))) => {
+                            let new_session_id = fresh_lease.session_id().clone();
                             let base_state_hash = hash_conversation_state(
                                 req.system_instructions.as_deref(),
                                 &req.client_tools,
@@ -572,15 +599,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                                 &full_messages,
                             );
                             let dialogue_hash = hash_dialogue_state(&active_model, &full_messages);
-                            let fresh_lease = SessionLeaseGuard::new_fresh(
-                                new_session_id.clone(),
-                                Arc::clone(&fresh_nonce),
-                                active_model.clone(),
-                                req.client_tools.clone(),
-                                full_messages.len(),
-                                pool_arc,
-                                Arc::clone(&backend),
-                            );
+
                             fresh_lease.set_in_flight_hashes(vec![base_state_hash, dialogue_hash]);
 
                             if let Some(old_lease) = lease.replace(fresh_lease) {

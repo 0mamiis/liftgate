@@ -161,6 +161,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
                 let mut step_timed_out = false;
                 let mut first_activity_timed_out = false;
+                let mut queued_at_deadline = None;
 
                 loop {
                     tokio::select! {
@@ -280,8 +281,10 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             break;
                         }
                         () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
-                            first_activity_timed_out = true;
-                            break;
+                            // Give updates already in the bounded queue and a ready prompt result
+                            // one last poll before declaring this attempt silent.
+                            first_activity_deadline = None;
+                            queued_at_deadline = Some(acp_rx.len());
                         }
                         () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
                             if !emit_commentary_boundary_if_needed(&mut state, &step.events_tx, &cur_cancel).await {
@@ -305,10 +308,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                 break;
                             }
                         }
-                        maybe_upd = acp_rx.recv(), if !acp_closed => {
+                        maybe_upd = acp_rx.recv(), if !acp_closed && queued_at_deadline != Some(0) => {
                             match maybe_upd {
                                 Some(upd) => {
+                                    if let Some(remaining) = &mut queued_at_deadline {
+                                        *remaining -= 1;
+                                    }
                                     if is_meaningful_acp_step_activity(&upd, &state) {
+                                        queued_at_deadline = None;
                                         first_activity_deadline = None;
                                     }
                                     if !forward_acp_update(
@@ -412,10 +419,18 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             prompt_outcome = Some(res);
                             break;
                         }
+                        () = std::future::ready(()), if queued_at_deadline == Some(0) => {
+                            first_activity_timed_out = true;
+                            break;
+                        }
                     }
                 }
 
-                if !step_timed_out && upstream_abort.is_none() && !state.halted_post_tool_runaway {
+                if !first_activity_timed_out
+                    && !step_timed_out
+                    && upstream_abort.is_none()
+                    && !state.halted_post_tool_runaway
+                {
                     while let Ok(upd) = acp_rx.try_recv() {
                         if !forward_acp_update(
                             upd,
@@ -570,15 +585,26 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                             std::slice::from_ref(mcp_handle.server_config()),
                                         )
                                         .await?;
+                                    let pool_arc = Arc::clone(step.lease.pool());
+                                    let fresh_lease = SessionLeaseGuard::new_fresh(
+                                        created.session_id,
+                                        Arc::clone(&fresh_nonce),
+                                        active_model.clone(),
+                                        step.req.client_tools.clone(),
+                                        step.full_messages.len(),
+                                        pool_arc,
+                                        Arc::clone(&backend),
+                                    )
+                                    .with_mcp_handle(Some(Arc::clone(&mcp_handle)));
                                     configure_new_session(
                                         backend.as_ref(),
-                                        &created.session_id,
+                                        fresh_lease.session_id(),
                                         &active_model,
                                         &acp_mode,
                                         created.modes.current_mode_id.as_deref(),
                                     )
                                     .await?;
-                                    Ok::<_, AcpError>(created.session_id)
+                                    Ok::<_, AcpError>(fresh_lease)
                                 }) => Some(res),
                             };
 
@@ -623,8 +649,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
                                     return;
                                 }
-                                Some(Ok(Ok(new_session_id))) => {
-                                    let pool_arc = Arc::clone(step.lease.pool());
+                                Some(Ok(Ok(fresh_lease))) => {
+                                    let new_session_id = fresh_lease.session_id().clone();
                                     let base_state_hash = hash_conversation_state(
                                         step.req.system_instructions.as_deref(),
                                         &step.req.client_tools,
@@ -634,16 +660,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     );
                                     let dialogue_hash =
                                         hash_dialogue_state(&active_model, &step.full_messages);
-                                    let fresh_lease = SessionLeaseGuard::new_fresh(
-                                        new_session_id.clone(),
-                                        fresh_nonce,
-                                        active_model.clone(),
-                                        step.req.client_tools.clone(),
-                                        step.full_messages.len(),
-                                        pool_arc,
-                                        Arc::clone(&backend),
-                                    )
-                                    .with_mcp_handle(Some(Arc::clone(&mcp_handle)));
+
                                     fresh_lease
                                         .set_in_flight_hashes(vec![base_state_hash, dialogue_hash]);
 

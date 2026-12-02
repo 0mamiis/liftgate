@@ -840,3 +840,37 @@ async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_ses
         "expected 90s timeout message, got: {cold_err}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn first_activity_deadline_preserves_ready_output_errors_and_session_cleanup() {
+    for mcp in [false, true] {
+        for (script, status, expected_aborts) in [
+            (MockScript::QueuedAtDeadline("ready answer".into()), StatusCode::OK, 0),
+            (MockScript::QueuedAtDeadline("⚠ API error (attempt 1/8): RESOURCE_EXHAUSTED (code 429): No capacity available".into()), StatusCode::TOO_MANY_REQUESTS, 1),
+            (MockScript::HangForever, StatusCode::BAD_GATEWAY, 2),
+        ] {
+            let mut backend = MockAcpBackend::new(vec![
+                MockScript::Immediate { thoughts: vec![], chunks_template: vec!["warm".into()] },
+                script,
+            ]);
+            backend.fail_model_on_session = Some("sess_2");
+            let backend = Arc::new(backend);
+            let app = if mcp {
+                build_router(test_state_with_mcp(Arc::clone(&backend), 1800, None).await)
+            } else {
+                test_app(Arc::clone(&backend), 1800)
+            };
+            let (warm_status, first) = post_json(&app, "/v1/responses", json!({"input":"first"})).await;
+            assert_eq!(warm_status, StatusCode::OK, "{first}");
+            let (actual, reply) = post_json(&app, "/v1/responses", json!({
+                "previous_response_id": first["id"], "input":"next"
+            })).await;
+            assert_eq!(actual, status, "mcp={mcp}: {reply}");
+            if status == StatusCode::OK {
+                assert_eq!(reply["output"][0]["content"][0]["text"], "ready answer");
+            }
+            assert_eq!(backend.aborted_count.load(Ordering::SeqCst), expected_aborts);
+            assert_eq!(backend.recorded_prompts.lock().unwrap().len(), 2);
+        }
+    }
+}
