@@ -114,6 +114,7 @@ pub(crate) struct McpResumedStepInput {
     pub events_tx: tokio::sync::mpsc::Sender<crate::turn_runner::TurnEvent>,
     pub step_cancel: tokio_util::sync::CancellationToken,
     pub spill_store: Option<crate::spill_store::SpillStore>,
+    pub optimization: liftgate_types::provider::OptimizationPolicy,
     pub retire_after_turn: bool,
     pub timeout_secs: u64,
 }

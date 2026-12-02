@@ -308,6 +308,7 @@ pub(super) fn spawn_resumed_mcp_continuation<B: AcpBackend>(
             events_tx,
             step_cancel: turn_cancel,
             spill_store,
+            optimization,
             retire_after_turn: false,
             timeout_secs,
         };

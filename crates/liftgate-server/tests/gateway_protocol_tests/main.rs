@@ -97,6 +97,10 @@ enum McpMockStep {
         chunks_template: Vec<String>,
         final_usage: AcpUsage,
     },
+    StallUntilCancelled {
+        pre_updates: Vec<SessionUpdatePayload>,
+        entered_stall: Option<Arc<tokio::sync::Notify>>,
+    },
 }
 
 async fn post_loopback_mcp_raw(url: &str, body_bytes: &[u8]) -> (u16, Vec<u8>) {
@@ -804,6 +808,32 @@ impl AcpBackend for MockAcpBackend {
                             return Ok(PromptTurnResult {
                                 stop_reason: "end_turn".to_owned(),
                                 usage: final_usage,
+                                error: None,
+                            });
+                        }
+                        McpMockStep::StallUntilCancelled {
+                            pre_updates,
+                            entered_stall,
+                        } => {
+                            for mut upd in pre_updates {
+                                if let SessionUpdatePayload::AgentMessageChunk { content } =
+                                    &mut upd
+                                {
+                                    content.text = content.text.replace("{NONCE}", &nonce);
+                                }
+                                let _ = updates_tx.send(upd).await;
+                            }
+                            if let Some(n) = entered_stall {
+                                n.notify_waiters();
+                                n.notify_one();
+                            }
+                            tokio::select! {
+                                () = sess_cancel.notified() => {}
+                                () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                            }
+                            return Ok(PromptTurnResult {
+                                stop_reason: "cancelled".to_owned(),
+                                usage: cancelled_usage,
                                 error: None,
                             });
                         }

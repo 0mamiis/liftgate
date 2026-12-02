@@ -23,13 +23,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
     initial_timeout_secs: u64,
     channel_cap: usize,
     mut cur_spill_store: Option<SpillStore>,
+    initial_optimization: OptimizationPolicy,
     initial_events_tx: mpsc::Sender<TurnEvent>,
     initial_cancel: CancellationToken,
 ) {
     let Some(mcp_handle) = initial_lease.mcp_handle().cloned() else {
         return;
     };
-    let session_id = initial_lease.session_id().clone();
+    let mut session_id = initial_lease.session_id().clone();
     let initial_context_used = initial_lease.last_context_used();
 
     let mut call_rx_guard = mcp_handle.call_rx().lock().await;
@@ -42,6 +43,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
         task_guard: initial_task_guard,
         req: initial_req,
         web_cfg: initial_web_cfg,
+        optimization: initial_optimization,
         full_messages: initial_full_messages,
         route_meta: initial_route_meta,
         response_id: initial_response_id,
@@ -112,6 +114,9 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
     {
         let mut recorded_prompt_tool_turn = false;
+        let mut replayed_fresh_worker = false;
+        let mut resumed_step = false;
+        let mut cascade_tainted = false;
         let mut peak_context_used: u64 = step.lease.last_context_used();
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
@@ -126,9 +131,19 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 .await
         });
 
-        loop {
+        'step_loop: loop {
             let step_started_ms = unix_timestamp_ms();
             let step_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
+            let reused_existing_worker =
+                (usage.initial_session_reused || usage.llm_step_idx > 0 || resumed_step)
+                    && !replayed_fresh_worker;
+            let first_activity_budget = acp_first_activity_budget(
+                reused_existing_worker,
+                estimate_acp_blocks_bytes(&step.outbound_blocks),
+            );
+            let candidate_first_deadline = Instant::now() + first_activity_budget;
+            let mut first_activity_deadline =
+                (candidate_first_deadline < step_deadline).then_some(candidate_first_deadline);
             let mut banner_filter = AcpBannerFilter::new();
             let mut filter_out = String::new();
             let mut state = TurnStreamState::new(usage.latest_context_used);
@@ -145,6 +160,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 ready_forwarded_calls.clear();
                 let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
                 let mut step_timed_out = false;
+                let mut first_activity_timed_out = false;
 
                 loop {
                     tokio::select! {
@@ -153,6 +169,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             while call_rx_guard.try_recv().is_ok() {}
                             let can_recycle_warm = step.req.auxiliary_task.is_none()
                                 && !step.retire_after_turn
+                                && !cascade_tainted
                                 && !state.tainted_session
                                 && state.seen_fetch_ids.is_empty()
                                 && backend.cancel_prompt_for_reuse(&session_id);
@@ -197,14 +214,9 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         (Vec::new(), Vec::new())
                                     };
                                 let declared_tools = step.req.client_tools;
-                                let step_bytes: usize = step.outbound_blocks
-                                    .iter()
-                                    .map(|b| match b {
-                                        AcpPromptBlock::Text { text } => text.len(),
-                                        AcpPromptBlock::Image { .. } => 8_192,
-                                    })
-                                    .sum();
-                                let approx_ctx = if state.turn_peak_context_used > 0 {
+                                let step_bytes = estimate_acp_blocks_bytes(&step.outbound_blocks);
+                                let saw_step_usage = state.turn_peak_context_used > 0;
+                                let approx_ctx = if saw_step_usage {
                                     state.latest_context_used
                                 } else {
                                     usage.latest_context_used.saturating_add(
@@ -228,7 +240,13 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                                 usage.accounted_usage.total_prompt_tokens(),
                                                 usage.accounted_usage.cached_read_tokens,
                                             );
-                                            let final_ctx = if res.usage.total_tokens > 0 {
+                                            let final_ctx = if saw_step_usage {
+                                                approx_ctx
+                                            } else if approx_ctx > 0 && res.usage.total_tokens > 0 {
+                                                res.usage
+                                                    .total_tokens
+                                                    .min(approx_ctx.saturating_add(32_768))
+                                            } else if res.usage.total_tokens > 0 {
                                                 res.usage.total_tokens
                                             } else {
                                                 approx_ctx
@@ -261,6 +279,10 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             step_timed_out = true;
                             break;
                         }
+                        () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
+                            first_activity_timed_out = true;
+                            break;
+                        }
                         () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
                             if !emit_commentary_boundary_if_needed(&mut state, &step.events_tx, &cur_cancel).await {
                                 step.lease.finish_ephemeral();
@@ -269,6 +291,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         }
                         maybe_call = call_rx_guard.recv() => {
                             if let Some(first_call) = maybe_call {
+                                first_activity_deadline = None;
                                 // `agy acp 1.5.18` executes `mcp_lg_*` `tools/call` RPCs sequentially
                                 // (`max_concurrent == 1`, ~820 ms/call), while custom/mock MCP drivers may
                                 // still enqueue concurrent calls on the same tick; yield briefly to drain
@@ -285,6 +308,9 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         maybe_upd = acp_rx.recv(), if !acp_closed => {
                             match maybe_upd {
                                 Some(upd) => {
+                                    if is_meaningful_acp_step_activity(&upd, &state) {
+                                        first_activity_deadline = None;
+                                    }
                                     if !forward_acp_update(
                                         upd,
                                         &step.req,
@@ -469,6 +495,248 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 }
                 suppressed_banners.extend(banner_filter.take_suppressed_banners());
 
+                if first_activity_timed_out {
+                    let stalled_secs = first_activity_budget.as_secs().max(1);
+                    let can_replay_fresh_worker = reused_existing_worker
+                        && !replayed_fresh_worker
+                        && step.req.auxiliary_task.is_none()
+                        && !step.retire_after_turn
+                        && !cascade_tainted
+                        && !step.full_messages.is_empty();
+                    if can_replay_fresh_worker {
+                        let fresh_nonce = gateway_process_tool_nonce();
+                        let catalog = mcp_handle.catalog();
+                        let (system_append, initial_tools_spill) = if matches!(
+                            step.optimization.mode(),
+                            liftgate_types::provider::OptimizationMode::Passthrough
+                        ) {
+                            (
+                                step.req.system_instructions.clone().unwrap_or_default(),
+                                None,
+                            )
+                        } else {
+                            build_session_system_append_for_mcp_with_spill_sink(
+                                step.req.system_instructions.as_deref(),
+                                McpBridgePromptSpec {
+                                    bridged_tools: &catalog.bridged_pairs,
+                                    virtualized_hubs: &catalog.virtualized_hubs,
+                                    has_virtualized_dispatch: catalog.has_virtualized_dispatch,
+                                    has_context_spill_reader: catalog.has_context_spill_reader,
+                                    orchestrator: catalog.orchestrator_contract(),
+                                },
+                                step.web_cfg,
+                                &fresh_nonce,
+                                &mut cur_spill_store,
+                            )
+                        };
+                        let outbound_messages = crate::provider_runtime::retain_outbound_media(
+                            step.req.render_message_slice_for_outbound(
+                                &step.full_messages,
+                                0,
+                                step.route_meta.distill_harness,
+                            ),
+                            &step.optimization,
+                        );
+                        if let Ok(fresh_blocks) = build_acp_prompt_plan_with_options(
+                            &outbound_messages,
+                            &fresh_nonce,
+                            true,
+                            initial_tools_spill.as_deref(),
+                            step.optimization.strip_billing_noise,
+                            &mut cur_spill_store,
+                        ) {
+                            tracing::warn!(
+                                stalled_session_id = %session_id,
+                                model = %active_model,
+                                llm_step_idx = usage.llm_step_idx,
+                                stalled_secs,
+                                message_count = step.full_messages.len(),
+                                "warm `agy acp` session stalled before first token; retiring wedged worker and replaying onto a fresh session"
+                            );
+                            drop(std::mem::replace(
+                                &mut prompt_fut,
+                                Box::pin(std::future::pending()),
+                            ));
+                            while call_rx_guard.try_recv().is_ok() {}
+                            mcp_handle.sync_client_tools(&step.req.client_tools);
+
+                            let setup_outcome = tokio::select! {
+                                biased;
+                                () = cur_cancel.cancelled() => None,
+                                res = timeout_at(step_deadline, async {
+                                    let created = backend
+                                        .create_session_with_mcp(
+                                            &system_append,
+                                            std::slice::from_ref(mcp_handle.server_config()),
+                                        )
+                                        .await?;
+                                    configure_new_session(
+                                        backend.as_ref(),
+                                        &created.session_id,
+                                        &active_model,
+                                        &acp_mode,
+                                        created.modes.current_mode_id.as_deref(),
+                                    )
+                                    .await?;
+                                    Ok::<_, AcpError>(created.session_id)
+                                }) => Some(res),
+                            };
+
+                            match setup_outcome {
+                                None => {
+                                    step.lease.finish_ephemeral();
+                                    return;
+                                }
+                                Some(Err(_)) => {
+                                    step.lease.finish_ephemeral();
+                                    let err = AcpError::TurnTimeout {
+                                        seconds: cur_timeout_secs,
+                                    };
+                                    step.task_guard.fail_with_context(
+                                        format_error_chain(&err),
+                                        Some(turn_diagnostics(
+                                            &step.route_meta,
+                                            &step.req,
+                                            step.web_cfg,
+                                            &step.outbound_blocks,
+                                            &step.full_messages,
+                                        )),
+                                    );
+                                    let _ =
+                                        step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                                    return;
+                                }
+                                Some(Ok(Err(err))) => {
+                                    step.lease.finish_ephemeral();
+                                    let err = upgrade_acp_error(err, &active_model);
+                                    step.task_guard.fail_with_context(
+                                        format_error_chain(&err),
+                                        Some(turn_diagnostics(
+                                            &step.route_meta,
+                                            &step.req,
+                                            step.web_cfg,
+                                            &step.outbound_blocks,
+                                            &step.full_messages,
+                                        )),
+                                    );
+                                    let _ =
+                                        step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                                    return;
+                                }
+                                Some(Ok(Ok(new_session_id))) => {
+                                    let pool_arc = Arc::clone(step.lease.pool());
+                                    let base_state_hash = hash_conversation_state(
+                                        step.req.system_instructions.as_deref(),
+                                        &step.req.client_tools,
+                                        step.web_cfg,
+                                        &active_model,
+                                        &step.full_messages,
+                                    );
+                                    let dialogue_hash =
+                                        hash_dialogue_state(&active_model, &step.full_messages);
+                                    let fresh_lease = SessionLeaseGuard::new_fresh(
+                                        new_session_id.clone(),
+                                        fresh_nonce,
+                                        active_model.clone(),
+                                        step.req.client_tools.clone(),
+                                        step.full_messages.len(),
+                                        pool_arc,
+                                        Arc::clone(&backend),
+                                    )
+                                    .with_mcp_handle(Some(Arc::clone(&mcp_handle)));
+                                    fresh_lease
+                                        .set_in_flight_hashes(vec![base_state_hash, dialogue_hash]);
+
+                                    let old_lease = std::mem::replace(&mut step.lease, fresh_lease);
+                                    old_lease.finish_ephemeral();
+                                    session_id = new_session_id;
+
+                                    step.task_guard.bind_session(
+                                        session_id.as_str(),
+                                        false,
+                                        active_model.as_str(),
+                                    );
+                                    step.task_guard.set_tool_context(
+                                        catalog.profile_id,
+                                        catalog.orchestrator_contract().map(|c| c.mode_id()),
+                                        1,
+                                    );
+                                    let has_prior_assistant = step
+                                        .full_messages
+                                        .iter()
+                                        .any(|m| m.role == CanonicalRole::Assistant);
+                                    step.route_meta.routing_strategy = if has_prior_assistant {
+                                        LowCacheRoutingStrategy::ColdMidConversationRebuild
+                                    } else {
+                                        LowCacheRoutingStrategy::ColdNewSession
+                                    };
+                                    step.route_meta.delta_start_index = 0;
+                                    step.route_meta.session_turn_index = 1;
+                                    step.route_meta.session_idle_ms = None;
+                                    step.route_meta.previous_session_context_tokens = 0;
+                                    step.route_meta.model_switched = false;
+                                    step.route_meta.previous_model = None;
+                                    step.route_meta.base_state_hash_hex =
+                                        format_conversation_hash_hex(&base_state_hash);
+                                    step.route_meta.acp_system_append = Some(system_append);
+                                    step.route_meta.tools_delta_xml = initial_tools_spill;
+                                    step.outbound_blocks = Arc::from(fresh_blocks);
+
+                                    usage = CascadeUsage {
+                                        usage_epoch: step.task_guard.hub().usage_epoch(),
+                                        initial_context_used: 0,
+                                        latest_context_used: 0,
+                                        prev_prompt_tokens: 0,
+                                        accounted_usage: AcpUsage::default(),
+                                        llm_step_idx: 0,
+                                        initial_session_reused: false,
+                                    };
+                                    peak_context_used = 0;
+                                    replayed_fresh_worker = true;
+                                    resumed_step = false;
+
+                                    let (new_acp_tx, new_acp_rx) =
+                                        mpsc::channel::<SessionUpdatePayload>(channel_cap);
+                                    acp_rx = new_acp_rx;
+                                    acp_closed = false;
+                                    let prompt_backend = Arc::clone(&backend);
+                                    let prompt_sid = session_id.clone();
+                                    let rpc_blocks = Arc::clone(&step.outbound_blocks);
+                                    prompt_fut = Box::pin(async move {
+                                        prompt_backend
+                                            .start_prompt(&prompt_sid, &rpc_blocks, new_acp_tx)
+                                            .await
+                                    });
+                                    continue 'step_loop;
+                                }
+                            }
+                        }
+                    }
+
+                    tracing::warn!(
+                        session_id = %session_id,
+                        model = %active_model,
+                        stalled_secs,
+                        "ACP session produced zero activity before first-token deadline; aborting stalled turn"
+                    );
+                    step.lease.finish_ephemeral();
+                    let err = AcpError::TurnTimeout {
+                        seconds: stalled_secs,
+                    };
+                    step.task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(turn_diagnostics(
+                            &step.route_meta,
+                            &step.req,
+                            step.web_cfg,
+                            &step.outbound_blocks,
+                            &step.full_messages,
+                        )),
+                    );
+                    let _ = step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                    return;
+                }
+
                 if step_timed_out {
                     step.lease.finish_ephemeral();
                     let err = AcpError::TurnTimeout {
@@ -544,7 +812,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                     return;
                 }
 
-                peak_context_used = peak_context_used.max(state.peak_context_used);
+                if state.tainted_session {
+                    cascade_tainted = true;
+                    if state.turn_peak_context_used > 0 {
+                        peak_context_used = state.latest_context_used;
+                    }
+                } else {
+                    peak_context_used = peak_context_used.max(state.peak_context_used);
+                }
                 if state.turn_peak_context_used > 0 {
                     usage.latest_context_used = state.latest_context_used;
                 }
@@ -789,6 +1064,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         events_tx: next_ev_tx,
                                         step_cancel: next_cancel,
                                         spill_store: next_spill,
+                                        optimization: next_opt,
                                         retire_after_turn: next_retire,
                                         timeout_secs: next_tsecs,
                                     } = *next_step;
@@ -808,8 +1084,11 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     step.events_tx = next_ev_tx;
                                     cur_cancel = next_cancel;
                                     cur_spill_store = next_spill;
-                                    step.retire_after_turn = next_retire;
+                                    step.optimization = next_opt;
+                                    step.retire_after_turn = next_retire || cascade_tainted;
                                     cur_timeout_secs = next_tsecs;
+                                    replayed_fresh_worker = false;
+                                    resumed_step = true;
 
                                     let mut reply_map: HashMap<String, McpToolCallReply> =
                                         tool_replies.into_iter().collect();
@@ -890,9 +1169,10 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         }
                     }
                 }
-                continue;
+                continue 'step_loop;
             }
 
+            state.tainted_session |= cascade_tainted;
             step.finish(
                 backend.as_ref(),
                 &active_model,

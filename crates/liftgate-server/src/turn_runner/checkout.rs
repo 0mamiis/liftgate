@@ -946,6 +946,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             timeout_secs,
             cap,
             spill_store,
+            optimization,
             events_tx,
             turn_cancel,
         ))
@@ -969,6 +970,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             timeout_secs,
             cap,
             spill_store,
+            optimization,
             events_tx,
             turn_cancel,
         ))

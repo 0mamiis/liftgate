@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Warm and tool-resumed `agy acp` sessions that stall silently before the first token now retire the wedged worker after 60–90 seconds and replay the turn onto a fresh session, while cold turns fail fast after 90–150 seconds instead of hanging up to the 30-minute turn ceiling.
+- Cancelling a multi-step `agy acp` MCP turn clamps cumulative token usage to the active window so warm sessions are not falsely retired as compacted on the next turn, and `session/close` calls on the background abort worker time out after 5 seconds.
+
 ## [0.3.11] - 2026-12-02
 
 ### Fixed

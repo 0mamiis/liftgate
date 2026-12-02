@@ -246,14 +246,16 @@ pub(super) async fn run_abort_worker(
                         },
                     )
                     .await;
-                let _: Result<serde::de::IgnoredAny, _> = inner
-                    .call_rpc(
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    inner.call_rpc::<_, serde::de::IgnoredAny>(
                         "session/close",
                         SessionCloseParams {
                             session_id: sid.as_str(),
                         },
-                    )
-                    .await;
+                    ),
+                )
+                .await;
             }
         }
     }

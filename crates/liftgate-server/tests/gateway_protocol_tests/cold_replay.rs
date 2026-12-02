@@ -627,3 +627,216 @@ async fn local_compaction_reuses_warm_coding_session_then_keeps_post_compaction_
             .contains("<current_time_reminder>2026-11-15T12:05:00+08:00</current_time_reminder>")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn silent_first_token_stall_replays_warm_session_at_60s_and_fails_cold_session_at_90s() {
+    let unused_cancel = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        // Turn 1 (`sess_1`): warms session in pool
+        MockScript::Immediate {
+            thoughts: Vec::new(),
+            chunks_template: vec!["倒排索引和 projection 会按代价估算选择。".to_owned()],
+        },
+        // Turn 2 (`sess_1`): emits pre-LLM metadata (`UsageUpdate` + `Unknown`) then wedges silently
+        MockScript::SoftCancellableHang {
+            cancel_rx: unused_cancel,
+            cancelled_usage: AcpUsage::default(),
+            initial_updates: vec![
+                SessionUpdatePayload::UsageUpdate {
+                    used: 18_400,
+                    size: 1_048_576,
+                },
+                SessionUpdatePayload::Unknown,
+            ],
+        },
+        // Turn 2 cold replay (`sess_2`): succeeds immediately with full history
+        MockScript::Immediate {
+            thoughts: Vec::new(),
+            chunks_template: vec!["是的，CBO 会把两者放在同一个等价类里比较代价。".to_owned()],
+        },
+        // Turn 3 (`sess_2`): reuses the newly created `sess_2` warmly
+        MockScript::Immediate {
+            thoughts: Vec::new(),
+            chunks_template: vec!["后续过滤条件也会一并纳入估算。".to_owned()],
+        },
+        // Part 2 (`sess_3`, cold conversation): hangs silently before first token
+        MockScript::HangForever,
+    ]));
+
+    // Configure the full 30-minute (1800s) production turn ceiling.
+    let app = test_app(Arc::clone(&backend), 1_800);
+
+    let mut input = vec![json!({
+        "type": "message",
+        "role": "user",
+        "content": "解释一下查询优化器如何选择索引路径。"
+    })];
+
+    // Turn 1 warms `sess_1`.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": input,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let a1 = b1["output"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    input.push(json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": a1 }]
+    }));
+    let follow_up_q = "所以优化器是会把走倒排和走 projection 的方式放在一起比较是吧？";
+    input.push(json!({
+        "type": "message",
+        "role": "user",
+        "content": follow_up_q
+    }));
+
+    // Turn 2 wedges on warm `sess_1`, cuts off at 60s (despite 1800s turn ceiling and pre-LLM
+    // `UsageUpdate`/`Unknown` frames), and replays full history onto fresh `sess_2`.
+    let t_warm = tokio::time::Instant::now();
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": true,
+                        "input": input,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let sse_bytes = r2.into_body().collect().await.unwrap().to_bytes();
+    let warm_elapsed = t_warm.elapsed();
+    assert_eq!(
+        warm_elapsed,
+        Duration::from_secs(60),
+        "warm pre-first-token stall must recover at 60s instead of waiting 1800s"
+    );
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    assert!(sse_text.contains("CBO 会把两者放在同一个等价类里比较代价"));
+    assert!(sse_text.contains("event: response.completed"));
+    assert_eq!(backend.aborted_count.load(Ordering::SeqCst), 1);
+
+    // Turn 3 reuses `sess_2` warmly with compact delta.
+    input.push(json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "是的，CBO 会把两者放在同一个等价类里比较代价。" }]
+    }));
+    input.push(json!({
+        "type": "message",
+        "role": "user",
+        "content": "那过滤条件的选择率怎么算？"
+    }));
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": input,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    {
+        let prompts = backend.recorded_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 4);
+        assert_eq!(prompts[0].session_id, "sess_1");
+        assert_eq!(prompts[1].session_id, "sess_1");
+        assert_eq!(prompts[2].session_id, "sess_2");
+        assert!(prompts[2].text_joined.contains("### Current Caller Input"));
+        assert!(
+            prompts[2]
+                .text_joined
+                .contains("解释一下查询优化器如何选择索引路径")
+        );
+        assert!(prompts[2].text_joined.contains(follow_up_q));
+        assert_eq!(prompts[3].session_id, "sess_2");
+        assert!(!prompts[3].text_joined.contains("### Current Caller Input"));
+    }
+
+    // Part 2: Cold session hanging silently before first token fails fast at 90s (not 1800s).
+    let t_cold = tokio::time::Instant::now();
+    let r_cold = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-carbon-high",
+                        "stream": false,
+                        "input": [{
+                            "type": "message",
+                            "role": "user",
+                            "content": "Brand new cold request that wedges upstream."
+                        }],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cold.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        t_cold.elapsed(),
+        Duration::from_secs(90),
+        "cold pre-first-token stall must fail at 90s instead of hanging until 1800s"
+    );
+    let cold_err: Value =
+        serde_json::from_slice(&r_cold.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        cold_err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("90s"),
+        "expected 90s timeout message, got: {cold_err}"
+    );
+}

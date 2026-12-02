@@ -12,7 +12,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     task_guard: ActiveTaskGuard,
     prompt_blocks: Vec<AcpPromptBlock>,
     mut full_messages: Vec<CanonicalMessage>,
-    route_meta: TurnRoutingMetadata,
+    mut route_meta: TurnRoutingMetadata,
     req: NormalizedTurnRequest,
     web_cfg: WebToolBridgeConfig,
     active_model: ModelId,
@@ -23,12 +23,15 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     timeout_secs: u64,
     channel_cap: usize,
     mut spill_store: Option<SpillStore>,
+    optimization: OptimizationPolicy,
     events_tx: mpsc::Sender<TurnEvent>,
     cancel: CancellationToken,
 ) {
-    let session_id = initial_lease.session_id().clone();
-    let active_tool_nonce = initial_lease.tool_nonce().to_owned();
-    let initial_context_used = initial_lease.last_context_used();
+    let mut session_id = initial_lease.session_id().clone();
+    let mut active_tool_nonce = initial_lease.tool_nonce().to_owned();
+    let mut initial_context_used = initial_lease.last_context_used();
+    let mut cur_session_reused = session_reused;
+    let mut replayed_fresh_worker = false;
     let mut lease = Some(initial_lease);
     let has_xml_tools = !req.client_tools.is_empty();
     let mut cumulative_usage = AcpUsage::default();
@@ -86,28 +89,29 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
         }
     }
 
-    let outbound_prompt_bytes: usize = current_prompt_blocks
-        .iter()
-        .map(|b| match b {
-            AcpPromptBlock::Text { text } => text.len(),
-            AcpPromptBlock::Image { .. } => 8_192,
-        })
-        .sum();
-    let initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
+    let mut outbound_prompt_bytes = estimate_acp_blocks_bytes(&current_prompt_blocks);
+    let mut initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
 
     let mut state = TurnStreamState::new(initial_context_used);
     let mut deferred_soft_cancel_drain: Option<BoxedPromptFuture> = None;
-    let last_step_started_ms: u64;
-    let last_suppressed_banners: Vec<String>;
+    let mut last_step_started_ms: u64;
+    let mut last_suppressed_banners: Vec<String>;
     let last_turn_error: Option<String>;
 
-    {
+    'attempt_loop: loop {
         last_step_started_ms = unix_timestamp_ms();
         state.halted_post_tool_runaway = false;
         state.post_tool_spill_buf.clear();
         state.active_streaming_tool = None;
         state.commentary_idle_deadline = None;
         state.truncated_tool_abort = None;
+
+        let reused_existing_worker = cur_session_reused && !replayed_fresh_worker;
+        let first_activity_budget =
+            acp_first_activity_budget(reused_existing_worker, outbound_prompt_bytes);
+        let candidate_first_deadline = Instant::now() + first_activity_budget;
+        let mut first_activity_deadline =
+            (candidate_first_deadline < deadline).then_some(candidate_first_deadline);
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
         let mut parser = IncrementalToolParser::new(&active_tool_nonce, has_xml_tools);
@@ -131,6 +135,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
 
         let mut prompt_outcome: Option<Result<PromptTurnResult, AcpError>> = None;
         let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
+        let mut first_activity_timed_out = false;
 
         loop {
             tokio::select! {
@@ -232,8 +237,15 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         return;
                     }
                 }
+                () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
+                    first_activity_timed_out = true;
+                    break;
+                }
                 maybe_upd = acp_rx.recv() => {
                     if let Some(upd) = maybe_upd {
+                        if is_meaningful_acp_step_activity(&upd, &state) {
+                            first_activity_deadline = None;
+                        }
                         if !forward_acp_update(
                             upd,
                             &req,
@@ -315,7 +327,10 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                                         }));
                                     }
                                     Err(_) => {
-                                        deferred_soft_cancel_drain = Some(prompt_fut);
+                                        deferred_soft_cancel_drain = Some(std::mem::replace(
+                                            &mut prompt_fut,
+                                            Box::pin(std::future::pending()),
+                                        ));
                                         prompt_outcome = Some(Ok(PromptTurnResult {
                                             stop_reason: desired_stop,
                                             usage: AcpUsage::default(),
@@ -443,6 +458,199 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
         }
         last_suppressed_banners = banner_filter.take_suppressed_banners();
 
+        if first_activity_timed_out {
+            let stalled_secs = first_activity_budget.as_secs().max(1);
+            let can_replay_fresh_worker = reused_existing_worker
+                && !replayed_fresh_worker
+                && req.auxiliary_task.is_none()
+                && !retire_after_turn
+                && !full_messages.is_empty();
+            if can_replay_fresh_worker
+                && let Some(pool_arc) = lease.as_ref().map(|g| Arc::clone(g.pool()))
+            {
+                let fresh_nonce = gateway_process_tool_nonce();
+                let (system_append, initial_tools_spill) =
+                    build_session_system_append_with_spill_sink(
+                        req.system_instructions.as_deref(),
+                        &req.client_tools,
+                        web_cfg,
+                        &fresh_nonce,
+                        &mut spill_store,
+                    );
+                let outbound_messages = crate::provider_runtime::retain_outbound_media(
+                    req.render_message_slice_for_outbound(
+                        &full_messages,
+                        0,
+                        route_meta.distill_harness,
+                    ),
+                    &optimization,
+                );
+                if let Ok(fresh_blocks) = build_acp_prompt_plan_with_options(
+                    &outbound_messages,
+                    &fresh_nonce,
+                    true,
+                    initial_tools_spill.as_deref(),
+                    optimization.strip_billing_noise,
+                    &mut spill_store,
+                ) {
+                    tracing::warn!(
+                        stalled_session_id = %session_id,
+                        model = %active_model,
+                        stalled_secs,
+                        message_count = full_messages.len(),
+                        "warm `agy acp` session stalled before first token; retiring wedged worker and replaying onto a fresh session"
+                    );
+                    drop(prompt_fut);
+                    let setup_outcome = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        res = timeout_at(deadline, async {
+                            let created = backend.create_session(&system_append).await?;
+                            configure_new_session(
+                                backend.as_ref(),
+                                &created.session_id,
+                                &active_model,
+                                &acp_mode,
+                                created.modes.current_mode_id.as_deref(),
+                            )
+                            .await?;
+                            Ok::<_, AcpError>(created.session_id)
+                        }) => Some(res),
+                    };
+
+                    match setup_outcome {
+                        None => {
+                            if let Some(old_lease) = lease.take() {
+                                old_lease.finish_ephemeral();
+                            }
+                            return;
+                        }
+                        Some(Err(_)) => {
+                            if let Some(old_lease) = lease.take() {
+                                old_lease.finish_ephemeral();
+                            }
+                            let err = AcpError::TurnTimeout {
+                                seconds: timeout_secs,
+                            };
+                            task_guard.fail_with_context(
+                                format_error_chain(&err),
+                                Some(turn_diagnostics(
+                                    &route_meta,
+                                    &req,
+                                    web_cfg,
+                                    &initial_acp_blocks,
+                                    &full_messages,
+                                )),
+                            );
+                            let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                            return;
+                        }
+                        Some(Ok(Err(err))) => {
+                            if let Some(old_lease) = lease.take() {
+                                old_lease.finish_ephemeral();
+                            }
+                            let err = upgrade_acp_error(err, &active_model);
+                            task_guard.fail_with_context(
+                                format_error_chain(&err),
+                                Some(turn_diagnostics(
+                                    &route_meta,
+                                    &req,
+                                    web_cfg,
+                                    &initial_acp_blocks,
+                                    &full_messages,
+                                )),
+                            );
+                            let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                            return;
+                        }
+                        Some(Ok(Ok(new_session_id))) => {
+                            let base_state_hash = hash_conversation_state(
+                                req.system_instructions.as_deref(),
+                                &req.client_tools,
+                                web_cfg,
+                                &active_model,
+                                &full_messages,
+                            );
+                            let dialogue_hash = hash_dialogue_state(&active_model, &full_messages);
+                            let fresh_lease = SessionLeaseGuard::new_fresh(
+                                new_session_id.clone(),
+                                Arc::clone(&fresh_nonce),
+                                active_model.clone(),
+                                req.client_tools.clone(),
+                                full_messages.len(),
+                                pool_arc,
+                                Arc::clone(&backend),
+                            );
+                            fresh_lease.set_in_flight_hashes(vec![base_state_hash, dialogue_hash]);
+
+                            if let Some(old_lease) = lease.replace(fresh_lease) {
+                                old_lease.finish_ephemeral();
+                            }
+                            session_id = new_session_id;
+                            active_tool_nonce = fresh_nonce.to_string();
+                            initial_context_used = 0;
+                            cur_session_reused = false;
+                            replayed_fresh_worker = true;
+
+                            task_guard.bind_session(
+                                session_id.as_str(),
+                                false,
+                                active_model.as_str(),
+                            );
+                            let has_prior_assistant = full_messages
+                                .iter()
+                                .any(|m| m.role == CanonicalRole::Assistant);
+                            route_meta.routing_strategy = if has_prior_assistant {
+                                LowCacheRoutingStrategy::ColdMidConversationRebuild
+                            } else {
+                                LowCacheRoutingStrategy::ColdNewSession
+                            };
+                            route_meta.delta_start_index = 0;
+                            route_meta.session_turn_index = 1;
+                            route_meta.session_idle_ms = None;
+                            route_meta.previous_session_context_tokens = 0;
+                            route_meta.model_switched = false;
+                            route_meta.previous_model = None;
+                            route_meta.base_state_hash_hex =
+                                format_conversation_hash_hex(&base_state_hash);
+                            route_meta.acp_system_append = Some(system_append);
+                            route_meta.tools_delta_xml = initial_tools_spill;
+
+                            outbound_prompt_bytes = estimate_acp_blocks_bytes(&fresh_blocks);
+                            initial_acp_blocks = Arc::from(fresh_blocks);
+                            state = TurnStreamState::new(0);
+                            continue 'attempt_loop;
+                        }
+                    }
+                }
+            }
+
+            tracing::warn!(
+                session_id = %session_id,
+                model = %active_model,
+                stalled_secs,
+                "ACP session produced zero activity before first-token deadline; aborting stalled turn"
+            );
+            if let Some(old_lease) = lease.take() {
+                old_lease.finish_ephemeral();
+            }
+            let err = AcpError::TurnTimeout {
+                seconds: stalled_secs,
+            };
+            task_guard.fail_with_context(
+                format_error_chain(&err),
+                Some(turn_diagnostics(
+                    &route_meta,
+                    &req,
+                    web_cfg,
+                    &initial_acp_blocks,
+                    &full_messages,
+                )),
+            );
+            let _ = events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+            return;
+        }
+
         if let Some((sig, detail)) = upstream_abort {
             if let Some(old_lease) = lease.take() {
                 old_lease.finish_ephemeral();
@@ -560,6 +768,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             }
             None => return,
         }
+        break 'attempt_loop;
     }
 
     if !state.emitted_client_tool && !state.text_accumulator.is_empty() {
