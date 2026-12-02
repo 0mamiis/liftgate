@@ -5,6 +5,9 @@ use super::*;
     reason = "internal MCP session driver owns explicit moved state across multi-step tool suspensions"
 )]
 pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
+    server: Option<Arc<LoopbackMcpServer>>,
+    mut protocol: TaskProtocol,
+    mut step_deadline: Instant,
     backend: Arc<B>,
     pool: Weak<SessionPool>,
     initial_lease: SessionLeaseGuard<B>,
@@ -23,13 +26,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
     initial_timeout_secs: u64,
     channel_cap: usize,
     mut cur_spill_store: Option<SpillStore>,
+    initial_optimization: OptimizationPolicy,
     initial_events_tx: mpsc::Sender<TurnEvent>,
     initial_cancel: CancellationToken,
 ) {
-    let Some(mcp_handle) = initial_lease.mcp_handle().cloned() else {
+    let Some(mut mcp_handle) = initial_lease.mcp_handle().cloned() else {
         return;
     };
-    let session_id = initial_lease.session_id().clone();
+    let mut session_id = initial_lease.session_id().clone();
     let initial_context_used = initial_lease.last_context_used();
 
     let mut call_rx_guard = mcp_handle.call_rx().lock().await;
@@ -42,6 +46,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
         task_guard: initial_task_guard,
         req: initial_req,
         web_cfg: initial_web_cfg,
+        optimization: initial_optimization,
         full_messages: initial_full_messages,
         route_meta: initial_route_meta,
         response_id: initial_response_id,
@@ -68,13 +73,12 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             .iter()
             .any(|b| matches!(b, AcpPromptBlock::Image { .. }))
     {
-        let vision_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
         match offload_images_via_ephemeral_session(
             &backend,
             &step.outbound_blocks,
             &active_model,
             &acp_mode,
-            vision_deadline,
+            step_deadline,
             channel_cap,
             &mut cur_spill_store,
             &cur_cancel,
@@ -112,6 +116,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
     {
         let mut recorded_prompt_tool_turn = false;
+        let mut reused_existing_worker = initial_session_reused;
+        let mut cascade_tainted = false;
         let mut peak_context_used: u64 = step.lease.last_context_used();
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
@@ -126,9 +132,15 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 .await
         });
 
-        loop {
+        'step_loop: loop {
             let step_started_ms = unix_timestamp_ms();
-            let step_deadline = Instant::now() + Duration::from_secs(cur_timeout_secs);
+            let first_activity_budget = acp_first_activity_budget(
+                reused_existing_worker,
+                estimate_acp_blocks_bytes(&step.outbound_blocks),
+            );
+            let candidate_first_deadline = Instant::now() + first_activity_budget;
+            let mut first_activity_deadline =
+                (candidate_first_deadline < step_deadline).then_some(candidate_first_deadline);
             let mut banner_filter = AcpBannerFilter::new();
             let mut filter_out = String::new();
             let mut state = TurnStreamState::new(usage.latest_context_used);
@@ -145,6 +157,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 ready_forwarded_calls.clear();
                 let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
                 let mut step_timed_out = false;
+                let mut first_activity_timed_out = false;
+                let mut queued_at_deadline = None;
 
                 loop {
                     tokio::select! {
@@ -153,6 +167,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             while call_rx_guard.try_recv().is_ok() {}
                             let can_recycle_warm = step.req.auxiliary_task.is_none()
                                 && !step.retire_after_turn
+                                && !cascade_tainted
                                 && !state.tainted_session
                                 && state.seen_fetch_ids.is_empty()
                                 && backend.cancel_prompt_for_reuse(&session_id);
@@ -197,14 +212,9 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         (Vec::new(), Vec::new())
                                     };
                                 let declared_tools = step.req.client_tools;
-                                let step_bytes: usize = step.outbound_blocks
-                                    .iter()
-                                    .map(|b| match b {
-                                        AcpPromptBlock::Text { text } => text.len(),
-                                        AcpPromptBlock::Image { .. } => 8_192,
-                                    })
-                                    .sum();
-                                let approx_ctx = if state.turn_peak_context_used > 0 {
+                                let step_bytes = estimate_acp_blocks_bytes(&step.outbound_blocks);
+                                let saw_step_usage = state.turn_peak_context_used > 0;
+                                let approx_ctx = if saw_step_usage {
                                     state.latest_context_used
                                 } else {
                                     usage.latest_context_used.saturating_add(
@@ -228,7 +238,13 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                                 usage.accounted_usage.total_prompt_tokens(),
                                                 usage.accounted_usage.cached_read_tokens,
                                             );
-                                            let final_ctx = if res.usage.total_tokens > 0 {
+                                            let final_ctx = if saw_step_usage {
+                                                approx_ctx
+                                            } else if approx_ctx > 0 && res.usage.total_tokens > 0 {
+                                                res.usage
+                                                    .total_tokens
+                                                    .min(approx_ctx.saturating_add(32_768))
+                                            } else if res.usage.total_tokens > 0 {
                                                 res.usage.total_tokens
                                             } else {
                                                 approx_ctx
@@ -261,6 +277,12 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             step_timed_out = true;
                             break;
                         }
+                        () = sleep_until_opt(first_activity_deadline), if first_activity_deadline.is_some() => {
+                            // Give updates already in the bounded queue and a ready prompt result
+                            // one last poll before declaring this attempt silent.
+                            first_activity_deadline = None;
+                            queued_at_deadline = Some(acp_rx.len());
+                        }
                         () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
                             if !emit_commentary_boundary_if_needed(&mut state, &step.events_tx, &cur_cancel).await {
                                 step.lease.finish_ephemeral();
@@ -269,6 +291,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         }
                         maybe_call = call_rx_guard.recv() => {
                             if let Some(first_call) = maybe_call {
+                                first_activity_deadline = None;
                                 // `agy acp 1.5.18` executes `mcp_lg_*` `tools/call` RPCs sequentially
                                 // (`max_concurrent == 1`, ~820 ms/call), while custom/mock MCP drivers may
                                 // still enqueue concurrent calls on the same tick; yield briefly to drain
@@ -282,9 +305,16 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                 break;
                             }
                         }
-                        maybe_upd = acp_rx.recv(), if !acp_closed => {
+                        maybe_upd = acp_rx.recv(), if !acp_closed && queued_at_deadline != Some(0) => {
                             match maybe_upd {
                                 Some(upd) => {
+                                    if let Some(remaining) = &mut queued_at_deadline {
+                                        *remaining -= 1;
+                                    }
+                                    if is_meaningful_acp_step_activity(&upd, &state) {
+                                        queued_at_deadline = None;
+                                        first_activity_deadline = None;
+                                    }
                                     if !forward_acp_update(
                                         upd,
                                         &step.req,
@@ -386,10 +416,18 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             prompt_outcome = Some(res);
                             break;
                         }
+                        () = std::future::ready(()), if queued_at_deadline == Some(0) => {
+                            first_activity_timed_out = true;
+                            break;
+                        }
                     }
                 }
 
-                if !step_timed_out && upstream_abort.is_none() && !state.halted_post_tool_runaway {
+                if !first_activity_timed_out
+                    && !step_timed_out
+                    && upstream_abort.is_none()
+                    && !state.halted_post_tool_runaway
+                {
                     while let Ok(upd) = acp_rx.try_recv() {
                         if !forward_acp_update(
                             upd,
@@ -469,6 +507,124 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 }
                 suppressed_banners.extend(banner_filter.take_suppressed_banners());
 
+                if first_activity_timed_out {
+                    let stalled_secs = first_activity_budget.as_secs().max(1);
+                    if reused_existing_worker
+                        && step.req.auxiliary_task.is_none()
+                        && !step.retire_after_turn
+                        && !cascade_tainted
+                        && !step.full_messages.is_empty()
+                        && let Some(server) = server.as_deref()
+                        && let Ok(plan) = ColdSessionPlan::prepare(
+                            &step.req,
+                            &step.full_messages,
+                            &active_model,
+                            step.web_cfg,
+                            &step.optimization,
+                            step.route_meta.distill_harness,
+                            Some((server, protocol)),
+                            &mut cur_spill_store,
+                        )
+                    {
+                        tracing::warn!(%session_id, %active_model, stalled_secs, "replaying stalled MCP step on a fresh session");
+                        let pool = Arc::clone(step.lease.pool());
+                        drop(prompt_fut);
+                        drop(call_rx_guard);
+                        drop(mcp_handle);
+                        step.lease.finish_ephemeral();
+                        let result = tokio::select! {
+                            biased;
+                            () = cur_cancel.cancelled() => return,
+                            result = plan.open(&backend, &pool, &acp_mode, step.task_guard.hub(),
+                                step_deadline, cur_timeout_secs, false) => result,
+                        };
+                        match result {
+                            Ok((fresh, blocks, route)) => {
+                                let Some(handle) = fresh.mcp_handle().cloned() else {
+                                    return;
+                                };
+                                mcp_handle = handle;
+                                call_rx_guard = mcp_handle.call_rx().lock().await;
+                                session_id = fresh.session_id().clone();
+                                step.lease = fresh;
+                                step.task_guard.bind_session(
+                                    session_id.as_str(),
+                                    false,
+                                    active_model.as_str(),
+                                );
+                                let catalog = mcp_handle.catalog();
+                                step.task_guard.set_tool_context(
+                                    catalog.profile_id,
+                                    catalog.orchestrator_contract().map(|c| c.mode_id()),
+                                    1,
+                                );
+                                step.route_meta = route;
+                                step.outbound_blocks = blocks.into();
+                                usage = CascadeUsage {
+                                    usage_epoch: step.task_guard.hub().usage_epoch(),
+                                    initial_context_used: 0,
+                                    latest_context_used: 0,
+                                    prev_prompt_tokens: 0,
+                                    accounted_usage: AcpUsage::default(),
+                                    llm_step_idx: 0,
+                                    initial_session_reused: false,
+                                };
+                                peak_context_used = 0;
+                                reused_existing_worker = false;
+                                recorded_prompt_tool_turn = false;
+                                let (tx, rx) = mpsc::channel(channel_cap);
+                                acp_rx = rx;
+                                acp_closed = false;
+                                let prompt_backend = Arc::clone(&backend);
+                                let sid = session_id.clone();
+                                let blocks = Arc::clone(&step.outbound_blocks);
+                                prompt_fut = Box::pin(async move {
+                                    prompt_backend.start_prompt(&sid, &blocks, tx).await
+                                });
+                                continue 'step_loop;
+                            }
+                            Err(err) => {
+                                let err = upgrade_acp_error(err, &active_model);
+                                step.task_guard.fail_with_context(
+                                    format_error_chain(&err),
+                                    Some(turn_diagnostics(
+                                        &step.route_meta,
+                                        &step.req,
+                                        step.web_cfg,
+                                        &step.outbound_blocks,
+                                        &step.full_messages,
+                                    )),
+                                );
+                                let _ = step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                                return;
+                            }
+                        }
+                    }
+
+                    tracing::warn!(
+                        session_id = %session_id,
+                        model = %active_model,
+                        stalled_secs,
+                        "ACP session produced zero activity before first-token deadline; aborting stalled turn"
+                    );
+                    step.lease.finish_ephemeral();
+                    let err = AcpError::TurnTimeout {
+                        seconds: stalled_secs,
+                    };
+                    step.task_guard.fail_with_context(
+                        format_error_chain(&err),
+                        Some(turn_diagnostics(
+                            &step.route_meta,
+                            &step.req,
+                            step.web_cfg,
+                            &step.outbound_blocks,
+                            &step.full_messages,
+                        )),
+                    );
+                    let _ = step.events_tx.send(TurnEvent::Failed(Arc::new(err))).await;
+                    return;
+                }
+
                 if step_timed_out {
                     step.lease.finish_ephemeral();
                     let err = AcpError::TurnTimeout {
@@ -544,7 +700,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                     return;
                 }
 
-                peak_context_used = peak_context_used.max(state.peak_context_used);
+                if state.tainted_session {
+                    cascade_tainted = true;
+                    if state.turn_peak_context_used > 0 {
+                        peak_context_used = state.latest_context_used;
+                    }
+                } else {
+                    peak_context_used = peak_context_used.max(state.peak_context_used);
+                }
                 if state.turn_peak_context_used > 0 {
                     usage.latest_context_used = state.latest_context_used;
                 }
@@ -776,6 +939,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             match cmd_res {
                                 Ok(McpDriverCommand::ResumeStep(next_step)) => {
                                     let McpResumedStepInput {
+                                        protocol: next_protocol,
                                         raw_lease,
                                         task_guard: next_tg,
                                         req: next_req,
@@ -789,8 +953,10 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                         events_tx: next_ev_tx,
                                         step_cancel: next_cancel,
                                         spill_store: next_spill,
+                                        optimization: next_opt,
                                         retire_after_turn: next_retire,
                                         timeout_secs: next_tsecs,
+                                        deadline: next_deadline,
                                     } = *next_step;
 
                                     step.lease = SessionLeaseGuard::from_raw_parts(
@@ -808,8 +974,12 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     step.events_tx = next_ev_tx;
                                     cur_cancel = next_cancel;
                                     cur_spill_store = next_spill;
-                                    step.retire_after_turn = next_retire;
+                                    step.optimization = next_opt;
+                                    step.retire_after_turn = next_retire || cascade_tainted;
                                     cur_timeout_secs = next_tsecs;
+                                    reused_existing_worker = true;
+                                    step_deadline = next_deadline;
+                                    protocol = next_protocol;
 
                                     let mut reply_map: HashMap<String, McpToolCallReply> =
                                         tool_replies.into_iter().collect();
@@ -890,9 +1060,10 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         }
                     }
                 }
-                continue;
+                continue 'step_loop;
             }
 
+            state.tainted_session |= cascade_tainted;
             step.finish(
                 backend.as_ref(),
                 &active_model,
