@@ -5,6 +5,7 @@ on:
     paths: [.github/workflows/ci-trial-release.yml]
 permissions:
   contents: read
+  actions: read
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -281,12 +282,13 @@ jobs:
         env:
           TARGET: ${{ matrix.platform.target }}
         run: |
-          cd dist
+          archives="$PWD/dist"
+          cd "$RUNNER_TEMP"
           pkg="liftgate-$TARGET"
           suffix=""
           case "$RUNNER_OS" in
-            Windows) suffix=.exe; 7z x -y "$pkg.zip" >/dev/null ;;
-            *) tar xzf "$pkg.tar.gz" ;;
+            Windows) suffix=.exe; 7z x -y "$archives/$pkg.zip" >/dev/null ;;
+            *) tar xzf "$archives/$pkg.tar.gz" ;;
           esac
           for cli in lg liftgate; do
             "$pkg/$cli$suffix" --version
@@ -327,3 +329,21 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
+
+  verify-baseline:
+    name: Verify the 17 archives from the baseline run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46774636739
+          pattern: pkg-*
+          merge-multiple: true
+          path: baseline
+      - shell: bash
+        run: |
+          cd baseline
+          sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 17
+          sha256sum -c SHA256SUMS
