@@ -245,15 +245,17 @@ jobs:
         with:
           key: release-${{ matrix.platform.target }}
 
-      - name: Build release binaries
+      - name: Build release binary
         shell: bash
         env:
           LIFTGATE_SKIP_WEB_BUILD: "1"
           LIFTGATE_REQUIRE_EMBEDDED_WEB: "1"
         run: |
           set -euo pipefail
+          # Keep the packaged alias in sync if the two Cargo entry points ever diverge.
+          cmp crates/liftgate/src/main.rs crates/liftgate/src/bin/lg.rs
           cargo build --locked --release --target "${{ matrix.platform.target }}" \
-            -p liftgate --bin liftgate --bin lg
+            -p liftgate --bin liftgate
 
       - name: Package release archive
         shell: bash
@@ -268,11 +270,11 @@ jobs:
 
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${target}/release/liftgate.exe" "${stage}/"
-            cp "target/${target}/release/lg.exe" "${stage}/"
+            cp "${stage}/liftgate.exe" "${stage}/lg.exe"
             (cd dist && 7z a -tzip "${pkg}.zip" "${pkg}" >/dev/null)
           else
             cp "target/${target}/release/liftgate" "${stage}/"
-            cp "target/${target}/release/lg" "${stage}/"
+            cp "${stage}/liftgate" "${stage}/lg"
             chmod +x "${stage}/liftgate" "${stage}/lg"
             tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
           fi
