@@ -9,42 +9,9 @@ env:
   CARGO_INCREMENTAL: 0
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 jobs:
-  cold:
-    name: cold (${{ matrix.cache }})
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        cache: [full, dependencies]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          components: clippy, rustfmt
-      - name: Restore full target
-        if: matrix.cache == 'full'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/
-          key: trial-windows-${{ github.run_id }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
-          restore-keys: |
-            trial-windows-${{ github.run_id }}-
-      - name: Restore dependencies
-        if: matrix.cache == 'dependencies'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: trial-windows-${{ github.run_id }}
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
-      - name: Run tests
-        run: cargo test --workspace --all-features --locked
   hit:
     name: hit (${{ matrix.cache }})
     runs-on: windows-latest
-    needs: cold
     strategy:
       fail-fast: false
       matrix:
@@ -59,9 +26,9 @@ jobs:
         run: |
           from pathlib import Path
           f = Path("crates/liftgate-acp-banners/src/lib.rs")
-          s = f.read_text()
-          assert s.count('"quota reached"') == 1
-          f.write_text(s.replace('"quota reached"', '"quota reached today"'))
+          s = f.read_bytes()
+          assert s.count(b'"quota reached"') == 1
+          f.write_bytes(s.replace(b'"quota reached"', b'"quota reached today"'))
       - name: Restore full target
         if: matrix.cache == 'full'
         uses: actions/cache@v6
@@ -70,14 +37,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: trial-windows-${{ github.run_id }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          key: trial-windows-46774636735-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
           restore-keys: |
-            trial-windows-${{ github.run_id }}-
+            trial-windows-46774636735-
       - name: Restore dependencies
         if: matrix.cache == 'dependencies'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: trial-windows-${{ github.run_id }}
+          shared-key: trial-windows-46774636735
       - name: Run Clippy
         run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - name: Run tests
@@ -85,7 +52,6 @@ jobs:
   rollover:
     name: rollover (${{ matrix.cache }})
     runs-on: windows-latest
-    needs: cold
     strategy:
       fail-fast: false
       matrix:
@@ -100,9 +66,9 @@ jobs:
         run: |
           from pathlib import Path
           f = Path("crates/liftgate-acp-banners/src/lib.rs")
-          s = f.read_text()
-          assert s.count('"quota reached"') == 1
-          f.write_text(s.replace('"quota reached"', '"quota reached today"'))
+          s = f.read_bytes()
+          assert s.count(b'"quota reached"') == 1
+          f.write_bytes(s.replace(b'"quota reached"', b'"quota reached today"'))
       - name: Rotate lockfile fingerprint without changing dependencies
         shell: bash
         run: echo '# benchmark new lockfile key' >> Cargo.lock
@@ -114,14 +80,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/
-          key: trial-windows-${{ github.run_id }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          key: trial-windows-46774636735-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
           restore-keys: |
-            trial-windows-${{ github.run_id }}-
+            trial-windows-46774636735-
       - name: Restore dependencies
         if: matrix.cache == 'dependencies'
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: trial-windows-${{ github.run_id }}
+          shared-key: trial-windows-46774636735
       - name: Run Clippy
         run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
       - name: Run tests
