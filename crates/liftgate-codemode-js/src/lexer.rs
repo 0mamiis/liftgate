@@ -812,7 +812,15 @@ fn validate_template_literal_and_interpolations(
             let Some(expr_slice) = src.get(expr_start..expr_end) else {
                 return false;
             };
-            if !is_valid_template_interpolation_expr(expr_slice, reject_orphan_stmt_template) {
+            if empty_interpolation(expr_slice)
+                || scan_js_lexical_from(
+                    expr_slice,
+                    0,
+                    JsLexState::default(),
+                    reject_orphan_stmt_template,
+                )
+                .is_err()
+            {
                 return false;
             }
             pos = after_brace;
@@ -823,167 +831,24 @@ fn validate_template_literal_and_interpolations(
     false
 }
 
-/// Checks that a `${ ... }` slice contains at least one real expression token (rejecting empty
-/// `${}` or comment-only `${ /* ... */ }`, which are `SyntaxError` in ECMAScript) and does not
-/// end on a dangling operator, dot, or top-level semicolon.
-pub(super) fn is_valid_template_interpolation_expr(
-    expr_slice: &str,
-    reject_orphan_stmt_template: bool,
-) -> bool {
-    if !has_non_comment_js_tokens(expr_slice) || ends_with_top_level_semicolon(expr_slice) {
-        return false;
-    }
-    let Ok(end_state) = scan_js_lexical_from(
-        expr_slice,
-        0,
-        JsLexState::default(),
-        reject_orphan_stmt_template,
-    ) else {
-        return false;
-    };
-    !matches!(end_state.prev, JsLexPrev::Operator | JsLexPrev::Dot)
-}
-
-fn has_non_comment_js_tokens(src: &str) -> bool {
-    let mut pos = 0usize;
-    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        if ch.is_whitespace() {
-            pos = pos.saturating_add(ch.len_utf8());
-            continue;
-        }
-        if tail.starts_with("//") {
-            pos = tail
-                .find('\n')
-                .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
-            continue;
-        }
-        if tail.starts_with("/*") {
-            let Some(rel_end) = src.get(pos.saturating_add(2)..).and_then(|r| r.find("*/")) else {
+// Only empty or comment-only expressions are unambiguously literal text. A small lexer
+// cannot decide whether every expression supported by the caller's JS engine is valid.
+pub(super) fn empty_interpolation(mut expr: &str) -> bool {
+    loop {
+        expr = expr.trim_start();
+        if let Some(comment) = expr.strip_prefix("/*") {
+            let Some((_, rest)) = comment.split_once("*/") else {
                 return false;
             };
-            pos = pos.saturating_add(rel_end + 4);
-            continue;
+            expr = rest;
+        } else if let Some(comment) = expr.strip_prefix("//") {
+            expr = comment
+                .split_once(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |(_, rest)| rest);
+        } else {
+            return expr.is_empty();
         }
-        return true;
     }
-    false
-}
-
-fn ends_with_top_level_semicolon(src: &str) -> bool {
-    let mut last_non_comment_semi = false;
-    let mut pos = 0usize;
-    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        if ch.is_whitespace() {
-            pos = pos.saturating_add(ch.len_utf8());
-            continue;
-        }
-        if tail.starts_with("//") {
-            pos = tail
-                .find('\n')
-                .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
-            continue;
-        }
-        if tail.starts_with("/*") {
-            let Some(rel_end) = src.get(pos.saturating_add(2)..).and_then(|r| r.find("*/")) else {
-                return false;
-            };
-            pos = pos.saturating_add(rel_end + 4);
-            continue;
-        }
-        if matches!(ch, '\'' | '"') {
-            pos = skip_js_quoted_string_checked(src, pos, ch).0;
-            last_non_comment_semi = false;
-            continue;
-        }
-        if ch == '`' {
-            match skip_js_template_literal_checked(src, pos) {
-                JsScanOutcome::Closed(end) => {
-                    pos = end;
-                    last_non_comment_semi = false;
-                    continue;
-                }
-                JsScanOutcome::Unclosed(_) | JsScanOutcome::DepthExceeded => return false,
-            }
-        }
-        if matches!(ch, '{' | '(' | '[') {
-            match skip_js_delimited_group(src, pos, ch) {
-                Some(end) => {
-                    pos = end;
-                    last_non_comment_semi = false;
-                    continue;
-                }
-                None => return false,
-            }
-        }
-        last_non_comment_semi = ch == ';';
-        pos = pos.saturating_add(ch.len_utf8());
-    }
-    last_non_comment_semi
-}
-
-fn skip_js_delimited_group(src: &str, open_pos: usize, open_ch: char) -> Option<usize> {
-    let close_ch = match open_ch {
-        '{' => '}',
-        '(' => ')',
-        '[' => ']',
-        _ => return None,
-    };
-    let mut stack = vec![close_ch];
-    let mut pos = open_pos.saturating_add(1);
-    while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        if tail.starts_with("//") {
-            pos = tail
-                .find('\n')
-                .map_or(src.len(), |nl| pos.saturating_add(nl + 1));
-            continue;
-        }
-        if tail.starts_with("/*") {
-            let rel_end = src
-                .get(pos.saturating_add(2)..)
-                .and_then(|r| r.find("*/"))?;
-            pos = pos.saturating_add(rel_end + 4);
-            continue;
-        }
-        if matches!(ch, '\'' | '"') {
-            let (end, closed) = skip_js_quoted_string_checked(src, pos, ch);
-            if !closed {
-                return None;
-            }
-            pos = end;
-            continue;
-        }
-        if ch == '`' {
-            match skip_js_template_literal_checked(src, pos) {
-                JsScanOutcome::Closed(end) => {
-                    pos = end;
-                    continue;
-                }
-                JsScanOutcome::Unclosed(_) | JsScanOutcome::DepthExceeded => return None,
-            }
-        }
-        match ch {
-            '{' => stack.push('}'),
-            '(' => stack.push(')'),
-            '[' => stack.push(']'),
-            '}' | ')' | ']' => {
-                if stack.pop() != Some(ch) {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(pos.saturating_add(1));
-                }
-            }
-            _ => {}
-        }
-        pos = pos.saturating_add(ch.len_utf8());
-    }
-    None
 }
 
 pub(super) fn scan_js_lexical_validity(src: &str, reject_orphan_stmt_template: bool) -> bool {

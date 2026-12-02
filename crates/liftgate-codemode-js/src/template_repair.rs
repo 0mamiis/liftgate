@@ -89,17 +89,15 @@ fn heal_js_from(
                 {
                     return None;
                 }
+                let raw = !state.saw_newline
+                    && matches!(state.prev, JsLexPrev::Ident { can_tag: true, .. })
+                    && src.get(start_pos..pos).is_some_and(is_string_raw_tag);
                 let is_tagged = !state.saw_newline
-                    && !state.saw_space
+                    && (raw || !state.saw_space)
                     && matches!(
                         state.prev,
                         JsLexPrev::Ident { can_tag: true, .. } | JsLexPrev::Atom
                     );
-                let string_raw_tag_start = if is_tagged {
-                    find_preceding_string_raw_tag(src, start_pos, pos)
-                } else {
-                    None
-                };
                 let orphan_stmt = !is_tagged
                     && (state.prev == JsLexPrev::StmtStart
                         || (state.saw_newline
@@ -112,16 +110,12 @@ fn heal_js_from(
                             )));
 
                 let candidates = collect_unescaped_template_ticks(src, pos.saturating_add(1))?;
-                for cand_close in candidates {
-                    let Some(raw_body) = src.get(pos.saturating_add(1)..cand_close) else {
-                        continue;
-                    };
-                    let is_multiline = raw_body.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+                for (index, cand_close) in candidates.into_iter().enumerate() {
                     if !candidate_close_has_plausible_follower(
                         src,
                         cand_close,
                         orphan_stmt,
-                        is_multiline,
+                        raw && index > 0,
                     ) {
                         continue;
                     }
@@ -157,23 +151,10 @@ fn heal_js_from(
                             continue;
                         };
 
-                    if let Some(tag_start) = string_raw_tag_start {
-                        let Some(replacement_expr) = heal_string_raw_template(raw_body) else {
-                            continue;
-                        };
-                        let prefix = src.get(start_pos..tag_start)?;
-                        let mut out = String::with_capacity(
-                            prefix.len() + replacement_expr.len() + healed_rem.len(),
-                        );
-                        out.push_str(prefix);
-                        out.push_str(&replacement_expr);
-                        out.push_str(&healed_rem);
-                        return Some(out);
-                    }
-
-                    let healed_body = match escape_unescaped_template_backticks(raw_body) {
-                        TemplateHealOutcome::Unchanged => raw_body.to_owned(),
-                        TemplateHealOutcome::Healed(h) => h,
+                    let raw_body = src.get(pos.saturating_add(1)..cand_close)?;
+                    let healed_body = match escape_template_body(raw_body, raw) {
+                        TemplateHealOutcome::Unchanged => Cow::Borrowed(raw_body),
+                        TemplateHealOutcome::Healed(h) => Cow::Owned(h),
                         TemplateHealOutcome::DepthExceeded => continue,
                     };
 
@@ -369,22 +350,13 @@ fn collect_unescaped_template_ticks(src: &str, body_start: usize) -> Option<Vec<
                 .get(pos.saturating_add(1)..)
                 .is_some_and(|r| r.starts_with('{'))
         {
-            let expr_start = pos.saturating_add(2);
-            match skip_js_brace_expr_checked(src, expr_start) {
+            match skip_js_brace_expr_checked(src, pos.saturating_add(2)) {
                 JsScanOutcome::Closed(after_brace) => {
-                    let expr_end = after_brace.saturating_sub(1);
-                    let valid_interp = src
-                        .get(expr_start..expr_end)
-                        .is_some_and(|expr| is_valid_template_interpolation_expr(expr, false));
-                    if valid_interp {
-                        pos = after_brace;
-                    } else {
-                        pos = expr_start;
-                    }
+                    pos = after_brace;
                     continue;
                 }
                 JsScanOutcome::Unclosed(_) => {
-                    pos = expr_start;
+                    pos = pos.saturating_add(2);
                     continue;
                 }
                 JsScanOutcome::DepthExceeded => return None,
@@ -404,7 +376,7 @@ fn candidate_close_has_plausible_follower(
     src: &str,
     cand_close: usize,
     orphan_stmt: bool,
-    body_is_multiline: bool,
+    has_inner_raw_ticks: bool,
 ) -> bool {
     let mut pos = cand_close.saturating_add(1);
     let mut saw_newline = false;
@@ -440,7 +412,7 @@ fn candidate_close_has_plausible_follower(
             pos = pos.saturating_add(rel_end + 4);
             continue;
         }
-        if body_is_multiline && is_js_ident_start(ch) {
+        if has_inner_raw_ticks && is_js_ident_start(ch) {
             let (word, _) = scan_js_ident(tail, 0);
             if matches!(word, "in" | "instanceof") {
                 return false;
@@ -451,134 +423,14 @@ fn candidate_close_has_plausible_follower(
     !orphan_stmt
 }
 
-/// If `src[start_pos..open_tick_pos]` ends with a `String.raw` tag expression, returns the byte
-/// offset where `String` begins so `String.raw\`...\`` can be losslessly rewritten without
-/// injecting literal `\` characters into the raw output string.
-fn find_preceding_string_raw_tag(
-    src: &str,
-    start_pos: usize,
-    open_tick_pos: usize,
-) -> Option<usize> {
-    let before = src.get(start_pos..open_tick_pos)?;
-    let without_raw = before.strip_suffix("raw")?.trim_end_matches([' ', '\t']);
-    let without_dot = without_raw.strip_suffix('.')?.trim_end_matches([' ', '\t']);
-    let prefix = without_dot.strip_suffix("String")?;
-    let prev_ch = prefix.chars().next_back();
-    if prev_ch.is_some_and(|c| is_js_ident_continue(c) || c == '.') {
-        return None;
-    }
-    Some(start_pos + prefix.len())
-}
-
-/// Rewrites a broken `String.raw\`<raw_body>\`` literal while preserving exact raw character
-/// semantics (no stray `\` added before `` ` `` or `${}`).
-///
-/// - When `<raw_body>` contains no valid JS `${expr}` interpolations, emits a double-quoted JS
-///   string literal encoding `<raw_body>` verbatim.
-/// - When `<raw_body>` mixes valid JS `${expr}` interpolations with raw backslashes / backticks,
-///   emits an untagged template literal with static `\` -> `\\`, `` ` `` -> `` \` ``, and
-///   non-JS `${` -> `\${`.
-fn heal_string_raw_template(raw_body: &str) -> Option<String> {
-    let mut segments: Vec<StringRawPart<'_>> = Vec::new();
-    let mut seg_start = 0usize;
-    let mut pos = 0usize;
-    let mut has_valid_interp = false;
-
-    while let Some(tail) = raw_body.get(pos..).filter(|s| !s.is_empty())
-        && let Some(ch) = tail.chars().next()
-    {
-        if ch == '\\' {
-            let step = 1 + tail
-                .get(1..)
-                .and_then(|r| r.chars().next())
-                .map_or(0, char::len_utf8);
-            pos = pos.saturating_add(step);
-            continue;
-        }
-        if tail.starts_with("${") {
-            let expr_start = pos.saturating_add(2);
-            if let JsScanOutcome::Closed(after_brace) =
-                skip_js_brace_expr_checked(raw_body, expr_start)
-            {
-                let expr_end = after_brace.saturating_sub(1);
-                if let Some(expr_slice) = raw_body.get(expr_start..expr_end)
-                    && is_valid_template_interpolation_expr(expr_slice, false)
-                {
-                    has_valid_interp = true;
-                    segments.push(StringRawPart::Static(raw_body.get(seg_start..pos)?));
-                    segments.push(StringRawPart::Interp(expr_slice));
-                    pos = after_brace;
-                    seg_start = pos;
-                    continue;
-                }
-            }
-        }
-        pos = pos.saturating_add(ch.len_utf8());
-    }
-
-    if !has_valid_interp {
-        return Some(encode_js_double_quoted_string(raw_body));
-    }
-
-    segments.push(StringRawPart::Static(raw_body.get(seg_start..)?));
-    let mut out = String::with_capacity(raw_body.len() + 16);
-    out.push('`');
-    for part in segments {
-        match part {
-            StringRawPart::Static(raw_seg) => {
-                let mut chars = raw_seg.chars().peekable();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => out.push_str("\\\\"),
-                        '`' => out.push_str("\\`"),
-                        '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
-                        '\r' => {
-                            if chars.peek() == Some(&'\n') {
-                                let _ = chars.next();
-                                out.push_str("\\r\\n");
-                            } else {
-                                out.push_str("\\r");
-                            }
-                        }
-                        other => out.push(other),
-                    }
-                }
-            }
-            StringRawPart::Interp(expr) => {
-                out.push_str("${");
-                out.push_str(expr);
-                out.push('}');
-            }
-        }
-    }
-    out.push('`');
-    Some(out)
-}
-
-enum StringRawPart<'a> {
-    Static(&'a str),
-    Interp(&'a str),
-}
-
-fn encode_js_double_quoted_string(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 16);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if c.is_control() => {
-                let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+// Match a standalone String.raw tag. Keep the tag and every untouched raw segment intact.
+fn is_string_raw_tag(before: &str) -> bool {
+    before
+        .trim_end()
+        .strip_suffix("raw")
+        .and_then(|s| s.trim_end().strip_suffix('.'))
+        .and_then(|s| s.trim_end().strip_suffix("String"))
+        .is_some_and(|prefix| {
+            !prefix.ends_with(is_js_ident_continue) && !prefix.trim_end().ends_with('.')
+        })
 }

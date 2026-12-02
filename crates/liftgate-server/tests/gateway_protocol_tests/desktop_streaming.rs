@@ -40,7 +40,7 @@ async fn codex_sse_paused_plain_answer_stays_single_final_answer() {
         (
             json!([exec_tool]),
             "回答到此为止。",
-            Some("codex-tui"),
+            Some("codex_tui"),
             true,
         ),
     ];
@@ -183,7 +183,7 @@ async fn codex_sse_flushes_commentary_to_restore_working_indicator_and_preserves
                         .method("POST")
                         .uri("/v1/responses")
                         .header("content-type", "application/json")
-                        .header("originator", "codex-tui")
+                        .header("originator", "codex_desktop")
                         .body(Body::from(
                             json!({
                                 "model": "gemini-4-carbon-high",

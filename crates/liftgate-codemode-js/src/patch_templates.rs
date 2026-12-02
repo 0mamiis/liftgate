@@ -464,7 +464,7 @@ pub(super) fn heal_v4a_template_backticks(src: &str) -> Cow<'_, str> {
                     V4aTemplateProbe::BrokenV4a(close_tick_pos) => {
                         let body_start = pos.saturating_add(1);
                         if let Some(body) = src.get(body_start..close_tick_pos) {
-                            match escape_unescaped_template_backticks(body) {
+                            match escape_template_body(body, false) {
                                 TemplateHealOutcome::DepthExceeded => {
                                     return Cow::Borrowed(src);
                                 }
@@ -564,7 +564,7 @@ pub(super) enum TemplateHealOutcome {
     DepthExceeded,
 }
 
-pub(super) fn escape_unescaped_template_backticks(body: &str) -> TemplateHealOutcome {
+pub(super) fn escape_template_body(body: &str, raw: bool) -> TemplateHealOutcome {
     let mut out: Option<String> = None;
     let mut copied_until = 0_usize;
     let mut pos = 0_usize;
@@ -583,25 +583,36 @@ pub(super) fn escape_unescaped_template_backticks(body: &str) -> TemplateHealOut
             pos = pos.saturating_add(1);
             continue;
         }
-        if ch == '$'
-            && body
-                .get(pos.saturating_add(1)..)
-                .is_some_and(|r| r.starts_with('{'))
-        {
-            match skip_js_brace_expr_checked(body, pos.saturating_add(2)) {
-                JsScanOutcome::Closed(after_brace) | JsScanOutcome::Unclosed(after_brace) => {
-                    pos = after_brace;
+        let replacement = if tail.starts_with("${") {
+            let start = pos.saturating_add(2);
+            match skip_js_brace_expr_checked(body, start) {
+                JsScanOutcome::Closed(end)
+                    if !raw
+                        || body
+                            .get(start..end.saturating_sub(1))
+                            .is_some_and(|expr| !empty_interpolation(expr)) =>
+                {
+                    pos = end;
+                    continue;
                 }
                 JsScanOutcome::DepthExceeded => return TemplateHealOutcome::DepthExceeded,
+                JsScanOutcome::Unclosed(end) if !raw => {
+                    pos = end;
+                    continue;
+                }
+                _ => Some(r#"${"$"}"#),
             }
-            continue;
-        }
-        if ch == '`' {
+        } else if ch == '`' {
+            Some(if raw { r#"${"`"}"# } else { "\\`" })
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
             let buf = out.get_or_insert_with(|| String::with_capacity(body.len() + 8));
             if let Some(prefix) = body.get(copied_until..pos) {
                 buf.push_str(prefix);
             }
-            buf.push_str("\\`");
+            buf.push_str(replacement);
             pos = pos.saturating_add(1);
             copied_until = pos;
             continue;
