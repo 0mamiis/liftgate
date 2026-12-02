@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Parallelize ThinLTO release codegen, trim dev/test dependency debuginfo to workspace line tables, run PR checks with `huacnlee/cargo`, `cargo-nextest` and `lld`/`rust-lld`, and move ARM64/cross release builds onto native ARM runners and zero-`apt-upgrade` toolchains.
+
 ## [0.3.11] - 2026-12-02
 
 ### Fixed
