@@ -5,8 +5,8 @@ use super::*;
 // ============================================================================
 
 /// Codex names the client in an `originator` header on every model request: `codex-tui`,
-/// `codex_vscode` and `Codex Desktop` are interactive UIs, while `codex exec` (`codex_exec`)
-/// and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
+/// `codex_tui`, `codex_vscode`, `codex_desktop` and `Codex Desktop` are interactive UIs, while
+/// `codex exec` (`codex_exec`) and the SDKs (`codex_sdk_*`) only read the final answer. Sub-agent threads
 /// (`x-openai-subagent`) hand their final answer to the parent agent, so they count as
 /// non-interactive too.
 pub(super) fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
@@ -17,7 +17,10 @@ pub(super) fn is_interactive_codex_ui(headers: &HeaderMap) -> bool {
         .get("originator")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|originator| {
-            matches!(originator, "codex-tui" | "codex_vscode") || originator.starts_with("Codex ")
+            matches!(
+                originator,
+                "codex-tui" | "codex_tui" | "codex_vscode" | "codex_desktop"
+            ) || originator.starts_with("Codex ")
         })
 }
 

@@ -1,4 +1,7 @@
 //! V4A patch normalization, repair and preflight.
+mod diagnostics;
+pub use diagnostics::{diagnose_apply_patch_failure, extract_patch_field};
+
 use std::mem;
 use thiserror::Error;
 /// Normalizes an `apply_patch` payload across XML and native MCP channels:

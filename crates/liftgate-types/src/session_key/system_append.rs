@@ -119,7 +119,7 @@ pub fn orchestrator_contract_rules(contract: McpOrchestratorContract<'_>) -> Str
             }
             if has_apply_patch {
                 out.push_str(&format!(
-                    " Always call top-level `mcp_lg_apply_patch` directly for 1-4 file edits (never wrap 1-4 file patches in `tools.apply_patch` inside `mcp_lg_{mcp_name}`, avoiding JS template-literal backtick/`${{...}}` escaping errors and preserving 0-RTT V4A preflight). Only for 5+ file patches needing fault isolation after reading exact target lines, use `await Promise.allSettled(patches.map(p => tools.apply_patch(p)))` in `mcp_lg_{mcp_name}` (never `Promise.all` with `tools.apply_patch`, and escape inner backticks); when permissions allow non-interactive writes (never in `Plan Mode` or `read-only`), stream large new files + checks in one `exec_command`."
+                    " Always call top-level `mcp_lg_apply_patch` directly for surgical 1-4 file edits (never wrap 1-4 file patches in `tools.apply_patch` inside `mcp_lg_{mcp_name}`, avoiding JS template-literal backtick/`${{...}}` escaping errors and preserving 0-RTT V4A preflight). Only for 5+ file patches needing fault isolation after reading exact target lines, use `await Promise.allSettled(patches.map(p => tools.apply_patch(p)))` in `mcp_lg_{mcp_name}` (never `Promise.all` with `tools.apply_patch`, and escape inner backticks); when permissions allow non-interactive writes (never in `Plan Mode` or `read-only`), stream large new files + checks in one `exec_command`."
                 ));
             }
             out.push('\n');
@@ -303,7 +303,7 @@ pub fn build_session_system_append_for_mcp_with_spill_sink<S: TruncationSpillSin
         .find(|(client_name, _)| client_name.eq_ignore_ascii_case("apply_patch"))
     {
         header_rules.push_str(&format!(
-            "- File edits (`mcp_lg_{mcp_ap}`): pass `{{\"patch\": \"*** Begin Patch\\n...\\n*** End Patch\"}}` after reading exact target lines (single `*** End Patch` at the very end). Coalesce surgical edits across 1-4 files (`*** Add File:` / `*** Update File:`) into a SINGLE `mcp_lg_{mcp_ap}` call (1-3 context lines per `@@` hunk); `apply_patch` is atomic, so on verification failure no files in that call were written—re-read the mismatched file and re-apply.\n"
+            "- File edits (`mcp_lg_{mcp_ap}`): pass `{{\"patch\": \"*** Begin Patch\\n...\\n*** End Patch\"}}` after reading exact target lines (single `*** End Patch` at the very end; never patch across a `[Gateway truncated ...]` middle-omitted range without reading those lines first). Coalesce surgical edits across 1-4 files (`*** Add File:` / `*** Update File:`) into a SINGLE `mcp_lg_{mcp_ap}` call using separate bare `@@` hunks (enough exact context to distinguish repeated code; split distant edits); `apply_patch` is atomic, so on verification failure no files in that call were written—re-read only the mismatched slice and re-apply.\n"
         ));
     }
     if let Some(contract) = mcp_spec.orchestrator {

@@ -812,13 +812,14 @@ fn validate_template_literal_and_interpolations(
             let Some(expr_slice) = src.get(expr_start..expr_end) else {
                 return false;
             };
-            if scan_js_lexical_from(
-                expr_slice,
-                0,
-                JsLexState::default(),
-                reject_orphan_stmt_template,
-            )
-            .is_err()
+            if empty_interpolation(expr_slice)
+                || scan_js_lexical_from(
+                    expr_slice,
+                    0,
+                    JsLexState::default(),
+                    reject_orphan_stmt_template,
+                )
+                .is_err()
             {
                 return false;
             }
@@ -828,6 +829,26 @@ fn validate_template_literal_and_interpolations(
         pos = pos.saturating_add(ch.len_utf8());
     }
     false
+}
+
+// Only empty or comment-only expressions are unambiguously literal text. A small lexer
+// cannot decide whether every expression supported by the caller's JS engine is valid.
+pub(super) fn empty_interpolation(mut expr: &str) -> bool {
+    loop {
+        expr = expr.trim_start();
+        if let Some(comment) = expr.strip_prefix("/*") {
+            let Some((_, rest)) = comment.split_once("*/") else {
+                return false;
+            };
+            expr = rest;
+        } else if let Some(comment) = expr.strip_prefix("//") {
+            expr = comment
+                .split_once(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |(_, rest)| rest);
+        } else {
+            return expr.is_empty();
+        }
+    }
 }
 
 pub(super) fn scan_js_lexical_validity(src: &str, reject_orphan_stmt_template: bool) -> bool {

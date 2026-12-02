@@ -1,0 +1,231 @@
+use std::borrow::Cow;
+
+/// Compacts a verification error using only the caller's patch and output. Paths in those
+/// strings name the caller's workspace and must never be opened on the gateway.
+#[must_use]
+pub fn diagnose_apply_patch_failure(text: &str, patch_arguments: Option<&str>) -> Option<String> {
+    let failure = text
+        .trim_start()
+        .strip_prefix("apply_patch verification failed:")?
+        .trim_start();
+    let (header, body) = failure.split_once('\n').unwrap_or((failure, ""));
+    let header = header.trim();
+    let patch_text = std::cell::LazyCell::new(|| patch_arguments.map(extract_patch_field));
+    let mut out = if header.starts_with("Failed to find context '") {
+        format!(
+            "apply_patch verification failed: {} (atomic: no files were modified).\n  A named `@@` must match at or after the previous hunk. Check whether an earlier hunk already consumed that line.\n",
+            header.get(..header.floor_char_boundary(400))?
+        )
+    } else {
+        let path = header
+            .strip_prefix("Failed to find expected lines in ")?
+            .strip_suffix(':')?;
+        let expected = body
+            .split_once("\n[Hint:")
+            .map_or(body, |(expected, _)| expected);
+        let count = expected.lines().count();
+        if count == 0 {
+            return None;
+        }
+        let hunk_loc = patch_text
+            .as_deref()
+            .and_then(|patch| locate_failed_hunk(patch, path, expected))
+            .map(|(file_hunk_idx, file_hunk_total, global_idx, global_total)| {
+                if global_total > file_hunk_total {
+                    format!(
+                        "; failed at hunk {file_hunk_idx}/{file_hunk_total} of target (hunk {global_idx}/{global_total} overall)"
+                    )
+                } else {
+                    format!("; failed at hunk {file_hunk_idx}/{file_hunk_total}")
+                }
+            })
+            .unwrap_or_default();
+        let path = path.get(..path.floor_char_boundary(200))?;
+        let mut out = format!(
+            "apply_patch verification failed: Failed to find expected lines in {path} (atomic: no files were modified; expected hunk had {count} line(s){hunk_loc}).\n"
+        );
+        let mut append_lines = |lines: &mut dyn Iterator<Item = &str>| {
+            for line in lines {
+                out.push_str("  ");
+                out.push_str(
+                    line.get(..line.floor_char_boundary(200))
+                        .unwrap_or_default(),
+                );
+                out.push('\n');
+            }
+        };
+        if count <= 12 {
+            append_lines(&mut expected.lines());
+        } else {
+            append_lines(&mut expected.lines().take(5));
+            out.push_str(&format!(
+                "  ... ({} expected line(s) omitted) ...\n",
+                count - 10
+            ));
+            for line in expected.lines().skip(count - 5) {
+                out.push_str("  ");
+                out.push_str(
+                    line.get(..line.floor_char_boundary(200))
+                        .unwrap_or_default(),
+                );
+                out.push('\n');
+            }
+        }
+        if count >= 35 {
+            out.push_str(
+                "Read the exact target slice before retrying a large hunk. Split distant edits and retain enough unchanged context to identify each location.\n",
+            );
+        }
+        out
+    };
+
+    if let Some(patch) = patch_text.as_deref() {
+        let mut targets = Vec::new();
+        for path in patch.lines().filter_map(|line| {
+            ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+                .into_iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .map(str::trim)
+        }) {
+            if !path.is_empty() && !targets.contains(&path) {
+                targets.push(path);
+                if targets.len() == 6 {
+                    break;
+                }
+            }
+        }
+        if targets.len() > 1 {
+            out.push_str("Atomic multi-file rollback: no patch targets were modified (");
+            for (index, path) in targets.iter().take(5).enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(
+                    path.get(..path.floor_char_boundary(140))
+                        .unwrap_or_default(),
+                );
+            }
+            if targets.len() == 6 {
+                out.push_str(", …");
+            }
+            out.push_str(").\n");
+        }
+    }
+    out.push_str("[Hint: Re-read the target in the caller's workspace and use a small V4A hunk with exact unchanged context. V4A searches from the previous hunk's position.]");
+    Some(out)
+}
+
+/// Patch body of a patch tool call, whether it arrived as raw V4A text or inside a JSON field.
+#[must_use]
+pub fn extract_patch_field(arguments: &str) -> Cow<'_, str> {
+    let trimmed = arguments.trim();
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        for key in ["patch", "patchText", "patch_text", "input"] {
+            if let Some(text) = map.get(key).and_then(serde_json::Value::as_str) {
+                return Cow::Owned(text.trim().replace("\r\n", "\n"));
+            }
+        }
+    }
+    if trimmed.contains("\r\n") {
+        Cow::Owned(trimmed.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+// Compare path components lexically because the caller may be on a different OS.
+fn matches_target(reported: &str, target: &str) -> bool {
+    let mut reported_parts = reported.rsplit(['/', '\\']);
+    target
+        .trim_start_matches("./")
+        .rsplit(['/', '\\'])
+        .all(|p| reported_parts.next() == Some(p))
+}
+
+fn locate_failed_hunk(
+    patch: &str,
+    path: &str,
+    expected: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut lines = patch.lines().peekable();
+    let mut in_update = false;
+    let mut target = false;
+    let mut matched_path = None;
+    let (mut global, mut local) = (0, 0);
+    let mut found = None;
+    while let Some(line) = lines.peek().copied() {
+        if line.starts_with("*** ") {
+            lines.next();
+            if let Some(file) = line.strip_prefix("*** Update File: ") {
+                in_update = true;
+                target = matches_target(path, file);
+                if target
+                    && matched_path
+                        .replace(file)
+                        .is_some_and(|other| other != file)
+                {
+                    return None;
+                }
+            } else if !line.starts_with("*** Move to: ") {
+                in_update = false;
+            }
+            continue;
+        }
+        if !in_update {
+            lines.next();
+            continue;
+        }
+        if line == "@@" || line.starts_with("@@ ") {
+            lines.next();
+        }
+        global += 1;
+        local += usize::from(target);
+        let mut want = expected.lines();
+        let mut matches = target;
+        while let Some(line) =
+            lines.next_if(|l| *l != "@@" && !l.starts_with("@@ ") && !l.starts_with("*** "))
+        {
+            if let Some(old) = line
+                .strip_prefix([' ', '-'])
+                .or_else(|| line.is_empty().then_some(""))
+            {
+                matches = matches && want.next() == Some(old);
+            }
+        }
+        if matches && want.next().is_none() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((local, global));
+        }
+    }
+    found.map(|(index, overall)| (index, local, overall, global))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunk_ordinal_requires_an_unambiguous_old_side_in_the_reported_file() {
+        let patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-same\n+x\n*** Update File: dir/b.rs\n@@\n-old\n+y\n@@\n-same\n+z\n*** End Patch";
+        assert_eq!(
+            locate_failed_hunk(patch, r"C:\src\dir\b.rs", "same"),
+            Some((2, 2, 3, 3))
+        );
+        assert_eq!(locate_failed_hunk(patch, "other/b.rs", "same"), None);
+        assert_eq!(
+            locate_failed_hunk(&patch.replace("-old", "-same"), "dir/b.rs", "same"),
+            None
+        );
+    }
+
+    #[test]
+    fn normalization_preserves_native_anchors_and_disambiguating_context() {
+        let patch = "*** Begin Patch\n*** Update File: src/f.rs\n@@ impl Handler\n unique prefix\n repeated one\n repeated two\n repeated three\n-old\n+new\n repeated one\n repeated two\n repeated three\n unique suffix\n@@ impl Handler\n-other\n+changed\n*** End Patch";
+        assert_eq!(crate::normalize_apply_patch_text(patch).trim_end(), patch);
+    }
+}

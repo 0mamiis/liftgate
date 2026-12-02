@@ -222,3 +222,60 @@ fn rewrites_prefixed_nested_tools_and_normalizes_dsh_run_code_ts() {
     assert!(healed_ts.contains("\\${TARGET_DIR:?}"));
     assert!(!healed_ts.contains("globalThis.btoa"));
 }
+
+#[test]
+fn heals_string_raw_heredocs_with_backticks_empty_braces_and_in_prose_losslessly() {
+    let py_regex = concat!(
+        "const r = await tools.exec_command({\n",
+        "  cmd: String.raw`python3 - <<'PY'\n",
+        "import re\n",
+        "routes = re.findall(r'[\"'`](/[a-zA-Z0-9_\\-\\./${}]+)[\"'`]', js)\n",
+        "PY`\n",
+        "});\n",
+        "text(r.output);\n",
+    );
+    let healed_regex = normalize_code_mode_exec_js(py_regex);
+    assert!(scan_js_lexical_validity(&healed_regex, false));
+    assert!(healed_regex.contains(r#"String.raw`python3"#));
+    // Raw regex must NOT have a literal `\` injected before `` ` `` or `${}`.
+    assert!(healed_regex.contains(r#"/${"$"}{}]+"#));
+
+    let py_in_comment = concat!(
+        "const res = await tools.exec_command({\n",
+        "  cmd: String.raw `python3 -u - <<'PY'\n",
+        "# Notice `out` in `/api/telemetry/tool-calls/{cid}` is raw\n",
+        "if \"`\" in ln or \"${\" in ln:\n",
+        "    print(ln)\n",
+        "PY`,\n",
+        "  workdir: \"/tmp\"\n",
+        "});\n",
+        "text(res.output);\n",
+    );
+    let healed_in = normalize_code_mode_exec_js(py_in_comment);
+    assert!(
+        scan_js_lexical_validity(&healed_in, false),
+        "healed script must be lexically valid:\n{healed_in}"
+    );
+    assert!(healed_in.contains(r#"# Notice ${"`"}out${"`"} in ${"`"}/api/"#));
+    assert!(healed_in.contains(r#"if "${"`"}" in ln or "${"$"}{" in ln:"#));
+
+    let valid_raw = "const cmd = String.raw`printf '%s\\n' \"${HOME}\"`;\ntext(cmd);\n";
+    assert!(matches!(
+        normalize_code_mode_exec_js(valid_raw),
+        Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn repairing_a_sibling_preserves_valid_raw_tags_and_binary_operators() {
+    for op in ["in", "instanceof"] {
+        let prefix =
+            format!("const keep = String.raw`a\nb` {op} obj;\nconst also = `a\nb` {op} obj;\n");
+        let broken = format!("{prefix}const cmd = `run `word` now`;");
+        let healed = normalize_code_mode_exec_js(&broken);
+        assert!(
+            healed.starts_with(&prefix) && healed.ends_with(r#"\`word\` now`;"#),
+            "{healed}"
+        );
+    }
+}

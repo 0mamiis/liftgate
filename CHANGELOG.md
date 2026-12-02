@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-02
+
+### Fixed
+
+- V4A verification errors identify the failing hunk when its target path and old lines match unambiguously. Patch guidance now covers repeated code and omitted tool output.
+- Codex Desktop and TUI clients using the `codex_desktop` and `codex_tui` originators regain their working indicator during slow tool calls.
+- Code Mode repairs broken backticks and empty interpolations in `String.raw` heredocs while preserving raw backslashes, valid interpolations and adjacent expressions.
+
 ## [0.3.10] - 2026-12-02
 
 ### Changed

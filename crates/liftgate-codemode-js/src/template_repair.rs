@@ -89,8 +89,11 @@ fn heal_js_from(
                 {
                     return None;
                 }
+                let raw = !state.saw_newline
+                    && matches!(state.prev, JsLexPrev::Ident { can_tag: true, .. })
+                    && src.get(start_pos..pos).is_some_and(is_string_raw_tag);
                 let is_tagged = !state.saw_newline
-                    && !state.saw_space
+                    && (raw || !state.saw_space)
                     && matches!(
                         state.prev,
                         JsLexPrev::Ident { can_tag: true, .. } | JsLexPrev::Atom
@@ -107,8 +110,13 @@ fn heal_js_from(
                             )));
 
                 let candidates = collect_unescaped_template_ticks(src, pos.saturating_add(1))?;
-                for cand_close in candidates {
-                    if !candidate_close_has_plausible_follower(src, cand_close, orphan_stmt) {
+                for (index, cand_close) in candidates.into_iter().enumerate() {
+                    if !candidate_close_has_plausible_follower(
+                        src,
+                        cand_close,
+                        orphan_stmt,
+                        raw && index > 0,
+                    ) {
                         continue;
                     }
                     if *attempts_left == 0 {
@@ -144,9 +152,9 @@ fn heal_js_from(
                         };
 
                     let raw_body = src.get(pos.saturating_add(1)..cand_close)?;
-                    let healed_body = match escape_unescaped_template_backticks(raw_body) {
-                        TemplateHealOutcome::Unchanged => raw_body.to_owned(),
-                        TemplateHealOutcome::Healed(h) => h,
+                    let healed_body = match escape_template_body(raw_body, raw) {
+                        TemplateHealOutcome::Unchanged => Cow::Borrowed(raw_body),
+                        TemplateHealOutcome::Healed(h) => Cow::Owned(h),
                         TemplateHealOutcome::DepthExceeded => continue,
                     };
 
@@ -364,7 +372,12 @@ fn collect_unescaped_template_ticks(src: &str, body_start: usize) -> Option<Vec<
 
 /// O(1) lookahead rejecting candidate closing backticks that are immediately followed on the
 /// same line by an identifier (like `lg` in `` `lg auto-update` ``), number, quote, or backtick.
-fn candidate_close_has_plausible_follower(src: &str, cand_close: usize, orphan_stmt: bool) -> bool {
+fn candidate_close_has_plausible_follower(
+    src: &str,
+    cand_close: usize,
+    orphan_stmt: bool,
+    has_inner_raw_ticks: bool,
+) -> bool {
     let mut pos = cand_close.saturating_add(1);
     let mut saw_newline = false;
     while let Some(tail) = src.get(pos..).filter(|s| !s.is_empty())
@@ -399,7 +412,25 @@ fn candidate_close_has_plausible_follower(src: &str, cand_close: usize, orphan_s
             pos = pos.saturating_add(rel_end + 4);
             continue;
         }
+        if has_inner_raw_ticks && is_js_ident_start(ch) {
+            let (word, _) = scan_js_ident(tail, 0);
+            if matches!(word, "in" | "instanceof") {
+                return false;
+            }
+        }
         return is_legal_after_string_or_template(tail, saw_newline, orphan_stmt, true);
     }
     !orphan_stmt
+}
+
+// Match a standalone String.raw tag. Keep the tag and every untouched raw segment intact.
+fn is_string_raw_tag(before: &str) -> bool {
+    before
+        .trim_end()
+        .strip_suffix("raw")
+        .and_then(|s| s.trim_end().strip_suffix('.'))
+        .and_then(|s| s.trim_end().strip_suffix("String"))
+        .is_some_and(|prefix| {
+            !prefix.ends_with(is_js_ident_continue) && !prefix.trim_end().ends_with('.')
+        })
 }
