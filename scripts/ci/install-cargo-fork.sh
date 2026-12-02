@@ -65,4 +65,8 @@ else
   mv -f "${staged}" "${cargo_bin_dir}/cargo"
 fi
 
+export PATH="${cargo_bin_dir}:${PATH}"
+if [ -n "${GITHUB_PATH:-}" ]; then
+  echo "${cargo_bin_dir}" >> "${GITHUB_PATH}"
+fi
 cargo -V

@@ -179,19 +179,19 @@ jobs:
           - name: Linux ARMv7hf (gnu)
             os: ubuntu-24.04
             target: armv7-unknown-linux-gnueabihf
-            cross_kind: apt-gnu
+            cross_kind: ghcr
           - name: Linux RISC-V 64 (gnu)
             os: ubuntu-24.04
             target: riscv64gc-unknown-linux-gnu
-            cross_kind: apt-gnu
+            cross_kind: ghcr
           - name: Linux PowerPC 64 LE (gnu)
             os: ubuntu-24.04
             target: powerpc64le-unknown-linux-gnu
-            cross_kind: apt-gnu
+            cross_kind: ghcr
           - name: Linux IBM Z s390x (gnu)
             os: ubuntu-24.04
             target: s390x-unknown-linux-gnu
-            cross_kind: apt-gnu
+            cross_kind: ghcr
 
           # --- BSD ---
           - name: FreeBSD x86_64
@@ -282,8 +282,6 @@ jobs:
                 rm -rf "${tmp_tc}"
               }
               trap cleanup EXIT
-              docker cp "${cid}:/${target}/." "${tmp_tc}/"
-              sudo cp -r "${tmp_tc}/." /usr/local/
               for tool in clang ld.lld; do
                 if ! command -v "${tool}" >/dev/null 2>&1; then
                   for cand in /usr/bin/${tool}-*; do
@@ -294,27 +292,45 @@ jobs:
                   done
                 fi
               done
-              if [ -x "/usr/local/bin/${target}-gcc" ]; then
-                echo "CARGO_TARGET_${target_upper}_LINKER=${target}-gcc" >> "$GITHUB_ENV"
-              elif [ -x "/usr/local/bin/${target}-clang" ]; then
-                echo "CARGO_TARGET_${target_upper}_LINKER=${target}-clang" >> "$GITHUB_ENV"
-              else
-                echo "::error::No cross linker found under /usr/local/bin for ${target}"
-                exit 1
-              fi
-              ;;
-            apt-gnu)
+              docker cp "${cid}:/${target}/." "${tmp_tc}/"
               case "${target}" in
-                armv7-unknown-linux-gnueabihf) pkg="gcc-arm-linux-gnueabihf"; linker="arm-linux-gnueabihf-gcc" ;;
-                riscv64gc-unknown-linux-gnu)   pkg="gcc-riscv64-linux-gnu";   linker="riscv64-linux-gnu-gcc" ;;
-                powerpc64le-unknown-linux-gnu) pkg="gcc-powerpc64le-linux-gnu"; linker="powerpc64le-linux-gnu-gcc" ;;
-                s390x-unknown-linux-gnu)       pkg="gcc-s390x-linux-gnu";     linker="s390x-linux-gnu-gcc" ;;
-                *) echo "::error::Unsupported apt-gnu target ${target}"; exit 1 ;;
+                *-linux-gnu*)
+                  sudo rm -rf "/${target}"
+                  sudo cp -a "${tmp_tc}" "/${target}"
+                  sudo cp -rn "${tmp_tc}/." /usr/
+                  for d in "/${target}"/*-linux-gnu*; do
+                    if [ -d "$d" ] && [ ! -e "/${target}/${target}" ]; then
+                      sudo ln -s "$d" "/${target}/${target}"
+                    fi
+                  done
+                  if [ -d "/${target}/lib/gcc-cross" ]; then
+                    for g in "/${target}/lib/gcc-cross"/*; do
+                      if [ -d "$g" ] && [ ! -e "/${target}/lib/gcc-cross/${target}" ]; then
+                        sudo ln -s "$g" "/${target}/lib/gcc-cross/${target}"
+                      fi
+                    done
+                  fi
+                  sudo tee "/usr/local/bin/${target}-linker" >/dev/null <<EOF
+              #!/usr/bin/env bash
+              export LD_LIBRARY_PATH="/${target}/lib/x86_64-linux-gnu:/${target}/lib/aarch64-linux-gnu:/${target}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+              exec "/${target}/bin/${target}-clang" "\$@"
+              EOF
+                  sudo sed -i 's/^              //' "/usr/local/bin/${target}-linker"
+                  sudo chmod +x "/usr/local/bin/${target}-linker"
+                  echo "CARGO_TARGET_${target_upper}_LINKER=/usr/local/bin/${target}-linker" >> "$GITHUB_ENV"
+                  ;;
+                *)
+                  sudo cp -r "${tmp_tc}/." /usr/local/
+                  if [ -x "/usr/local/bin/${target}-gcc" ]; then
+                    echo "CARGO_TARGET_${target_upper}_LINKER=${target}-gcc" >> "$GITHUB_ENV"
+                  elif [ -x "/usr/local/bin/${target}-clang" ]; then
+                    echo "CARGO_TARGET_${target_upper}_LINKER=${target}-clang" >> "$GITHUB_ENV"
+                  else
+                    echo "::error::No cross linker found under /usr/local/bin for ${target}"
+                    exit 1
+                  fi
+                  ;;
               esac
-              sudo apt-get -o Acquire::Retries=5 -qq update
-              sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Dpkg::Use-Pty=0 \
-                install -y --no-install-recommends "${pkg}"
-              echo "CARGO_TARGET_${target_upper}_LINKER=${linker}" >> "$GITHUB_ENV"
               ;;
           esac
 
