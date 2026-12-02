@@ -7,6 +7,12 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+-*"
       - "!*-ui"
   workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Create or update a draft GitHub Release (leave false for build/verification dry-run)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -22,7 +28,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Verify release tag matches Cargo workspace version
         if: startsWith(github.ref, 'refs/tags/')
@@ -143,79 +149,79 @@ jobs:
           - name: Linux x86_64 (musl static)
             os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            cross_toolchain: true
+            cross_kind: ghcr
           - name: Linux ARM64 (musl static)
-            os: ubuntu-24.04
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            cross_toolchain: true
+            cross_kind: ghcr
           - name: Linux ARMv7hf (musl static)
             os: ubuntu-24.04
             target: armv7-unknown-linux-musleabihf
-            cross_toolchain: true
+            cross_kind: ghcr
           - name: Linux i686 (musl static)
             os: ubuntu-24.04
             target: i686-unknown-linux-musl
-            cross_toolchain: true
+            cross_kind: ghcr
           - name: Linux RISC-V 64 (musl static)
             os: ubuntu-24.04
             target: riscv64gc-unknown-linux-musl
-            cross_toolchain: true
+            cross_kind: ghcr
 
           # --- Linux GNU (glibc) ---
           - name: Linux x86_64 (gnu)
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            cross_toolchain: false
+            cross_kind: none
           - name: Linux ARM64 (gnu)
-            os: ubuntu-24.04
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            cross_toolchain: true
+            cross_kind: none
           - name: Linux ARMv7hf (gnu)
             os: ubuntu-24.04
             target: armv7-unknown-linux-gnueabihf
-            cross_toolchain: true
+            cross_kind: apt-gnu
           - name: Linux RISC-V 64 (gnu)
             os: ubuntu-24.04
             target: riscv64gc-unknown-linux-gnu
-            cross_toolchain: true
+            cross_kind: apt-gnu
           - name: Linux PowerPC 64 LE (gnu)
             os: ubuntu-24.04
             target: powerpc64le-unknown-linux-gnu
-            cross_toolchain: true
+            cross_kind: apt-gnu
           - name: Linux IBM Z s390x (gnu)
             os: ubuntu-24.04
             target: s390x-unknown-linux-gnu
-            cross_toolchain: true
+            cross_kind: apt-gnu
 
           # --- BSD ---
           - name: FreeBSD x86_64
             os: ubuntu-24.04
             target: x86_64-unknown-freebsd
-            cross_toolchain: true
+            cross_kind: ghcr
 
           # --- macOS (Apple Silicon + Intel) ---
           - name: macOS ARM64 (Apple Silicon)
             os: macos-latest
             target: aarch64-apple-darwin
-            cross_toolchain: false
+            cross_kind: none
           - name: macOS x86_64 (Intel)
             os: macos-latest
             target: x86_64-apple-darwin
-            cross_toolchain: false
+            cross_kind: none
 
           # --- Windows (MSVC x64, ARM64, x86) ---
           - name: Windows x86_64 (MSVC)
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            cross_toolchain: false
+            cross_kind: none
           - name: Windows ARM64 (MSVC)
-            os: windows-latest
+            os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            cross_toolchain: false
+            cross_kind: none
           - name: Windows i686 (MSVC)
             os: windows-latest
             target: i686-pc-windows-msvc
-            cross_toolchain: false
+            cross_kind: none
 
     steps:
       - name: Checkout
@@ -231,19 +237,92 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.platform.target }}
-          components: clippy, rustfmt
 
-      - name: Set up cross-compilation toolchain
-        if: matrix.platform.cross_toolchain
-        uses: taiki-e/setup-cross-toolchain-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          runner: none
+      - name: Configure target linker & cross-compilation toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.platform.target }}"
+          kind="${{ matrix.platform.cross_kind }}"
+          target_upper="$(tr '[:lower:]-.' '[:upper:]__' <<<"${target}")"
+
+          case "${kind}" in
+            none)
+              if [ "${RUNNER_OS}" = "Windows" ]; then
+                echo "CARGO_TARGET_${target_upper}_LINKER=rust-lld" >> "$GITHUB_ENV"
+              elif [ "${RUNNER_OS}" = "Linux" ]; then
+                if ! command -v ld.lld >/dev/null 2>&1; then
+                  for cand in /usr/bin/ld.lld-*; do
+                    if [ -x "$cand" ]; then
+                      sudo ln -sf "$cand" /usr/local/bin/ld.lld
+                      break
+                    fi
+                  done
+                fi
+                if command -v ld.lld >/dev/null 2>&1; then
+                  echo "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                fi
+              fi
+              ;;
+            ghcr)
+              case "${RUNNER_ARCH}" in
+                X64) arch="amd64" ;;
+                ARM64) arch="arm64v8" ;;
+                *) echo "::error::Unsupported RUNNER_ARCH ${RUNNER_ARCH}"; exit 1 ;;
+              esac
+              img_suffix=""
+              case "${target}" in
+                *-freebsd*) img_suffix="12" ;;
+              esac
+              image="ghcr.io/taiki-e/rust-cross-toolchain:${target}${img_suffix}-dev-${arch}"
+              cid="$(docker create "${image}")"
+              tmp_tc="$(mktemp -d)"
+              cleanup() {
+                docker rm -f "${cid}" >/dev/null 2>&1 || true
+                rm -rf "${tmp_tc}"
+              }
+              trap cleanup EXIT
+              docker cp "${cid}:/${target}/." "${tmp_tc}/"
+              sudo cp -r "${tmp_tc}/." /usr/local/
+              for tool in clang ld.lld; do
+                if ! command -v "${tool}" >/dev/null 2>&1; then
+                  for cand in /usr/bin/${tool}-*; do
+                    if [ -x "$cand" ]; then
+                      sudo ln -sf "$cand" "/usr/local/bin/${tool}"
+                      break
+                    fi
+                  done
+                fi
+              done
+              if [ -x "/usr/local/bin/${target}-gcc" ]; then
+                echo "CARGO_TARGET_${target_upper}_LINKER=${target}-gcc" >> "$GITHUB_ENV"
+              elif [ -x "/usr/local/bin/${target}-clang" ]; then
+                echo "CARGO_TARGET_${target_upper}_LINKER=${target}-clang" >> "$GITHUB_ENV"
+              else
+                echo "::error::No cross linker found under /usr/local/bin for ${target}"
+                exit 1
+              fi
+              ;;
+            apt-gnu)
+              case "${target}" in
+                armv7-unknown-linux-gnueabihf) pkg="gcc-arm-linux-gnueabihf"; linker="arm-linux-gnueabihf-gcc" ;;
+                riscv64gc-unknown-linux-gnu)   pkg="gcc-riscv64-linux-gnu";   linker="riscv64-linux-gnu-gcc" ;;
+                powerpc64le-unknown-linux-gnu) pkg="gcc-powerpc64le-linux-gnu"; linker="powerpc64le-linux-gnu-gcc" ;;
+                s390x-unknown-linux-gnu)       pkg="gcc-s390x-linux-gnu";     linker="s390x-linux-gnu-gcc" ;;
+                *) echo "::error::Unsupported apt-gnu target ${target}"; exit 1 ;;
+              esac
+              sudo apt-get -o Acquire::Retries=5 -qq update
+              sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Dpkg::Use-Pty=0 \
+                install -y --no-install-recommends "${pkg}"
+              echo "CARGO_TARGET_${target_upper}_LINKER=${linker}" >> "$GITHUB_ENV"
+              ;;
+          esac
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform.target }}
+          key: release-cgu16-${{ matrix.platform.target }}
+          cache-workspace-crates: true
 
       - name: Build release binary
         shell: bash
@@ -271,7 +350,11 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${target}/release/liftgate.exe" "${stage}/"
             cp "${stage}/liftgate.exe" "${stage}/lg.exe"
-            (cd dist && 7z a -tzip "${pkg}.zip" "${pkg}" >/dev/null)
+            if command -v 7z >/dev/null 2>&1; then
+              (cd dist && 7z a -tzip "${pkg}.zip" "${pkg}" >/dev/null)
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/${pkg}' -DestinationPath 'dist/${pkg}.zip' -Force"
+            fi
           else
             cp "target/${target}/release/liftgate" "${stage}/"
             cp "${stage}/liftgate" "${stage}/lg"
@@ -312,10 +395,13 @@ jobs:
           (
             cd release-assets
             sha256sum liftgate-* | sort -k2 > SHA256SUMS
+            test "$(wc -l < SHA256SUMS)" -eq 17
+            sha256sum -c SHA256SUMS
             cat SHA256SUMS
           )
 
       - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.publish_draft == true
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
