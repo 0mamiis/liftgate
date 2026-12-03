@@ -127,8 +127,9 @@ fn new_curl_command(req: &HttpRequestSpec) -> Command {
 
 /// curl writes these transfer counters to stderr, separately from provider-controlled headers and SSE.
 fn retryable_connect_failure(exit_code: Option<i32>, counters: &str) -> bool {
-    // No upload, completed pre-transfer phase or completed origin TLS handshake.
-    let Some((response, rest)) = counters.split_once(" 0 0.000000 0.000000 ") else {
+    // Newer curl versions set time_pretransfer even on failed CONNECTs. Check the
+    // actual uploaded bytes and origin TLS handshake instead.
+    let Some((response, rest)) = counters.split_once(" 0 0.000000 ") else {
         return false;
     };
     let Some((proxy_status, request_size)) = rest.split_once(' ') else {
@@ -152,15 +153,11 @@ async fn spawn_curl_sse(
     req: &HttpRequestSpec,
     config_text: &str,
     remaining: Duration,
+    is_https: bool,
 ) -> Result<(tokio::process::Child, ProcessGroupGuard), PlatformApiError> {
     let mut cmd = new_curl_command(req);
     let connect_secs = req.connect_timeout.min(remaining).as_secs_f64().to_string();
     let max_secs = remaining.as_secs_f64().to_string();
-    let is_https = req
-        .url
-        .trim_start()
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     cmd.args(["-sS", "-N"]);
     if !is_https {
         cmd.arg("--http1.1");
@@ -176,7 +173,7 @@ async fn spawn_curl_sse(
         "--max-time",
         &max_secs,
         "--write-out",
-        "%{stderr}\nliftgate-transfer: %{response_code} %{size_upload} %{time_pretransfer} %{time_appconnect} %{http_connect} %{size_request}\n",
+        "%{stderr}\nliftgate-transfer: %{response_code} %{size_upload} %{time_appconnect} %{http_connect} %{size_request}\n",
         "-D",
         "-",
         "--config",
@@ -207,7 +204,10 @@ async fn spawn_curl_sse(
     Ok((child, group_guard))
 }
 
-pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream, PlatformApiError> {
+pub(super) async fn open_curl_sse(
+    req: HttpRequestSpec,
+    is_https: bool,
+) -> Result<HttpSseStream, PlatformApiError> {
     let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + req.total_timeout;
     let temp_body = match req.body.as_deref() {
@@ -226,10 +226,12 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         if remaining.is_zero() {
             return Err(timeout_error());
         }
-        let (mut child, group_guard) =
-            timeout_at(deadline, spawn_curl_sse(&req, &config_text, remaining))
-                .await
-                .map_err(|_| timeout_error())??;
+        let (mut child, group_guard) = timeout_at(
+            deadline,
+            spawn_curl_sse(&req, &config_text, remaining, is_https),
+        )
+        .await
+        .map_err(|_| timeout_error())??;
         let stdout = child
             .stdout
             .take()
@@ -276,7 +278,8 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         };
         drop(group_guard);
         let backoff = Duration::from_millis(100 + Uuid::new_v4().as_u64_pair().0 % 100);
-        if !retried
+        if is_https
+            && !retried
             && retryable_connect_failure(exit_code, counters)
             && deadline.saturating_duration_since(Instant::now()) > backoff
         {
@@ -570,27 +573,25 @@ mod tests {
     fn retry_requires_curl_to_confirm_that_no_request_left_the_gateway() {
         assert!(retryable_connect_failure(
             Some(28),
-            "000 0 0.000000 0.000000 200 134"
+            "000 0 0.000000 200 134"
         ));
-        assert!(retryable_connect_failure(
-            Some(35),
-            "000 0 0.000000 0.000000 000 0"
-        ));
+        assert!(retryable_connect_failure(Some(35), "000 0 0.000000 000 0"));
         assert!(retryable_connect_failure(
             Some(56),
-            "000 0 0.000000 0.000000 502 134"
+            "000 0 0.000000 502 134"
         ));
-        assert!(retryable_connect_failure(
-            Some(7),
-            "000 0 0.000000 0.000000 502 0"
+        assert!(retryable_connect_failure(Some(7), "000 0 0.000000 502 0"));
+        assert!(!retryable_connect_failure(
+            Some(28),
+            "000 10 0.001111 200 148"
         ));
         assert!(!retryable_connect_failure(
             Some(28),
-            "000 10 0.001237 0.001111 200 148"
+            "000 0 0.000000 000 148"
         ));
         assert!(!retryable_connect_failure(
             Some(28),
-            "000 0 0.000000 0.000000 000 148"
+            "000 0 0.001111 200 134"
         ));
         assert!(!retryable_connect_failure(Some(35), ""));
     }
@@ -637,7 +638,7 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             total_timeout: Duration::from_secs(5),
         };
-        let Err(error) = open_curl_sse(req).await else {
+        let Err(error) = DefaultHttpTransport.open_sse(req).await else {
             panic!("the loopback proxy refused both tunnels");
         };
         server.abort();

@@ -182,7 +182,7 @@ impl HttpSseTransport for DefaultHttpTransport {
         if use_direct_tokio {
             open_tokio_http1_sse(&parsed, req).await
         } else {
-            open_curl_sse(req).await
+            open_curl_sse(req, parsed.is_https).await
         }
     }
 
