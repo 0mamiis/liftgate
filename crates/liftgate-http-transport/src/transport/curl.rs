@@ -142,7 +142,8 @@ fn retryable_connect_failure(exit_code: Option<i32>, counters: &str) -> bool {
         // Some curl versions include the CONNECT headers in size_request. Before the
         // origin TLS handshake, the only HTTP request sent could have been the tunnel setup.
         (Some(28 | 35), "000", "200") => true,
-        (Some(56), _, "502" | "503" | "504") => response == "000" || response == proxy_status,
+        // curl reports refused CONNECT tunnels as either a connect (7) or receive (56) error.
+        (Some(7 | 56), _, "502" | "503" | "504") => response == "000" || response == proxy_status,
         _ => false,
     }
 }
@@ -273,16 +274,6 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         } else {
             None
         };
-        #[cfg(test)]
-        if counters.len() < 96
-            && counters
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'.'))
-        {
-            eprintln!(
-                "curl exit {exit_code:?}, response/upload/pretransfer/TLS/CONNECT/request counters: {counters}"
-            );
-        }
         drop(group_guard);
         let backoff = Duration::from_millis(100 + Uuid::new_v4().as_u64_pair().0 % 100);
         if !retried
@@ -588,6 +579,10 @@ mod tests {
         assert!(retryable_connect_failure(
             Some(56),
             "000 0 0.000000 0.000000 502 134"
+        ));
+        assert!(retryable_connect_failure(
+            Some(7),
+            "000 0 0.000000 0.000000 502 0"
         ));
         assert!(!retryable_connect_failure(
             Some(28),
