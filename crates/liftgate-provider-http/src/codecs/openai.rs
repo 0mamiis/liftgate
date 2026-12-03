@@ -160,13 +160,22 @@ pub(super) fn build_openai_responses_request(
         if policy.offline_only {
             tool["external_web_access"] = Value::Bool(false);
         }
-        let limits = if policy.search == Default::default() {
-            &policy.fetch
-        } else {
+        let limits = if !policy.search.allowed_domains.is_empty()
+            || !policy.search.blocked_domains.is_empty()
+        {
             &policy.search
+        } else {
+            &policy.fetch
         };
         if !limits.allowed_domains.is_empty() || !limits.blocked_domains.is_empty() {
-            tool["filters"] = json!(limits);
+            let mut filters = serde_json::Map::new();
+            if !limits.allowed_domains.is_empty() {
+                filters.insert("allowed_domains".to_owned(), json!(limits.allowed_domains));
+            }
+            if !limits.blocked_domains.is_empty() {
+                filters.insert("blocked_domains".to_owned(), json!(limits.blocked_domains));
+            }
+            tool["filters"] = Value::Object(filters);
         }
         tools_json.push(tool);
     }
@@ -503,18 +512,24 @@ pub(super) async fn decode_openai_sse(
             }
             "response.failed" | "error" => {
                 let err_obj = val
-                    .get("response")
-                    .and_then(|r| r.get("error"))
-                    .or_else(|| val.get("error"));
-                let code = err_obj
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .pointer("/response/error")
+                    .or_else(|| val.get("error"))
+                    .unwrap_or(&val);
+                let code = err_obj.get("code").and_then(Value::as_str).unwrap_or("");
                 let msg = err_obj
-                    .and_then(|e| e.get("message"))
+                    .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("upstream OpenAI stream failed")
                     .to_owned();
+                if code == "context_length_exceeded" {
+                    return Err(PlatformApiError::ContextLengthExceeded { message: msg });
+                }
+                if code == "insufficient_quota" {
+                    return Err(PlatformApiError::QuotaExhausted {
+                        status: 429,
+                        message: msg,
+                    });
+                }
                 let lower = msg.to_ascii_lowercase();
                 if code.contains("rate_limit")
                     || lower.contains("rate limit")

@@ -26,7 +26,7 @@ async fn emit_parsed_items_inner(
             break;
         }
         match item {
-            ParsedStreamItem::TextDelta(delta) => {
+            ParsedStreamItem::TextDelta(mut delta) => {
                 // 1. After a client tool call or server-side web_fetch in the current step,
                 //    suppress all trailing prose AND immediately halt the turn if the model
                 //    starts simulating transcript/tool-result boundaries or writing prose
@@ -62,21 +62,19 @@ async fn emit_parsed_items_inner(
                 // 2. Even in a non-tool text turn, guard against mid-response simulated role
                 //    switches (`</assistant>\n<user>` or `<client_tool_result`).
                 if let Some(cut_idx) = find_inline_runaway_cut(&state.text_accumulator, &delta) {
-                    if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
-                        && !clean_prefix.is_empty()
-                    {
-                        let allow_idle_flush = allows_idle_commentary(req);
-                        task_guard.record_text(clean_prefix);
-                        state.push_visible_text(clean_prefix, allow_idle_flush);
-                        if !send_cancel_safe(
-                            events_tx,
-                            TurnEvent::TextDelta(clean_prefix.to_owned()),
-                            cancel,
+                    delta.truncate(cut_idx);
+                    if !delta.is_empty()
+                        && !emit_visible_text_delta(
+                            req, task_guard, state, events_tx, delta, cancel,
                         )
                         .await
-                        {
-                            return false;
-                        }
+                    {
+                        return false;
+                    }
+                    if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel)
+                        .await
+                    {
+                        return false;
                     }
                     tracing::warn!(
                         "detected simulated role/tool-result boundary in assistant text; halting turn immediately"
@@ -86,10 +84,8 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
-                let allow_idle_flush = allows_idle_commentary(req);
-                task_guard.record_text(&delta);
-                state.push_visible_text(&delta, allow_idle_flush);
-                if !send_cancel_safe(events_tx, TurnEvent::TextDelta(delta), cancel).await {
+                if !emit_visible_text_delta(req, task_guard, state, events_tx, delta, cancel).await
+                {
                     return false;
                 }
             }
@@ -111,6 +107,9 @@ async fn emit_parsed_items_inner(
                     continue;
                 }
 
+                if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel).await {
+                    return false;
+                }
                 state.flush_text_part();
                 let matched_spec = req.client_tools.iter().find(|t| t.name == name);
                 let is_custom = match matched_spec {
@@ -181,6 +180,9 @@ async fn emit_parsed_items_inner(
                     continue;
                 }
 
+                if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel).await {
+                    return false;
+                }
                 state.flush_text_part();
                 state.emitted_client_tool = true;
 

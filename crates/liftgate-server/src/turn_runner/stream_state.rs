@@ -124,6 +124,7 @@ pub(super) struct TurnStreamState {
     pub(super) post_tool_spill_buf: String,
     pub(super) active_searches: HashMap<String, Option<String>>,
     pub(super) seen_search_ids: HashSet<String>,
+    pub(super) saw_web_search: bool,
     pub(super) active_fetches: HashMap<String, (String, Option<String>)>,
     pub(super) seen_fetch_ids: HashSet<String>,
     pub(super) seen_client_tools: HashSet<(String, String)>,
@@ -138,6 +139,7 @@ pub(super) struct TurnStreamState {
     pub(super) latest_context_used: u64,
     pub(super) step_thought_chars: usize,
     pub(super) step_text_chars: usize,
+    pub(super) grounding_rewriter: Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
 }
 
 impl TurnStreamState {
@@ -150,6 +152,7 @@ impl TurnStreamState {
             post_tool_spill_buf: String::new(),
             active_searches: HashMap::new(),
             seen_search_ids: HashSet::new(),
+            saw_web_search: false,
             active_fetches: HashMap::new(),
             seen_fetch_ids: HashSet::new(),
             seen_client_tools: HashSet::new(),
@@ -164,6 +167,40 @@ impl TurnStreamState {
             latest_context_used: initial_context_used,
             step_thought_chars: 0,
             step_text_chars: 0,
+            grounding_rewriter: None,
+        }
+    }
+
+    pub(super) fn attach_grounding_rewriter(
+        mut self,
+        task_guard: &ActiveTaskGuard,
+        enable_native_web_search: bool,
+        optimization: &OptimizationPolicy,
+        deadline: Instant,
+    ) -> Self {
+        if enable_native_web_search
+            && !matches!(
+                optimization.mode(),
+                liftgate_types::provider::OptimizationMode::Passthrough
+            )
+        {
+            let pid = task_guard.provider_id();
+            let reg = task_guard.hub().provider_registry();
+            let (proxy, force_direct) = reg.proxy_config_for(&pid);
+            self.grounding_rewriter = Some(reg.grounding_redirects().rewriter(
+                proxy,
+                force_direct,
+                deadline,
+            ));
+        }
+        self
+    }
+
+    pub(super) async fn finish_grounding_tail(&mut self, cancel: &CancellationToken) -> String {
+        if let Some(ref mut rw) = self.grounding_rewriter {
+            rw.finish(cancel).await
+        } else {
+            String::new()
         }
     }
 
@@ -230,15 +267,85 @@ impl TurnStreamState {
     }
 }
 
+async fn send_recorded_text(
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    text: String,
+    allow_idle_flush: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    task_guard.record_text(&text);
+    state.push_visible_text(&text, allow_idle_flush);
+    send_cancel_safe(events_tx, TurnEvent::TextDelta(text), cancel).await
+}
+
 pub(super) async fn emit_commentary_boundary_if_needed(
+    task_guard: &ActiveTaskGuard,
     state: &mut TurnStreamState,
     events_tx: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
 ) -> bool {
+    let tail = state.finish_grounding_tail(cancel).await;
+    if !send_recorded_text(task_guard, state, events_tx, tail, false, cancel).await {
+        return false;
+    }
     if state.flush_commentary_part() {
         return send_cancel_safe(events_tx, TurnEvent::CommentaryBoundary, cancel).await;
     }
     true
+}
+
+pub(super) async fn emit_visible_text_delta(
+    req: &NormalizedTurnRequest,
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    mut delta: String,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut allow_idle_flush = allows_idle_commentary(req);
+    if state.saw_web_search
+        && let Some(rw) = &mut state.grounding_rewriter
+    {
+        delta = rw.push_owned_chunk(delta, cancel).await;
+        if rw.has_pending_tail() {
+            // More text arrived even if the complete URL is still buffered.
+            state.commentary_idle_deadline = None;
+            allow_idle_flush = false;
+        }
+    }
+    send_recorded_text(
+        task_guard,
+        state,
+        events_tx,
+        delta,
+        allow_idle_flush,
+        cancel,
+    )
+    .await
+}
+
+pub(super) async fn flush_pending_grounding_text(
+    req: &NormalizedTurnRequest,
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    cancel: &CancellationToken,
+) -> bool {
+    let tail = state.finish_grounding_tail(cancel).await;
+    send_recorded_text(
+        task_guard,
+        state,
+        events_tx,
+        tail,
+        allows_idle_commentary(req),
+        cancel,
+    )
+    .await
 }
 
 /// Context of a `run_turn_pipeline` turn that failed, for its failure capture.

@@ -1,5 +1,47 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn idle_commentary_waits_for_the_rest_of_a_streamed_url() {
+    let hub = Arc::new(TelemetryHub::new());
+    let task = hub.begin_task(
+        "resp_idle".into(),
+        TaskProtocol::OpenaiResponses,
+        true,
+        "gemini".into(),
+        None,
+        &[],
+    );
+    let input = serde_json::from_value(
+        serde_json::json!({"input": "Look this up", "tools": [{"type":"web_search"}]}),
+    )
+    .unwrap();
+    let mut req = liftgate_types::openai::normalize_responses_request(&input).unwrap();
+    req.interactive_codex_ui = true;
+    let mut state = TurnStreamState::new(0).attach_grounding_rewriter(
+        &task,
+        true,
+        &OptimizationPolicy::optimized(),
+        Instant::now() + Duration::from_secs(10),
+    );
+    state.saw_web_search = true;
+    let (tx, mut rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    for chunk in ["Sources:\n", "https://", "example.org."] {
+        assert!(emit_visible_text_delta(&req, &task, &mut state, &tx, chunk.into(), &cancel).await);
+        if chunk == "https://" {
+            assert!(state.commentary_idle_deadline.is_none());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        } else {
+            assert!(state.commentary_idle_deadline.is_some());
+        }
+    }
+    assert!(matches!(rx.try_recv(), Ok(TurnEvent::TextDelta(text)) if text == "Sources:\n"));
+    assert!(
+        matches!(rx.try_recv(), Ok(TurnEvent::TextDelta(text)) if text == "https://example.org.")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn banner_filter_strips_multiline_malformed_call_and_leading_wrapper_tags() {
     let mut filter = AcpBannerFilter::new();
