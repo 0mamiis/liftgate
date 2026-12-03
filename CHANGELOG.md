@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-04
+
+### Added
+
+- Multi-instance provider management across CLI, server, and dashboard: add or clone multiple independent instances of the same driver (`lg provider add --from <id>`, automatic default IDs and display names, `--data-dir` overrides, `lg provider remove <id> --purge`), sign in per instance (`lg provider login <id> [--cli]` and `lg agy login -P <id>`), and manage grouped instances with an Add Instance action in the web dashboard.
+- Extracted the per-instance `agy acp` backend coordinator (`AgyBackendPool`, `ManagedAgyBackend`, invalidation fencing, and state-directory helpers) into the `liftgate-agy-instances` workspace crate, re-exported at `liftgate_server::agy_instances`.
+
+### Changed
+
+- Custom stateful provider profiles (`agy-acp`, `codex-app-server`, `grok-acp`) now default to isolated state directories under `~/.liftgate/providers/<id>/` instead of sharing the built-in CLI login directory. Existing custom stateful profiles created without an explicit `--data-dir` now authenticate independently in their isolated directories (`lg provider login <id>` / `lg provider login <id> --cli`). Built-in provider profiles keep their default CLI directories unless a `data_dir` override is configured.
+
+### Fixed
+
+- Gemini 3 and 4 can resume imported tool histories and conversations after a gateway restart. Liftgate preserves available signatures per provider account, endpoint and model, supplies Gemini’s documented history placeholder for unsigned call batches, and keeps new user prompts separate from tool responses.
+- Optimized Gemini requests send up to 16 KiB per tool result. The model can retrieve omitted lines or search the complete output with `read_context_spill` inside the same request. Passthrough keeps full results inline.
+- Official OpenAI GPT-6.2 Responses requests keep reusable developer instructions in the cacheable prefix, honor caller cache keys, and report cache writes separately from cache reads and uncached input.
+- `lg proxy status` displays the current configuration without writing settings or restarting the gateway. Truncated curl streams report transport failures, and a completed OpenAI response can finish before the connection closes.
+- Removing a provider with `--purge` preserves state directories used by other profiles. The built-in Antigravity worker and Codex CLI login honor per-profile proxy overrides. Native tool loops report an explicit error if the upstream exhausts the local continuation limit.
+
 ## [0.3.13] - 2026-12-03
 
 ### Fixed

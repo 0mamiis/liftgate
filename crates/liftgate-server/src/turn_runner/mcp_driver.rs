@@ -35,6 +35,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
     };
     let mut session_id = initial_lease.session_id().clone();
     let initial_context_used = initial_lease.last_context_used();
+    let agy_backends = initial_lease.agy_backends_clone();
 
     let mut call_rx_guard = mcp_handle.call_rx().lock().await;
     while call_rx_guard.try_recv().is_ok() {}
@@ -528,6 +529,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                     {
                         tracing::warn!(%session_id, %active_model, stalled_secs, "replaying stalled MCP step on a fresh session");
                         let pool = Arc::clone(step.lease.pool());
+                        let replay_provider_id = step.lease.provider_id().to_owned();
+                        let replay_agy_backends = step.lease.agy_backends_clone();
                         drop(prompt_fut);
                         drop(call_rx_guard);
                         drop(mcp_handle);
@@ -535,8 +538,17 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         let result = tokio::select! {
                             biased;
                             () = cur_cancel.cancelled() => return,
-                            result = plan.open(&backend, &pool, &acp_mode, step.task_guard.hub(),
-                                step_deadline, cur_timeout_secs, false) => result,
+                            result = plan.open(
+                                replay_provider_id,
+                                &backend,
+                                replay_agy_backends,
+                                &pool,
+                                &acp_mode,
+                                step.task_guard.hub(),
+                                step_deadline,
+                                cur_timeout_secs,
+                                false,
+                            ) => result,
                         };
                         match result {
                             Ok((fresh, blocks, route)) => {
@@ -962,7 +974,8 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                                     step.lease = SessionLeaseGuard::from_raw_parts(
                                         raw_lease,
                                         Arc::clone(&backend),
-                                    );
+                                    )
+                                    .with_agy_backends(agy_backends.clone());
                                     step.task_guard = next_tg;
                                     step.req = next_req;
                                     step.web_cfg = next_wcfg;

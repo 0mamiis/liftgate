@@ -12,10 +12,7 @@ use liftgate_provider_http::{
     NativeWireTool, PlatformApiError, discover_http_models, open_driver_sse_step,
     pump_opened_driver_sse_step,
 };
-use liftgate_provider_registry::{
-    RouteHints, lookup_by_call_id_or_stem, normalize_tool_call_stem, push_affinity_key,
-    which_in_path,
-};
+use liftgate_provider_registry::{normalize_tool_call_stem, push_affinity_key, which_in_path};
 use liftgate_provider_stateful::{
     adapters::{
         DialectTurnOutcome, DynamicToolDisposition, HostedWebActivity, ResumedToolOutput,
@@ -88,7 +85,8 @@ const MAX_LOCAL_CONTINUATION_STEPS: usize = 8;
 
 pub use liftgate_provider_registry::{
     ProviderRegistry, ProviderRegistryError, ProviderSnapshot,
-    ResolvedProvider as ResolvedRequestProvider, StoredResponseContinuation,
+    ResolvedProvider as ResolvedRequestProvider, RouteHints, StoredResponseContinuation,
+    resolve_data_dir_against,
 };
 
 /// Gateway-side provider registry: the persisted [`ProviderRegistry`] (profiles, credentials,
@@ -277,6 +275,16 @@ impl ProviderRuntimeRegistry {
     #[must_use]
     pub const fn stateful_pool(&self) -> &StatefulSessionPool {
         &self.stateful_pool
+    }
+
+    /// Evicts all pooled stateful sessions for `provider_id`.
+    pub fn evict_stateful_provider(&self, provider_id: &str) -> usize {
+        self.stateful_pool.evict_provider(provider_id)
+    }
+
+    /// Evicts all pooled stateful sessions across every provider.
+    pub fn evict_all_stateful_providers(&self) -> usize {
+        self.stateful_pool.evict_all()
     }
 
     /// Resolves the provider for a non-turn request (model catalogs, token counting).

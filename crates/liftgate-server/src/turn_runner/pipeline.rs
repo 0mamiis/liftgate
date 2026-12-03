@@ -492,12 +492,24 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
             {
                 tracing::warn!(%session_id, %active_model, stalled_secs, "replaying stalled ACP turn on a fresh session");
                 let pool = Arc::clone(old_lease.pool());
+                let replay_provider_id = old_lease.provider_id().to_owned();
+                let replay_agy_backends = old_lease.agy_backends_clone();
                 drop(prompt_fut);
                 old_lease.finish_ephemeral();
                 let result = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    result = plan.open(&backend, &pool, &acp_mode, task_guard.hub(), deadline, timeout_secs, false) => result,
+                    result = plan.open(
+                        replay_provider_id,
+                        &backend,
+                        replay_agy_backends,
+                        &pool,
+                        &acp_mode,
+                        task_guard.hub(),
+                        deadline,
+                        timeout_secs,
+                        false,
+                    ) => result,
                 };
                 match result {
                     Ok((fresh, blocks, route)) => {

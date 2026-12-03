@@ -303,8 +303,17 @@ pub(super) async fn handle_create_response<B: AcpBackend>(
     };
 
     let channel_cap = state.config.limits.channel_capacity().get();
+    let agy_backend = if resolved_provider.profile.driver == ProviderDriverKind::AgyAcp {
+        match state.resolve_agy_backend(&resolved_provider.profile).await {
+            Ok(b) => b,
+            Err(err) => return GatewayError::from(err).into_openai_response(),
+        }
+    } else {
+        Arc::clone(&state.backend)
+    };
     let turn_stream = match execute_provider_aware_turn_with_affinity(
-        Arc::clone(&state.backend),
+        agy_backend,
+        Some(Arc::clone(&state.agy_backends)),
         Arc::clone(&state.pool),
         &state.telemetry,
         &state.config,
