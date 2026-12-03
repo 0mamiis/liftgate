@@ -127,13 +127,22 @@ fn new_curl_command(req: &HttpRequestSpec) -> Command {
 
 /// curl writes these transfer counters to stderr, separately from provider-controlled headers and SSE.
 fn retryable_connect_failure(exit_code: Option<i32>, counters: &str) -> bool {
-    // No origin response, request header bytes, uploaded body bytes, or completed pre-transfer phase.
-    let Some(proxy_status) = counters.strip_prefix("000 0 0 0.000000 ") else {
+    // No upload, completed pre-transfer phase or completed origin TLS handshake.
+    let Some((response, rest)) = counters.split_once(" 0 0.000000 0.000000 ") else {
         return false;
     };
-    match exit_code {
-        Some(28 | 35) => matches!(proxy_status, "000" | "200"), // connect timeout or TLS handshake
-        Some(56) => matches!(proxy_status, "502" | "503" | "504"), // transient proxy CONNECT refusal
+    let Some((proxy_status, request_size)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Ok(request_bytes) = request_size.parse::<u64>() else {
+        return false;
+    };
+    match (exit_code, response, proxy_status) {
+        (Some(28 | 35), "000", "000") => request_bytes == 0,
+        // Some curl versions include the CONNECT headers in size_request. Before the
+        // origin TLS handshake, the only HTTP request sent could have been the tunnel setup.
+        (Some(28 | 35), "000", "200") => true,
+        (Some(56), _, "502" | "503" | "504") => response == "000" || response == proxy_status,
         _ => false,
     }
 }
@@ -166,7 +175,7 @@ async fn spawn_curl_sse(
         "--max-time",
         &max_secs,
         "--write-out",
-        "%{stderr}\nliftgate-transfer: %{response_code} %{size_request} %{size_upload} %{time_pretransfer} %{http_connect}\n",
+        "%{stderr}\nliftgate-transfer: %{response_code} %{size_upload} %{time_pretransfer} %{time_appconnect} %{http_connect} %{size_request}\n",
         "-D",
         "-",
         "--config",
@@ -264,6 +273,16 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         } else {
             None
         };
+        #[cfg(test)]
+        if counters.len() < 96
+            && counters
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'.'))
+        {
+            eprintln!(
+                "curl exit {exit_code:?}, response/upload/pretransfer/TLS/CONNECT/request counters: {counters}"
+            );
+        }
         drop(group_guard);
         let backoff = Duration::from_millis(100 + Uuid::new_v4().as_u64_pair().0 % 100);
         if !retried
@@ -558,11 +577,25 @@ mod tests {
 
     #[test]
     fn retry_requires_curl_to_confirm_that_no_request_left_the_gateway() {
-        assert!(retryable_connect_failure(Some(28), "000 0 0 0.000000 200"));
-        assert!(retryable_connect_failure(Some(35), "000 0 0 0.000000 000"));
+        assert!(retryable_connect_failure(
+            Some(28),
+            "000 0 0.000000 0.000000 200 134"
+        ));
+        assert!(retryable_connect_failure(
+            Some(35),
+            "000 0 0.000000 0.000000 000 0"
+        ));
+        assert!(retryable_connect_failure(
+            Some(56),
+            "000 0 0.000000 0.000000 502 134"
+        ));
         assert!(!retryable_connect_failure(
             Some(28),
-            "000 148 10 0.001237 200"
+            "000 10 0.001237 0.001111 200 148"
+        ));
+        assert!(!retryable_connect_failure(
+            Some(28),
+            "000 0 0.000000 0.000000 000 148"
         ));
         assert!(!retryable_connect_failure(Some(35), ""));
     }
@@ -609,11 +642,15 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             total_timeout: Duration::from_secs(5),
         };
-        assert!(matches!(
-            open_curl_sse(req).await,
-            Err(PlatformApiError::Transport { .. })
-        ));
+        let Err(error) = open_curl_sse(req).await else {
+            panic!("the loopback proxy refused both tunnels");
+        };
         server.abort();
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "{error}"
+        );
+        assert!(matches!(error, PlatformApiError::Transport { .. }));
     }
 }
