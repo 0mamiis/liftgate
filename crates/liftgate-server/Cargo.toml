@@ -16,6 +16,7 @@ test-support = [
 
 [dependencies]
 liftgate-acp-banners.workspace = true
+liftgate-agy-instances = { workspace = true }
 liftgate-desktop-catalog.workspace = true
 liftgate-grounding-redirect.workspace = true
 liftgate-context-capture = { workspace = true }

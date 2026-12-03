@@ -18,6 +18,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     acp_client::AcpBackend,
+    agy_instances::AgyBackendPool,
     codex_rollover::RolloverLedger,
     mcp_bridge::{McpSessionHandle, McpToolCallReply},
     telemetry::unix_timestamp_ms,
@@ -35,6 +36,7 @@ pub const DEFAULT_MAX_IDLE_SESSION_AGE_MS: u64 = 45 * 60 * 1_000;
 #[derive(Clone, Debug)]
 pub struct IdleSessionEntry {
     pub session_id: SessionId,
+    pub provider_id: String,
     pub tool_nonce: Arc<str>,
     pub model_id: ModelId,
     pub mcp_handle: Option<Arc<McpSessionHandle>>,
@@ -78,6 +80,7 @@ impl IdleSessionEntry {
 
         std::mem::size_of::<Self>()
             .saturating_add(self.session_id.as_str().len())
+            .saturating_add(self.provider_id.len())
             .saturating_add(self.tool_nonce.len())
             .saturating_add(self.model_id.as_str().len())
             .saturating_add(self.last_response_id.as_deref().map_or(0, str::len))
@@ -135,6 +138,7 @@ pub(crate) enum McpDriverCommand {
 /// Parked ACP session whose `session/prompt` is actively suspended inside a loopback MCP `tools/call`.
 pub struct SuspendedMcpEntry {
     pub session_id: SessionId,
+    pub provider_id: String,
     pub tool_nonce: Arc<str>,
     pub model_id: ModelId,
     pub mcp_handle: Arc<McpSessionHandle>,
@@ -192,6 +196,7 @@ impl SuspendedMcpEntry {
 
         std::mem::size_of::<Self>()
             .saturating_add(self.session_id.as_str().len())
+            .saturating_add(self.provider_id.len())
             .saturating_add(self.tool_nonce.len())
             .saturating_add(self.model_id.as_str().len())
             .saturating_add(self.last_response_id.as_deref().map_or(0, str::len))
@@ -237,6 +242,7 @@ pub(crate) struct SuspendedMcpTurn {
 
 #[derive(Clone, Debug)]
 struct ActiveLeaseMeta {
+    provider_id: String,
     model_id: ModelId,
     in_flight_hashes: Vec<ConversationHash>,
     turn_count: u64,
@@ -305,7 +311,7 @@ impl PoolInner {
             .saturating_add(self.suspended_sessions.len())
     }
 
-    fn evict_oldest_cached_slot(&mut self) -> Option<SessionId> {
+    fn evict_oldest_cached_slot(&mut self) -> Option<(String, SessionId)> {
         let evict_idle = match (self.idle_sessions.front(), self.suspended_sessions.front()) {
             (Some(idle), Some(susp)) => idle.last_active_unix_ms <= susp.last_active_unix_ms,
             (Some(_), None) => true,
@@ -316,12 +322,12 @@ impl PoolInner {
             let old = self.idle_sessions.pop_front()?;
             self.retained_idle_bytes = self.retained_idle_bytes.saturating_sub(old.retained_bytes);
             self.total_sessions_closed_or_evicted += 1;
-            Some(old.session_id)
+            Some((old.provider_id, old.session_id))
         } else {
             let old = self.suspended_sessions.pop_front()?;
             self.retained_idle_bytes = self.retained_idle_bytes.saturating_sub(old.retained_bytes);
             self.total_sessions_closed_or_evicted += 1;
-            Some(old.session_id)
+            Some((old.provider_id, old.session_id))
         }
     }
 }

@@ -143,7 +143,7 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         .trim_start()
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-    cmd.args(["-sS", "-N"]);
+    cmd.args(["-q", "-sS", "-N"]);
     if !is_https {
         cmd.arg("--http1.1");
     }
@@ -199,9 +199,7 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         Ok(Err(err)) => {
             let mut err_buf = String::new();
             if let Some(ref mut se) = stderr {
-                let _ = tokio::io::AsyncReadExt::take(se, 16 * 1024)
-                    .read_to_string(&mut err_buf)
-                    .await;
+                let _ = timeout_at(deadline, se.take(16 * 1024).read_to_string(&mut err_buf)).await;
             }
             if !err_buf.trim().is_empty() {
                 return Err(PlatformApiError::Transport {
@@ -221,9 +219,8 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
     if !(200..300).contains(&headers.status) {
         let mut err_headers = headers;
         err_headers.chunked = false;
-        let err_read_limit = Duration::from_secs(10).min(req.total_timeout);
-        let err_body = timeout(
-            err_read_limit,
+        let err_body = timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(10)),
             read_http_body_bounded(&mut reader, &err_headers, MAX_ERROR_BODY_BYTES),
         )
         .await
@@ -254,10 +251,26 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
             &cancel_child,
         )
         .await;
-        if let Err(err) = res {
+        let result = match res {
+            Ok(()) => tokio::select! {
+                biased;
+                () = cancel_child.cancelled() => return,
+                status = timeout_at(deadline, child.wait()) => match status {
+                    Ok(Ok(status)) if status.success() => Ok(()),
+                    Ok(Ok(status)) => Err(PlatformApiError::Transport {
+                        message: format!("curl stream ended with {status}"), source: None,
+                    }),
+                    Ok(Err(source)) => Err(PlatformApiError::Transport {
+                        message: "failed waiting for curl stream".to_owned(), source: Some(source),
+                    }),
+                    Err(_) => Err(PlatformApiError::Timeout { elapsed_ms: total_timeout_ms }),
+                },
+            },
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
             let _ = tx.send(Err(err)).await;
         }
-        let _ = child.wait().await;
     });
 
     Ok(HttpSseStream {
@@ -360,6 +373,7 @@ async fn run_curl_oneshot(
         .max(min_timeout_secs.1)
         .to_string();
     cmd.args([
+        "-q",
         "-sS",
         "--proto",
         "=http,https",
