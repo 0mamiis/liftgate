@@ -118,6 +118,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
         let mut recorded_prompt_tool_turn = false;
         let mut reused_existing_worker = initial_session_reused;
         let mut cascade_tainted = false;
+        let mut cascade_saw_web_search = false;
         let mut peak_context_used: u64 = step.lease.last_context_used();
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<SessionUpdatePayload>(channel_cap);
@@ -144,8 +145,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             let mut banner_filter = AcpBannerFilter::new();
             let mut filter_out = String::new();
             let mut state = TurnStreamState::new(usage.latest_context_used)
-                .attach_grounding_rewriter(&step.task_guard, &step.optimization, step_deadline);
+                .attach_grounding_rewriter(
+                    &step.task_guard,
+                    step.web_cfg.enable_native_web_search,
+                    &step.optimization,
+                    step_deadline,
+                );
             state.peak_context_used = peak_context_used;
+            state.saw_web_search = cascade_saw_web_search;
 
             let mut suppressed_banners: Vec<String> = Vec::new();
             let mut rejections = McpRejections::default();
@@ -285,7 +292,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             queued_at_deadline = Some(acp_rx.len());
                         }
                         () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
-                            if !emit_commentary_boundary_if_needed(&mut state, &step.events_tx, &cur_cancel).await {
+                            if !emit_commentary_boundary_if_needed(&step.task_guard, &mut state, &step.events_tx, &cur_cancel).await {
                                 step.lease.finish_ephemeral();
                                 return;
                             }
@@ -714,8 +721,13 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 }
 
                 if !pending_mcp_incoming.is_empty() && prompt_outcome.is_none() {
-                    if !emit_commentary_boundary_if_needed(&mut state, &step.events_tx, &cur_cancel)
-                        .await
+                    if !emit_commentary_boundary_if_needed(
+                        &step.task_guard,
+                        &mut state,
+                        &step.events_tx,
+                        &cur_cancel,
+                    )
+                    .await
                     {
                         step.lease.finish_ephemeral();
                         return;
@@ -768,6 +780,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             }
 
             // Case A: Native MCP tool suspension (`POST /mcp/{token} tools/call` parked in-flight).
+            cascade_saw_web_search |= state.saw_web_search;
             if !ready_forwarded_calls.is_empty() && prompt_outcome.is_none() {
                 if !flush_pending_grounding_text(
                     &step.req,

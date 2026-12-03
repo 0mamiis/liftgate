@@ -124,6 +124,7 @@ pub(super) struct TurnStreamState {
     pub(super) post_tool_spill_buf: String,
     pub(super) active_searches: HashMap<String, Option<String>>,
     pub(super) seen_search_ids: HashSet<String>,
+    pub(super) saw_web_search: bool,
     pub(super) active_fetches: HashMap<String, (String, Option<String>)>,
     pub(super) seen_fetch_ids: HashSet<String>,
     pub(super) seen_client_tools: HashSet<(String, String)>,
@@ -139,7 +140,6 @@ pub(super) struct TurnStreamState {
     pub(super) step_thought_chars: usize,
     pub(super) step_text_chars: usize,
     pub(super) grounding_rewriter: Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
-    pub(super) grounding_deadline: Instant,
 }
 
 impl TurnStreamState {
@@ -152,6 +152,7 @@ impl TurnStreamState {
             post_tool_spill_buf: String::new(),
             active_searches: HashMap::new(),
             seen_search_ids: HashSet::new(),
+            saw_web_search: false,
             active_fetches: HashMap::new(),
             seen_fetch_ids: HashSet::new(),
             seen_client_tools: HashSet::new(),
@@ -167,25 +168,30 @@ impl TurnStreamState {
             step_thought_chars: 0,
             step_text_chars: 0,
             grounding_rewriter: None,
-            grounding_deadline: Instant::now(),
         }
     }
 
     pub(super) fn attach_grounding_rewriter(
         mut self,
         task_guard: &ActiveTaskGuard,
+        enable_native_web_search: bool,
         optimization: &OptimizationPolicy,
         deadline: Instant,
     ) -> Self {
-        self.grounding_deadline = deadline;
-        if !matches!(
-            optimization.mode(),
-            liftgate_types::provider::OptimizationMode::Passthrough
-        ) {
+        if enable_native_web_search
+            && !matches!(
+                optimization.mode(),
+                liftgate_types::provider::OptimizationMode::Passthrough
+            )
+        {
             let pid = task_guard.provider_id();
             let reg = task_guard.hub().provider_registry();
             let (proxy, force_direct) = reg.proxy_config_for(&pid);
-            self.grounding_rewriter = Some(reg.grounding_redirects().rewriter(proxy, force_direct));
+            self.grounding_rewriter = Some(reg.grounding_redirects().rewriter(
+                proxy,
+                force_direct,
+                deadline,
+            ));
         }
         self
     }
@@ -195,10 +201,10 @@ impl TurnStreamState {
         delta: &'a str,
         cancel: &CancellationToken,
     ) -> std::borrow::Cow<'a, str> {
-        if !self.seen_search_ids.is_empty()
+        if self.saw_web_search
             && let Some(ref mut rw) = self.grounding_rewriter
         {
-            rw.push_chunk(delta, self.grounding_deadline, cancel).await
+            rw.push_chunk(delta, cancel).await
         } else {
             std::borrow::Cow::Borrowed(delta)
         }
@@ -208,7 +214,7 @@ impl TurnStreamState {
         if let Some(ref mut rw) = self.grounding_rewriter
             && rw.has_pending_tail()
         {
-            rw.finish(self.grounding_deadline, cancel).await
+            rw.finish(cancel).await
         } else {
             String::new()
         }
@@ -277,22 +283,59 @@ impl TurnStreamState {
     }
 }
 
+async fn send_recorded_text(
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    text: String,
+    allow_idle_flush: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    task_guard.record_text(&text);
+    state.push_visible_text(&text, allow_idle_flush);
+    send_cancel_safe(events_tx, TurnEvent::TextDelta(text), cancel).await
+}
+
 pub(super) async fn emit_commentary_boundary_if_needed(
+    task_guard: &ActiveTaskGuard,
     state: &mut TurnStreamState,
     events_tx: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
 ) -> bool {
     let tail = state.finish_grounding_tail(cancel).await;
-    if !tail.is_empty() {
-        state.push_visible_text(&tail, false);
-        if !send_cancel_safe(events_tx, TurnEvent::TextDelta(tail), cancel).await {
-            return false;
-        }
+    if !send_recorded_text(task_guard, state, events_tx, tail, false, cancel).await {
+        return false;
     }
     if state.flush_commentary_part() {
         return send_cancel_safe(events_tx, TurnEvent::CommentaryBoundary, cancel).await;
     }
     true
+}
+
+pub(super) async fn emit_visible_text_delta(
+    req: &NormalizedTurnRequest,
+    task_guard: &ActiveTaskGuard,
+    state: &mut TurnStreamState,
+    events_tx: &mpsc::Sender<TurnEvent>,
+    delta: &str,
+    cancel: &CancellationToken,
+) -> bool {
+    let rewritten = state
+        .rewrite_grounding_delta(delta, cancel)
+        .await
+        .into_owned();
+    send_recorded_text(
+        task_guard,
+        state,
+        events_tx,
+        rewritten,
+        allows_idle_commentary(req),
+        cancel,
+    )
+    .await
 }
 
 pub(super) async fn flush_pending_grounding_text(
@@ -303,15 +346,15 @@ pub(super) async fn flush_pending_grounding_text(
     cancel: &CancellationToken,
 ) -> bool {
     let tail = state.finish_grounding_tail(cancel).await;
-    if !tail.is_empty() {
-        let allow_idle_flush = allows_idle_commentary(req);
-        task_guard.record_text(&tail);
-        state.push_visible_text(&tail, allow_idle_flush);
-        if !send_cancel_safe(events_tx, TurnEvent::TextDelta(tail), cancel).await {
-            return false;
-        }
-    }
-    true
+    send_recorded_text(
+        task_guard,
+        state,
+        events_tx,
+        tail,
+        allows_idle_commentary(req),
+        cancel,
+    )
+    .await
 }
 
 /// Context of a `run_turn_pipeline` turn that failed, for its failure capture.

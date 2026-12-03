@@ -100,6 +100,31 @@ fn build_curl_stdin_config(req: &HttpRequestSpec, body_file: Option<&std::path::
     cfg
 }
 
+fn new_curl_command(req: &HttpRequestSpec) -> Command {
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl_bin);
+    // `--disable` MUST be the very first CLI flag so ambient `~/.curlrc` (`location`, `proxy`,
+    // `include`, etc.) can never override Liftgate's non-following / vault-scoped contract.
+    cmd.arg("--disable")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if req.force_direct_proxy && req.proxy.is_none() {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
+    configure_command_group(&mut cmd);
+    cmd
+}
+
 pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream, PlatformApiError> {
     let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + req.total_timeout;
@@ -110,8 +135,7 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
     let config_text =
         build_curl_stdin_config(&req, temp_body.as_ref().and_then(|g| g.0.as_deref()));
 
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = Command::new(curl_bin);
+    let mut cmd = new_curl_command(&req);
     let connect_secs = req.connect_timeout.as_secs().max(5).to_string();
     let max_secs = req.total_timeout.as_secs().max(30).to_string();
     let is_https = req
@@ -137,23 +161,7 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         "-",
         "--config",
         "-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if req.force_direct_proxy && req.proxy.is_none() {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            cmd.env_remove(key);
-        }
-    }
-    configure_command_group(&mut cmd);
+    ]);
 
     let mut child = cmd.spawn().map_err(|e| PlatformApiError::Transport {
         message: "failed to spawn curl for HTTPS SSE transport".to_owned(),
@@ -268,14 +276,91 @@ pub(super) async fn send_curl_buffered(
     };
     let config_text =
         build_curl_stdin_config(&req, temp_body.as_ref().and_then(|g| g.0.as_deref()));
+    const MAX_CURL_STDOUT_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
+    let cmd = new_curl_command(&req);
+    let stdout_bytes = run_curl_oneshot(
+        cmd,
+        &req,
+        &config_text,
+        &["--http1.1", "-D", "-"],
+        (5, 20),
+        MAX_CURL_STDOUT_BYTES,
+    )
+    .await;
+    drop(temp_body);
+    let stdout_bytes = stdout_bytes?;
+    let mut reader = BufReader::new(stdout_bytes.as_slice());
+    let mut headers = read_http_response_headers(&mut reader).await?;
+    headers.chunked = false;
+    let body = read_http_body_bounded(&mut reader, &headers, 4 * 1024 * 1024).await?;
+    Ok(HttpJsonResponse {
+        status: headers.status,
+        retry_after_ms: headers.retry_after_ms,
+        body,
+    })
+}
 
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = Command::new(curl_bin);
-    let connect_secs = req.connect_timeout.as_secs().max(5).to_string();
-    let max_secs = req.total_timeout.as_secs().max(20).to_string();
+pub(super) async fn send_curl_head(
+    req: HttpRequestSpec,
+) -> Result<HttpHeadResponse, PlatformApiError> {
+    let cmd = new_curl_command(&req);
+    send_curl_head_with_cmd(cmd, req).await
+}
+
+#[cfg(test)]
+pub(super) async fn send_curl_head_with_curl_home(
+    req: HttpRequestSpec,
+    curl_home: &std::path::Path,
+) -> Result<HttpHeadResponse, PlatformApiError> {
+    let mut cmd = new_curl_command(&req);
+    cmd.env("CURL_HOME", curl_home);
+    send_curl_head_with_cmd(cmd, req).await
+}
+
+async fn send_curl_head_with_cmd(
+    cmd: Command,
+    req: HttpRequestSpec,
+) -> Result<HttpHeadResponse, PlatformApiError> {
+    let config_text = build_curl_stdin_config(&req, None);
+    const MAX_CURL_HEAD_STDOUT_BYTES: usize = 64 * 1024;
+    let stdout_bytes = run_curl_oneshot(
+        cmd,
+        &req,
+        &config_text,
+        &[],
+        (1, 1),
+        MAX_CURL_HEAD_STDOUT_BYTES,
+    )
+    .await?;
+    let mut reader = BufReader::new(stdout_bytes.as_slice());
+    let headers = read_http_response_headers(&mut reader).await?;
+    Ok(HttpHeadResponse {
+        status: headers.status,
+        location: headers.location,
+        retry_after_ms: headers.retry_after_ms,
+    })
+}
+
+async fn run_curl_oneshot(
+    mut cmd: Command,
+    req: &HttpRequestSpec,
+    config_text: &str,
+    extra_flags: &[&str],
+    min_timeout_secs: (u64, u64),
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, PlatformApiError> {
+    let connect_secs = req
+        .connect_timeout
+        .as_secs()
+        .max(min_timeout_secs.0)
+        .to_string();
+    let max_secs = req
+        .total_timeout
+        .as_secs()
+        .max(min_timeout_secs.1)
+        .to_string();
     cmd.args([
         "-sS",
-        "--http1.1",
         "--proto",
         "=http,https",
         "--suppress-connect-headers",
@@ -283,27 +368,9 @@ pub(super) async fn send_curl_buffered(
         &connect_secs,
         "--max-time",
         &max_secs,
-        "-D",
-        "-",
-        "--config",
-        "-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if req.force_direct_proxy && req.proxy.is_none() {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            cmd.env_remove(key);
-        }
-    }
-    configure_command_group(&mut cmd);
+    ]);
+    cmd.args(extra_flags);
+    cmd.args(["--config", "-"]);
 
     let mut child = cmd.spawn().map_err(|e| PlatformApiError::Transport {
         message: "failed to spawn curl".to_owned(),
@@ -314,7 +381,6 @@ pub(super) async fn send_curl_buffered(
         let _ = stdin.write_all(config_text.as_bytes()).await;
         drop(stdin);
     }
-    const MAX_CURL_STDOUT_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
     const MAX_CURL_STDERR_BYTES: usize = 16 * 1024;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -336,158 +402,10 @@ pub(super) async fn send_curl_buffered(
                     let Some(slice) = chunk.get(..n) else {
                         break;
                     };
-                    if buf.len().saturating_add(slice.len()) > MAX_CURL_STDOUT_BYTES {
+                    if buf.len().saturating_add(slice.len()) > max_stdout_bytes {
                         return Err(PlatformApiError::Protocol {
                             message: format!(
-                                "upstream curl response exceeded {} byte limit",
-                                MAX_CURL_STDOUT_BYTES
-                            ),
-                        });
-                    }
-                    buf.extend_from_slice(slice);
-                }
-            }
-            Ok::<Vec<u8>, PlatformApiError>(buf)
-        };
-        let stderr_fut = async {
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stderr_pipe {
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = tokio::io::AsyncReadExt::read(pipe, &mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Some(slice) = chunk.get(..n) {
-                        let remaining = MAX_CURL_STDERR_BYTES.saturating_sub(buf.len());
-                        let take = remaining.min(slice.len());
-                        if let Some(sub) = slice.get(..take) {
-                            buf.extend_from_slice(sub);
-                        }
-                    }
-                }
-            }
-            Ok::<Vec<u8>, PlatformApiError>(buf)
-        };
-        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| PlatformApiError::Transport {
-                message: "curl wait failed".to_owned(),
-                source: Some(e),
-            })?;
-        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), PlatformApiError>((
-            status,
-            stdout_bytes,
-            stderr_bytes,
-        ))
-    })
-    .await;
-    drop(temp_body);
-    let (exit_status, stdout_bytes, stderr_bytes) = match read_res {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            let _ = child.start_kill();
-            return Err(err);
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            return Err(PlatformApiError::Timeout {
-                elapsed_ms: u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX),
-            });
-        }
-    };
-
-    if !exit_status.success() && stdout_bytes.is_empty() {
-        return Err(PlatformApiError::Transport {
-            message: String::from_utf8_lossy(&stderr_bytes).trim().to_owned(),
-            source: None,
-        });
-    }
-    let mut reader = BufReader::new(stdout_bytes.as_slice());
-    let mut headers = read_http_response_headers(&mut reader).await?;
-    headers.chunked = false;
-    let body = read_http_body_bounded(&mut reader, &headers, 4 * 1024 * 1024).await?;
-    Ok(HttpJsonResponse {
-        status: headers.status,
-        retry_after_ms: headers.retry_after_ms,
-        body,
-    })
-}
-
-pub(super) async fn send_curl_head(
-    req: HttpRequestSpec,
-) -> Result<HttpHeadResponse, PlatformApiError> {
-    let config_text = build_curl_stdin_config(&req, None);
-
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = Command::new(curl_bin);
-    let connect_secs = req.connect_timeout.as_secs().max(1).to_string();
-    let max_secs = req.total_timeout.as_secs().max(1).to_string();
-    cmd.args([
-        "-sS",
-        "--proto",
-        "=http,https",
-        "--suppress-connect-headers",
-        "--connect-timeout",
-        &connect_secs,
-        "--max-time",
-        &max_secs,
-        "--config",
-        "-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if req.force_direct_proxy && req.proxy.is_none() {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            cmd.env_remove(key);
-        }
-    }
-    configure_command_group(&mut cmd);
-
-    let mut child = cmd.spawn().map_err(|e| PlatformApiError::Transport {
-        message: "failed to spawn curl".to_owned(),
-        source: Some(e),
-    })?;
-    let _group = ProcessGroupGuard::attach(&child).ok();
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(config_text.as_bytes()).await;
-        drop(stdin);
-    }
-    const MAX_CURL_HEAD_STDOUT_BYTES: usize = 64 * 1024;
-    const MAX_CURL_STDERR_BYTES: usize = 16 * 1024;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let read_res = timeout(req.total_timeout, async {
-        let stdout_fut = async {
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stdout_pipe {
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = tokio::io::AsyncReadExt::read(pipe, &mut chunk)
-                        .await
-                        .map_err(|e| PlatformApiError::Transport {
-                            message: "curl stdout read failed".to_owned(),
-                            source: Some(e),
-                        })?;
-                    if n == 0 {
-                        break;
-                    }
-                    let Some(slice) = chunk.get(..n) else {
-                        break;
-                    };
-                    if buf.len().saturating_add(slice.len()) > MAX_CURL_HEAD_STDOUT_BYTES {
-                        return Err(PlatformApiError::Protocol {
-                            message: format!(
-                                "upstream curl HEAD headers exceeded {MAX_CURL_HEAD_STDOUT_BYTES} byte limit"
+                                "upstream curl response exceeded {max_stdout_bytes} byte limit"
                             ),
                         });
                     }
@@ -550,11 +468,5 @@ pub(super) async fn send_curl_head(
             source: None,
         });
     }
-    let mut reader = BufReader::new(stdout_bytes.as_slice());
-    let headers = read_http_response_headers(&mut reader).await?;
-    Ok(HttpHeadResponse {
-        status: headers.status,
-        location: headers.location,
-        retry_after_ms: headers.retry_after_ms,
-    })
+    Ok(stdout_bytes)
 }

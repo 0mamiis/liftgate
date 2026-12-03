@@ -160,15 +160,22 @@ pub(super) fn build_openai_responses_request(
         if policy.offline_only {
             tool["external_web_access"] = Value::Bool(false);
         }
-        let search = policy.search.without_positive_max_uses();
-        let fetch = policy.fetch.without_positive_max_uses();
-        let limits = if search == Default::default() {
-            &fetch
+        let limits = if !policy.search.allowed_domains.is_empty()
+            || !policy.search.blocked_domains.is_empty()
+        {
+            &policy.search
         } else {
-            &search
+            &policy.fetch
         };
         if !limits.allowed_domains.is_empty() || !limits.blocked_domains.is_empty() {
-            tool["filters"] = json!(limits);
+            let mut filters = serde_json::Map::new();
+            if !limits.allowed_domains.is_empty() {
+                filters.insert("allowed_domains".to_owned(), json!(limits.allowed_domains));
+            }
+            if !limits.blocked_domains.is_empty() {
+                filters.insert("blocked_domains".to_owned(), json!(limits.blocked_domains));
+            }
+            tool["filters"] = Value::Object(filters);
         }
         tools_json.push(tool);
     }

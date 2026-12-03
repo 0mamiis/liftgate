@@ -217,7 +217,7 @@ pub(super) async fn forward_acp_update(
                 let thought_chars = content.text.chars().count();
                 state.step_thought_chars = state.step_thought_chars.saturating_add(thought_chars);
                 task_guard.record_thought(&content.text);
-                if !emit_commentary_boundary_if_needed(state, events_tx, cancel).await {
+                if !emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel).await {
                     return false;
                 }
                 if req.include_thinking && !req.omit_thinking_text {
@@ -259,7 +259,8 @@ pub(super) async fn forward_acp_update(
                 } else {
                     task_guard.mark_calling_client_tool();
                 }
-                return emit_commentary_boundary_if_needed(state, events_tx, cancel).await;
+                return emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel)
+                    .await;
             }
             if state.emitted_client_tool {
                 tracing::info!(
@@ -271,10 +272,11 @@ pub(super) async fn forward_acp_update(
                 state.halted_post_tool_runaway = true;
                 return true;
             }
-            if !emit_commentary_boundary_if_needed(state, events_tx, cancel).await {
+            if !emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel).await {
                 return false;
             }
             if is_acp_web_search(&kind, &name, &title) {
+                state.saw_web_search = true;
                 if state.seen_search_ids.insert(tool_call_id.clone()) {
                     task_guard.record_web_search();
                 }
@@ -383,16 +385,18 @@ pub(super) async fn forward_acp_update(
             raw_input,
         } => {
             if name.starts_with(ACP_MCP_TOOL_PREFIX) {
-                return emit_commentary_boundary_if_needed(state, events_tx, cancel).await;
+                return emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel)
+                    .await;
             }
             let new_query = extract_acp_search_query(raw_input.as_deref(), args.as_deref(), &title);
             let is_known_search = state.active_searches.contains_key(&tool_call_id)
                 || state.seen_search_ids.contains(&tool_call_id)
                 || is_acp_web_search(&kind, &name, &title);
             if is_known_search {
-                if !emit_commentary_boundary_if_needed(state, events_tx, cancel).await {
+                if !emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel).await {
                     return false;
                 }
+                state.saw_web_search = true;
                 if !tool_call_id.is_empty() && state.seen_search_ids.insert(tool_call_id.clone()) {
                     task_guard.record_web_search();
                 }
@@ -432,7 +436,7 @@ pub(super) async fn forward_acp_update(
                 || state.seen_fetch_ids.contains(&tool_call_id)
                 || is_acp_web_fetch(&kind, &name);
             if is_known_fetch {
-                if !emit_commentary_boundary_if_needed(state, events_tx, cancel).await {
+                if !emit_commentary_boundary_if_needed(task_guard, state, events_tx, cancel).await {
                     return false;
                 }
                 if !tool_call_id.is_empty() && state.seen_fetch_ids.insert(tool_call_id.clone()) {

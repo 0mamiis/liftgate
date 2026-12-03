@@ -455,9 +455,9 @@ pub(super) async fn execute_stateless_http_turn(
                         .rewriter(
                             resolved.effective_proxy.clone(),
                             resolved.profile.force_direct_proxy,
+                            tokio::time::Instant::from_std(turn_deadline),
                         )
                 });
-            let grounding_deadline = tokio::time::Instant::from_std(turn_deadline);
 
             loop {
                 tokio::select! {
@@ -495,9 +495,7 @@ pub(super) async fn execute_stateless_http_turn(
                                 }
                                 NativeStreamEvent::TextDelta(d) => {
                                     let d = if let Some(ref mut rw) = gemini_grounding_rewriter {
-                                        rw.push_chunk(&d, grounding_deadline, &cancel_child)
-                                            .await
-                                            .into_owned()
+                                        rw.push_chunk(&d, &cancel_child).await.into_owned()
                                     } else {
                                         d
                                     };
@@ -558,18 +556,14 @@ pub(super) async fn execute_stateless_http_turn(
                                     total_usage.total_tokens = total_usage.total_tokens.saturating_add(u.total_tokens);
                                 }
                                 NativeStreamEvent::AnswerComplete => {
-                                    if let Some(ref mut rw) = gemini_grounding_rewriter
-                                        && rw.has_pending_tail()
-                                    {
-                                        let tail =
-                                            rw.finish(grounding_deadline, &cancel_child).await;
-                                        if !tail.is_empty() {
-                                            step_text.push_str(&tail);
-                                            task_guard.record_text(&tail);
-                                            let _ =
-                                                events_tx.send(TurnEvent::TextDelta(tail)).await;
-                                        }
-                                    }
+                                    flush_gemini_grounding_tail(
+                                        &mut gemini_grounding_rewriter,
+                                        &cancel_child,
+                                        &mut step_text,
+                                        &task_guard,
+                                        &events_tx,
+                                    )
+                                    .await;
                                     let _ = events_tx.send(TurnEvent::AnswerComplete).await;
                                 }
                                 NativeStreamEvent::Completed { stop_reason } => {
@@ -614,16 +608,14 @@ pub(super) async fn execute_stateless_http_turn(
                 return;
             }
 
-            if let Some(ref mut rw) = gemini_grounding_rewriter
-                && rw.has_pending_tail()
-            {
-                let tail = rw.finish(grounding_deadline, &cancel_child).await;
-                if !tail.is_empty() {
-                    step_text.push_str(&tail);
-                    task_guard.record_text(&tail);
-                    let _ = events_tx.send(TurnEvent::TextDelta(tail)).await;
-                }
-            }
+            flush_gemini_grounding_tail(
+                &mut gemini_grounding_rewriter,
+                &cancel_child,
+                &mut step_text,
+                &task_guard,
+                &events_tx,
+            )
+            .await;
 
             if emitted_raw_calls.is_empty() {
                 if !step_signed_thinking_parts.is_empty() {
@@ -1005,5 +997,23 @@ pub(super) async fn execute_stateless_http_turn(
             anthropic_type: "api_error",
             message: "upstream HTTP turn terminated before response headers".to_owned(),
         }),
+    }
+}
+async fn flush_gemini_grounding_tail(
+    rewriter: &mut Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
+    cancel: &CancellationToken,
+    step_text: &mut String,
+    task_guard: &crate::telemetry::ActiveTaskGuard,
+    events_tx: &mpsc::Sender<TurnEvent>,
+) {
+    if let Some(rw) = rewriter.as_mut()
+        && rw.has_pending_tail()
+    {
+        let tail = rw.finish(cancel).await;
+        if !tail.is_empty() {
+            step_text.push_str(&tail);
+            task_guard.record_text(&tail);
+            let _ = events_tx.send(TurnEvent::TextDelta(tail)).await;
+        }
     }
 }

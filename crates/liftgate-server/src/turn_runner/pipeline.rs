@@ -92,6 +92,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
 
     let mut state = TurnStreamState::new(initial_context_used).attach_grounding_rewriter(
         &task_guard,
+        web_cfg.enable_native_web_search,
         &optimization,
         deadline,
     );
@@ -236,7 +237,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                     return;
                 }
                 () = sleep_until_opt(state.commentary_idle_deadline), if state.commentary_idle_deadline.is_some() => {
-                    if !emit_commentary_boundary_if_needed(&mut state, &events_tx, &cancel).await {
+                    if !emit_commentary_boundary_if_needed(&task_guard, &mut state, &events_tx, &cancel).await {
                         return;
                     }
                 }
@@ -516,6 +517,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         initial_acp_blocks = blocks.into();
                         state = TurnStreamState::new(0).attach_grounding_rewriter(
                             &task_guard,
+                            web_cfg.enable_native_web_search,
                             &optimization,
                             deadline,
                         );

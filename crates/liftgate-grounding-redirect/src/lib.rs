@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,16 +46,16 @@ const _: () = assert!(
 
 #[derive(Default)]
 struct BoundedRedirectCache {
-    entries: HashMap<String, String>,
-    order: VecDeque<String>,
+    entries: HashMap<Arc<str>, Arc<str>>,
+    order: VecDeque<Arc<str>>,
 }
 
 impl BoundedRedirectCache {
-    fn get(&self, redirect_url: &str) -> Option<String> {
+    fn get(&self, redirect_url: &str) -> Option<Arc<str>> {
         self.entries.get(redirect_url).cloned()
     }
 
-    fn insert(&mut self, redirect_url: String, resolved_url: String) {
+    fn insert(&mut self, redirect_url: Arc<str>, resolved_url: Arc<str>) {
         if let Some(existing) = self.entries.get_mut(&redirect_url) {
             *existing = resolved_url;
             return;
@@ -64,9 +64,9 @@ impl BoundedRedirectCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            self.entries.remove(oldest.as_ref());
         }
-        self.order.push_back(redirect_url.clone());
+        self.order.push_back(Arc::clone(&redirect_url));
         self.entries.insert(redirect_url, resolved_url);
     }
 }
@@ -74,6 +74,7 @@ impl BoundedRedirectCache {
 /// Shared, bounded `Location`-only resolver for Google Search grounding redirect URLs.
 pub struct GroundingRedirectResolver<T: HttpSseTransport = DefaultHttpTransport> {
     transport: T,
+    #[cfg(any(test, feature = "test-support"))]
     allowed_prefix: Arc<str>,
     cache: Mutex<BoundedRedirectCache>,
 }
@@ -92,6 +93,7 @@ impl GroundingRedirectResolver<DefaultHttpTransport> {
     }
 
     /// Creates a resolver bound to a loopback test prefix (`http://127.0.0.1:<port>/grounding-api-redirect/`).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[must_use]
     pub fn with_loopback_prefix_for_testing(allowed_prefix: impl Into<Arc<str>>) -> Self {
@@ -105,12 +107,14 @@ impl<T: HttpSseTransport + Clone> GroundingRedirectResolver<T> {
     pub fn with_transport(transport: T) -> Self {
         Self {
             transport,
+            #[cfg(any(test, feature = "test-support"))]
             allowed_prefix: Arc::from(VERTEX_GROUNDING_REDIRECT_PREFIX),
             cache: Mutex::new(BoundedRedirectCache::default()),
         }
     }
 
     /// Creates a resolver bound to a loopback test prefix (`http://127.0.0.1:<port>/grounding-api-redirect/`).
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     #[must_use]
     pub fn with_allowed_prefix_for_testing(
@@ -124,31 +128,45 @@ impl<T: HttpSseTransport + Clone> GroundingRedirectResolver<T> {
         }
     }
 
-    /// Starts a per-turn streaming rewriter using `proxy` and `force_direct_proxy` for uncached probes.
+    fn allowed_prefix(&self) -> &str {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            &self.allowed_prefix
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            VERTEX_GROUNDING_REDIRECT_PREFIX
+        }
+    }
+
+    /// Starts a per-turn streaming rewriter bounded by `deadline`.
     #[must_use]
     pub fn rewriter(
         self: &Arc<Self>,
         proxy: Option<ProxyUrl>,
         force_direct_proxy: bool,
+        deadline: Instant,
     ) -> StreamingGroundingRewriter<T> {
         StreamingGroundingRewriter {
             resolver: Arc::clone(self),
             proxy,
             force_direct_proxy,
+            deadline,
             tail_buf: String::new(),
+            prev_byte: None,
             turn_outcomes: HashMap::new(),
             probes_used: 0,
         }
     }
 
-    fn lookup_cached(&self, redirect_url: &str) -> Option<String> {
+    fn lookup_cached(&self, redirect_url: &str) -> Option<Arc<str>> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(redirect_url)
     }
 
-    fn store_cached(&self, redirect_url: String, resolved_url: String) {
+    fn store_cached(&self, redirect_url: Arc<str>, resolved_url: Arc<str>) {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -162,8 +180,10 @@ pub struct StreamingGroundingRewriter<T: HttpSseTransport = DefaultHttpTransport
     resolver: Arc<GroundingRedirectResolver<T>>,
     proxy: Option<ProxyUrl>,
     force_direct_proxy: bool,
+    deadline: Instant,
     tail_buf: String,
-    turn_outcomes: HashMap<String, Option<String>>,
+    prev_byte: Option<u8>,
+    turn_outcomes: HashMap<Arc<str>, Option<Arc<str>>>,
     probes_used: usize,
 }
 
@@ -179,16 +199,16 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
     pub async fn push_chunk<'a>(
         &mut self,
         chunk: &'a str,
-        deadline: Instant,
         cancel: &CancellationToken,
     ) -> Cow<'a, str> {
         if chunk.is_empty() {
             return Cow::Borrowed("");
         }
-        let prefix = self.resolver.allowed_prefix.as_ref();
+        let prefix = self.resolver.allowed_prefix();
         if self.tail_buf.is_empty() {
-            let (ready, tail) = split_ready_and_tail(chunk, prefix);
+            let (ready, tail) = split_ready_and_tail(chunk, prefix, self.prev_byte);
             if tail.is_empty() && !ready.contains(prefix) {
+                self.prev_byte = ready.as_bytes().last().copied();
                 return Cow::Borrowed(chunk);
             }
             self.tail_buf.push_str(tail);
@@ -196,52 +216,64 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
             if ready.is_empty() {
                 return Cow::Borrowed("");
             }
-            return match self.rewrite_ready_segment(ready, deadline, cancel).await {
-                Cow::Borrowed(_) => Cow::Owned(ready.to_owned()),
+            let next_prev = ready.as_bytes().last().copied();
+            let out = match self
+                .rewrite_ready_segment(ready, self.prev_byte, cancel)
+                .await
+            {
+                Cow::Borrowed(_) if tail.is_empty() => Cow::Borrowed(chunk),
+                Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
                 Cow::Owned(rewritten) => Cow::Owned(rewritten),
             };
+            self.prev_byte = next_prev;
+            return out;
         }
 
         let mut combined = std::mem::take(&mut self.tail_buf);
         combined.push_str(chunk);
-        let (ready, tail) = split_ready_and_tail(&combined, prefix);
+        let (ready, tail) = split_ready_and_tail(&combined, prefix, self.prev_byte);
         self.tail_buf.push_str(tail);
         debug_assert!(self.tail_buf.len() <= prefix.len() + MAX_REDIRECT_TOKEN_BYTES);
         if ready.is_empty() {
             return Cow::Borrowed("");
         }
+        let next_prev = ready.as_bytes().last().copied();
         let rewritten = self
-            .rewrite_ready_segment(ready, deadline, cancel)
+            .rewrite_ready_segment(ready, self.prev_byte, cancel)
             .await
             .into_owned();
+        self.prev_byte = next_prev;
         Cow::Owned(rewritten)
     }
 
     /// Flushes and resolves any buffered trailing candidate at a tool or end-of-turn boundary.
-    pub async fn finish(&mut self, deadline: Instant, cancel: &CancellationToken) -> String {
+    pub async fn finish(&mut self, cancel: &CancellationToken) -> String {
         if self.tail_buf.is_empty() {
             return String::new();
         }
         let remaining = std::mem::take(&mut self.tail_buf);
-        self.rewrite_ready_segment(&remaining, deadline, cancel)
+        let next_prev = remaining.as_bytes().last().copied();
+        let out = self
+            .rewrite_ready_segment(&remaining, self.prev_byte, cancel)
             .await
-            .into_owned()
+            .into_owned();
+        self.prev_byte = next_prev;
+        out
     }
 
     async fn rewrite_ready_segment<'a>(
         &mut self,
         ready: &'a str,
-        deadline: Instant,
+        prev_byte: Option<u8>,
         cancel: &CancellationToken,
     ) -> Cow<'a, str> {
-        let prefix = self.resolver.allowed_prefix.as_ref();
-        let spans = collect_redirect_spans(ready, prefix);
+        let prefix = self.resolver.allowed_prefix();
+        let spans = collect_redirect_spans(ready, prefix, prev_byte);
         if spans.is_empty() {
             return Cow::Borrowed(ready);
         }
 
-        let mut to_probe = Vec::new();
-        let mut queued = HashSet::new();
+        let mut to_probe: Vec<Arc<str>> = Vec::new();
         for &(start, end) in &spans {
             let Some(url) = ready.get(start..end) else {
                 continue;
@@ -250,41 +282,35 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
                 continue;
             }
             if let Some(cached) = self.resolver.lookup_cached(url) {
-                self.turn_outcomes.insert(url.to_owned(), Some(cached));
+                self.turn_outcomes.insert(Arc::from(url), Some(cached));
                 continue;
             }
             if self.probes_used.saturating_add(to_probe.len()) < MAX_RESOLVES_PER_TURN
-                && queued.insert(url.to_owned())
+                && !to_probe.iter().any(|queued| queued.as_ref() == url)
             {
-                to_probe.push(url.to_owned());
+                to_probe.push(Arc::from(url));
             }
         }
 
         if !to_probe.is_empty() {
             self.probes_used = self.probes_used.saturating_add(to_probe.len());
-            let resolved_batch = self.probe_batch(to_probe, deadline, cancel).await;
+            let resolved_batch = self.probe_batch(to_probe, cancel).await;
             for (redirect_url, maybe_target) in resolved_batch {
                 if let Some(ref target) = maybe_target {
                     self.resolver
-                        .store_cached(redirect_url.clone(), target.clone());
+                        .store_cached(Arc::clone(&redirect_url), Arc::clone(target));
                 }
                 self.turn_outcomes.insert(redirect_url, maybe_target);
             }
         }
 
-        let mut any_changed = false;
-        for &(start, end) in &spans {
-            if let Some(url) = ready.get(start..end)
-                && self
-                    .turn_outcomes
-                    .get(url)
-                    .and_then(Option::as_ref)
-                    .is_some()
-            {
-                any_changed = true;
-                break;
-            }
-        }
+        let any_changed = spans.iter().any(|&(start, end)| {
+            ready
+                .get(start..end)
+                .and_then(|url| self.turn_outcomes.get(url))
+                .and_then(Option::as_ref)
+                .is_some()
+        });
         if !any_changed {
             return Cow::Borrowed(ready);
         }
@@ -312,23 +338,24 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
 
     async fn probe_batch(
         &self,
-        urls: Vec<String>,
-        deadline: Instant,
+        urls: Vec<Arc<str>>,
         parent_cancel: &CancellationToken,
-    ) -> Vec<(String, Option<String>)> {
-        let batch_cancel = CancellationToken::new();
+    ) -> Vec<(Arc<str>, Option<Arc<str>>)> {
+        let batch_cancel = parent_cancel.child_token();
         let _batch_guard = batch_cancel.clone().drop_guard();
         let mut join_set = JoinSet::new();
         let mut iter = urls.into_iter();
         let mut results = Vec::new();
+        let deadline = self.deadline;
 
-        let spawn_one = |set: &mut JoinSet<(String, Option<String>)>,
-                         url: String,
-                         transport: T,
-                         allowed_prefix: Arc<str>,
-                         proxy: Option<ProxyUrl>,
-                         force_direct_proxy: bool,
-                         child_cancel: CancellationToken| {
+        let mut spawn_next = |set: &mut JoinSet<(Arc<str>, Option<Arc<str>>)>| -> bool {
+            let Some(url) = iter.next() else {
+                return false;
+            };
+            let resolver = Arc::clone(&self.resolver);
+            let proxy = self.proxy.clone();
+            let force_direct_proxy = self.force_direct_proxy;
+            let child_cancel = batch_cancel.clone();
             set.spawn(async move {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -336,7 +363,7 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
                 }
                 let req = HttpRequestSpec {
                     method: "HEAD",
-                    url: url.clone(),
+                    url: url.to_string(),
                     headers: Vec::new(),
                     body: None,
                     proxy,
@@ -347,14 +374,17 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
                 let head_res = tokio::select! {
                     biased;
                     () = child_cancel.cancelled() => return (url, None),
-                    res = transport.send_head(req) => res,
+                    res = resolver.transport.send_head(req) => res,
                 };
                 match head_res {
                     Ok(resp) if matches!(resp.status, 301 | 302 | 303 | 307 | 308) => {
                         let resolved = resp
                             .location
                             .as_deref()
-                            .and_then(|loc| sanitize_resolved_location(loc, &allowed_prefix));
+                            .and_then(|loc| {
+                                sanitize_resolved_location(loc, resolver.allowed_prefix())
+                            })
+                            .map(Arc::from);
                         (url, resolved)
                     }
                     Ok(_) => (url, None),
@@ -368,30 +398,15 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
                     }
                 }
             });
+            true
         };
 
-        for _ in 0..MAX_CONCURRENT_PROBES {
-            let Some(next_url) = iter.next() else {
-                break;
-            };
-            spawn_one(
-                &mut join_set,
-                next_url,
-                self.resolver.transport.clone(),
-                Arc::clone(&self.resolver.allowed_prefix),
-                self.proxy.clone(),
-                self.force_direct_proxy,
-                batch_cancel.clone(),
-            );
-        }
+        while join_set.len() < MAX_CONCURRENT_PROBES && spawn_next(&mut join_set) {}
 
         while !join_set.is_empty() {
             let next_done = tokio::select! {
                 biased;
-                () = parent_cancel.cancelled() => {
-                    batch_cancel.cancel();
-                    return results;
-                }
+                () = batch_cancel.cancelled() => return results,
                 joined = join_set.join_next() => joined,
             };
             let Some(joined) = next_done else {
@@ -400,17 +415,7 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
             if let Ok(pair) = joined {
                 results.push(pair);
             }
-            if let Some(next_url) = iter.next() {
-                spawn_one(
-                    &mut join_set,
-                    next_url,
-                    self.resolver.transport.clone(),
-                    Arc::clone(&self.resolver.allowed_prefix),
-                    self.proxy.clone(),
-                    self.force_direct_proxy,
-                    batch_cancel.clone(),
-                );
-            }
+            spawn_next(&mut join_set);
         }
         results
     }
@@ -424,10 +429,26 @@ fn is_redirect_token_byte(b: u8) -> bool {
 }
 
 fn is_valid_predecessor_byte(b: u8) -> bool {
-    matches!(b, b'(' | b'<' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'')
+    matches!(
+        b,
+        b'(' | b'[' | b'<' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''
+    ) || !b.is_ascii()
 }
 
-fn split_ready_and_tail<'a>(input: &'a str, prefix: &str) -> (&'a str, &'a str) {
+fn has_valid_predecessor(text: &str, idx: usize, prev_byte: Option<u8>) -> bool {
+    let pred = if idx == 0 {
+        prev_byte
+    } else {
+        text.as_bytes().get(idx.saturating_sub(1)).copied()
+    };
+    pred.is_none_or(is_valid_predecessor_byte)
+}
+
+fn split_ready_and_tail<'a>(
+    input: &'a str,
+    prefix: &str,
+    prev_byte: Option<u8>,
+) -> (&'a str, &'a str) {
     if prefix.is_empty() || input.is_empty() {
         return (input, "");
     }
@@ -435,14 +456,8 @@ fn split_ready_and_tail<'a>(input: &'a str, prefix: &str) -> (&'a str, &'a str) 
     // 1. Check whether the last occurrence of `prefix` reaches the end of `input` with only
     //    valid token bytes (still potentially streaming more Base64 token characters).
     if let Some(last_start) = input.rfind(prefix) {
-        let pre_ok = last_start == 0
-            || input
-                .as_bytes()
-                .get(last_start.saturating_sub(1))
-                .copied()
-                .is_some_and(is_valid_predecessor_byte);
         let after_idx = last_start.saturating_add(prefix.len());
-        if pre_ok
+        if has_valid_predecessor(input, last_start, prev_byte)
             && let Some(after_prefix) = input.get(after_idx..)
             && after_prefix.len() <= MAX_REDIRECT_TOKEN_BYTES
             && after_prefix.bytes().all(is_redirect_token_byte)
@@ -456,13 +471,7 @@ fn split_ready_and_tail<'a>(input: &'a str, prefix: &str) -> (&'a str, &'a str) 
     let max_partial = prefix.len().saturating_sub(1).min(input.len());
     let scan_start = input.len().saturating_sub(max_partial);
     for cand in scan_start..input.len() {
-        let pre_ok = cand == 0
-            || input
-                .as_bytes()
-                .get(cand.saturating_sub(1))
-                .copied()
-                .is_some_and(is_valid_predecessor_byte);
-        if pre_ok
+        if has_valid_predecessor(input, cand, prev_byte)
             && let Some(tail) = input.get(cand..)
             && prefix.starts_with(tail)
             && let Some(pair) = input.split_at_checked(cand)
@@ -474,7 +483,7 @@ fn split_ready_and_tail<'a>(input: &'a str, prefix: &str) -> (&'a str, &'a str) 
     (input, "")
 }
 
-fn collect_redirect_spans(text: &str, prefix: &str) -> Vec<(usize, usize)> {
+fn collect_redirect_spans(text: &str, prefix: &str, prev_byte: Option<u8>) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     if prefix.is_empty() {
         return spans;
@@ -486,12 +495,7 @@ fn collect_redirect_spans(text: &str, prefix: &str) -> Vec<(usize, usize)> {
         };
         let start = offset.saturating_add(rel);
         let after_prefix_idx = start.saturating_add(prefix.len());
-        let pre_ok = start == 0
-            || text
-                .as_bytes()
-                .get(start.saturating_sub(1))
-                .copied()
-                .is_some_and(is_valid_predecessor_byte);
+        let pre_ok = has_valid_predecessor(text, start, prev_byte);
         let Some(after_prefix) = text.get(after_prefix_idx..) else {
             break;
         };
@@ -499,7 +503,7 @@ fn collect_redirect_spans(text: &str, prefix: &str) -> Vec<(usize, usize)> {
             .bytes()
             .take_while(|&b| is_redirect_token_byte(b))
             .count();
-        let followed_by_path = after_prefix.as_bytes().get(token_len) == Some(&b'/');
+        let followed_by_path = matches!(after_prefix.as_bytes().get(token_len), Some(b'/' | b'?'));
         if pre_ok && (1..=MAX_REDIRECT_TOKEN_BYTES).contains(&token_len) && !followed_by_path {
             let end = after_prefix_idx.saturating_add(token_len);
             spans.push((start, end));
@@ -588,7 +592,12 @@ fn extract_host(authority: &str) -> Option<&str> {
 
 fn is_public_target_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
         return false;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
@@ -597,12 +606,20 @@ fn is_public_target_host(host: &str) -> bool {
             IpAddr::V6(v6) => is_public_ipv6(v6),
         };
     }
-    true
+    // Reject single-label hosts and non-standard numeric/hex/octal IPv4 encodings (`2130706433`,
+    // `0x7f000001`, `127.1`, `0177.0.0.1`) that `IpAddr::from_str` rejects as domain names.
+    lower.contains('.')
+        && lower
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    !ip.is_private()
+    octets[0] != 0
+        && octets[0] < 240
+        && !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
         && !ip.is_broadcast()
@@ -611,6 +628,8 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_multicast()
         // Carrier-grade NAT 100.64.0.0/10
         && !(octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        // Benchmarking 198.18.0.0/15
+        && !(octets[0] == 198 && (octets[1] & 0xfe) == 18)
 }
 
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
@@ -714,22 +733,23 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut rewriter = resolver.rewriter(None, false);
+        let mut rewriter = resolver.rewriter(None, false, deadline);
 
         // Split right across both prefix and token boundaries, plus an untouchable normal URL.
         let chunks = [
             "Summary ([Guide](https://vertexaisearch.cloud.goog",
             "le.com/grounding-api-redirect/AUZIYQ_tok",
-            "1==)) and [Other](https://example.org/keep?u=https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ_tok1==).\n\nSources:\n- [Guide](",
+            "1==)) and [Other](https://example.org/keep?u=",
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ_tok1==).\n\nSources:\n- [Guide](",
             &u1,
             ")\n- [Wiki](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ_tok2=",
         ];
 
         let mut out = String::new();
         for c in chunks {
-            out.push_str(&rewriter.push_chunk(c, deadline, &cancel).await);
+            out.push_str(&rewriter.push_chunk(c, &cancel).await);
         }
-        out.push_str(&rewriter.finish(deadline, &cancel).await);
+        out.push_str(&rewriter.finish(&cancel).await);
         out.push(')');
 
         assert_eq!(
@@ -746,20 +766,41 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // A second turn hits the shared cache in 0 network probes.
-        let mut turn2 = resolver.rewriter(None, false);
+        let mut turn2 = resolver.rewriter(None, false, deadline);
         let turn2_in = format!("[Guide]({u1})");
-        let cached = turn2.push_chunk(&turn2_in, deadline, &cancel).await;
+        let cached = turn2.push_chunk(&turn2_in, &cancel).await;
         assert_eq!(
             cached,
             "[Guide](https://doc.rust-lang.org/edition-guide/rust-2024/)"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Streaming equivalence: every single-char chunk split produces the exact same output as
+        // a full-document pass, including nested `?u=`, `[url](url)`, and CJK punctuation.
+        let doc = format!(
+            "来源：{u1} 与 [{u1}]({u1})，保留 [Nested](https://example.org/keep?u={u2}) 和 ({u2})。"
+        );
+        let mut full_rw = resolver.rewriter(None, false, deadline);
+        let mut expected = full_rw.push_chunk(&doc, &cancel).await.into_owned();
+        expected.push_str(&full_rw.finish(&cancel).await);
+
+        let mut char_rw = resolver.rewriter(None, false, deadline);
+        let mut char_out = String::new();
+        let mut ch_buf = [0u8; 4];
+        for ch in doc.chars() {
+            let s = ch.encode_utf8(&mut ch_buf);
+            char_out.push_str(&char_rw.push_chunk(s, &cancel).await);
+        }
+        char_out.push_str(&char_rw.finish(&cancel).await);
+        assert_eq!(char_out, expected);
     }
 
     #[tokio::test]
     async fn rejects_unsafe_redirect_targets_and_falls_back_gracefully() {
         let calls = Arc::new(AtomicUsize::new(0));
         let bad_local = format!("{VERTEX_GROUNDING_REDIRECT_PREFIX}LOCAL==");
+        let bad_obfuscated = format!("{VERTEX_GROUNDING_REDIRECT_PREFIX}HEXIP==");
+        let bad_zero_net = format!("{VERTEX_GROUNDING_REDIRECT_PREFIX}ZERONET==");
         let bad_scheme = format!("{VERTEX_GROUNDING_REDIRECT_PREFIX}JS==");
         let missing = format!("{VERTEX_GROUNDING_REDIRECT_PREFIX}MISSING==");
         let mut table = HashMap::new();
@@ -768,6 +809,22 @@ mod tests {
             HttpHeadResponse {
                 status: 302,
                 location: Some("http://127.0.0.1:8787/api/telemetry/snapshot".to_owned()),
+                retry_after_ms: None,
+            },
+        );
+        table.insert(
+            bad_obfuscated.clone(),
+            HttpHeadResponse {
+                status: 302,
+                location: Some("http://0x7f000001/admin".to_owned()),
+                retry_after_ms: None,
+            },
+        );
+        table.insert(
+            bad_zero_net.clone(),
+            HttpHeadResponse {
+                status: 302,
+                location: Some("http://0.0.0.1:8787/".to_owned()),
                 retry_after_ms: None,
             },
         );
@@ -787,9 +844,11 @@ mod tests {
         ));
         let cancel = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut rewriter = resolver.rewriter(None, false);
-        let input = format!("[A]({bad_local}) [B]({bad_scheme}) [C]({missing})");
-        let actual = rewriter.push_chunk(&input, deadline, &cancel).await;
+        let mut rewriter = resolver.rewriter(None, false, deadline);
+        let input = format!(
+            "[A]({bad_local}) [B]({bad_obfuscated}) [C]({bad_zero_net}) [D]({bad_scheme}) [E]({missing})"
+        );
+        let actual = rewriter.push_chunk(&input, &cancel).await;
         assert_eq!(actual, input);
     }
 }

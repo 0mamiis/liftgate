@@ -64,22 +64,17 @@ async fn emit_parsed_items_inner(
                 if let Some(cut_idx) = find_inline_runaway_cut(&state.text_accumulator, &delta) {
                     if let Some((clean_prefix, _)) = delta.split_at_checked(cut_idx)
                         && !clean_prefix.is_empty()
+                        && !emit_visible_text_delta(
+                            req,
+                            task_guard,
+                            state,
+                            events_tx,
+                            clean_prefix,
+                            cancel,
+                        )
+                        .await
                     {
-                        let rewritten = state.rewrite_grounding_delta(clean_prefix, cancel).await;
-                        if !rewritten.is_empty() {
-                            let allow_idle_flush = allows_idle_commentary(req);
-                            task_guard.record_text(&rewritten);
-                            state.push_visible_text(&rewritten, allow_idle_flush);
-                            if !send_cancel_safe(
-                                events_tx,
-                                TurnEvent::TextDelta(rewritten.into_owned()),
-                                cancel,
-                            )
-                            .await
-                            {
-                                return false;
-                            }
-                        }
+                        return false;
                     }
                     if !flush_pending_grounding_text(req, task_guard, state, events_tx, cancel)
                         .await
@@ -94,17 +89,9 @@ async fn emit_parsed_items_inner(
                     break;
                 }
 
-                let rewritten = state
-                    .rewrite_grounding_delta(&delta, cancel)
-                    .await
-                    .into_owned();
-                if !rewritten.is_empty() {
-                    let allow_idle_flush = allows_idle_commentary(req);
-                    task_guard.record_text(&rewritten);
-                    state.push_visible_text(&rewritten, allow_idle_flush);
-                    if !send_cancel_safe(events_tx, TurnEvent::TextDelta(rewritten), cancel).await {
-                        return false;
-                    }
+                if !emit_visible_text_delta(req, task_guard, state, events_tx, &delta, cancel).await
+                {
+                    return false;
                 }
             }
             ParsedStreamItem::ToolCallStart { name, is_raw_input } => {

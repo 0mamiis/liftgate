@@ -525,7 +525,7 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
     let head_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&head_hits);
 
-    tokio::spawn(async move {
+    let redirect_server = tokio::spawn(async move {
         while let Ok((mut sock, _)) = redirect_listener.accept().await {
             let hits = Arc::clone(&hits_clone);
             tokio::spawn(async move {
@@ -590,37 +590,41 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
         .with_grounding_redirects(resolver);
     state.telemetry.set_provider_registry(Arc::new(registry));
     let app = build_router(state);
+    let post_raw = |uri: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.into_body().collect().await.unwrap().to_bytes()
+        }
+    };
 
     // 1. Streaming Claude Code WebSearch subrequest
-    let subreq = json!({
-        "model": "gemini-4-carbon-high",
-        "max_tokens": 16000,
-        "stream": true,
-        "system": "You run a web search for another Claude model.",
-        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }],
-        "tool_choice": { "type": "tool", "name": "web_search" },
-        "messages": [{ "role": "user", "content": "Perform a web search for the query: Rust 2024 edition" }]
-    });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages?beta=true")
-                .header("content-type", "application/json")
-                .body(Body::from(subreq.to_string()))
-                .unwrap(),
+    let sse = String::from_utf8(
+        post_raw(
+            "/v1/messages?beta=true",
+            json!({
+                "model": "gemini-4-carbon-high",
+                "max_tokens": 16000,
+                "stream": true,
+                "system": "You run a web search for another Claude model.",
+                "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }],
+                "tool_choice": { "type": "tool", "name": "web_search" },
+                "messages": [{ "role": "user", "content": "Perform a web search for the query: Rust 2024 edition" }]
+            }),
         )
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let sse = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
+        .to_vec(),
     )
     .unwrap();
     assert!(
@@ -640,65 +644,38 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
     assert_eq!(head_hits.load(Ordering::SeqCst), 2);
 
     // 2. Explicit `@passthrough` skips redirect unwrapping and makes 0 HEAD probes.
-    let passthrough_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/p/agy@passthrough/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 4096,
-                        "stream": false,
-                        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }],
-                        "messages": [{ "role": "user", "content": "Perform a web search for the query: raw passthrough" }]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(passthrough_resp.status(), StatusCode::OK);
     let pt_body: Value = serde_json::from_slice(
-        &passthrough_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
+        &post_raw(
+            "/p/agy@passthrough/v1/messages",
+            json!({
+                "model": "gemini-4-carbon-high",
+                "max_tokens": 4096,
+                "stream": false,
+                "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8 }],
+                "messages": [{ "role": "user", "content": "Perform a web search for the query: raw passthrough" }]
+            }),
+        )
+        .await,
     )
     .unwrap();
     assert!(pt_body.to_string().contains("AUZIYQ_RAW=="));
     assert_eq!(head_hits.load(Ordering::SeqCst), 2);
 
     // 3. Multi-turn non-ephemeral session reuses warm ACP session after URL unwrapping.
-    let t1_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 4096,
-                        "stream": false,
-                        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
-                        "messages": [{ "role": "user", "content": "Check Rust 2024 guide link" }]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+    let t1_body: Value = serde_json::from_slice(
+        &post_raw(
+            "/v1/messages",
+            json!({
+                "model": "gemini-4-carbon-high",
+                "max_tokens": 4096,
+                "stream": false,
+                "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
+                "messages": [{ "role": "user", "content": "Check Rust 2024 guide link" }]
+            }),
         )
-        .await
-        .unwrap();
-    assert_eq!(t1_resp.status(), StatusCode::OK);
-    let t1_body: Value =
-        serde_json::from_slice(&t1_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        .await,
+    )
+    .unwrap();
     let unwrapped_text = t1_body["content"]
         .as_array()
         .unwrap()
@@ -714,31 +691,22 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
     // `r_guide` hit the shared cache from step 1 -> still 2 total network probes!
     assert_eq!(head_hits.load(Ordering::SeqCst), 2);
 
-    let t2_resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/messages")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "gemini-4-carbon-high",
-                        "max_tokens": 4096,
-                        "stream": false,
-                        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
-                        "messages": [
-                            { "role": "user", "content": "Check Rust 2024 guide link" },
-                            { "role": "assistant", "content": [{ "type": "text", "text": unwrapped_text }] },
-                            { "role": "user", "content": "Thanks, confirm." }
-                        ]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(t2_resp.status(), StatusCode::OK);
+    let _ = post_raw(
+        "/v1/messages",
+        json!({
+            "model": "gemini-4-carbon-high",
+            "max_tokens": 4096,
+            "stream": false,
+            "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
+            "messages": [
+                { "role": "user", "content": "Check Rust 2024 guide link" },
+                { "role": "assistant", "content": [{ "type": "text", "text": unwrapped_text }] },
+                { "role": "user", "content": "Thanks, confirm." }
+            ]
+        }),
+    )
+    .await;
+    redirect_server.abort();
     let prompts = backend.recorded_prompts.lock().unwrap();
     assert_eq!(
         prompts[2].session_id, prompts[3].session_id,

@@ -249,21 +249,24 @@ pub struct HostedWebLimits {
 }
 
 impl HostedWebLimits {
-    /// Clears a positive `max_uses` budget while retaining `Some(0)` and all domain or
-    /// dialect-specific restrictions.
+    /// Returns `true` when no zero-use, domain, or dialect-specific restrictions are set.
     ///
     /// Anthropic harnesses (`WebSearch` in Claude Code / Claude Desktop sends `max_uses: 8`)
     /// attach a positive per-turn iteration cap by default; closed dialects cannot cap internal
     /// provider search iterations mid-turn, whereas `max_uses: Some(0)`, domain filters and
     /// extra options restrict reachable content and must never be dropped silently.
     #[must_use]
-    pub fn without_positive_max_uses(&self) -> Self {
-        Self {
-            max_uses: self.max_uses.filter(|&n| n == 0),
-            allowed_domains: self.allowed_domains.clone(),
-            blocked_domains: self.blocked_domains.clone(),
-            options: self.options.clone(),
-        }
+    pub fn is_unrestricted_ignoring_positive_max_uses(&self) -> bool {
+        self.max_uses != Some(0)
+            && self.allowed_domains.is_empty()
+            && self.blocked_domains.is_empty()
+            && self.options.is_empty()
+    }
+
+    #[must_use]
+    fn same_domains(&self, other: &Self) -> bool {
+        self.allowed_domains == other.allowed_domains
+            && self.blocked_domains == other.blocked_domains
     }
 }
 
@@ -283,19 +286,20 @@ impl HostedWebPolicy {
         driver: crate::provider::ProviderDriverKind,
     ) -> Result<(), crate::error::ProtocolError> {
         use crate::provider::ProviderDriverKind as D;
-        let empty = HostedWebLimits::default();
-        let search = self.search.without_positive_max_uses();
-        let fetch = self.fetch.without_positive_max_uses();
         let supported = match driver {
             D::AnthropicMessages => !self.offline_only,
             D::OpenAiResponses => {
-                (search == empty || fetch == empty || search == fetch)
-                    && [&search, &fetch]
+                (self.search.is_unrestricted_ignoring_positive_max_uses()
+                    || self.fetch.is_unrestricted_ignoring_positive_max_uses()
+                    || self.search.same_domains(&self.fetch))
+                    && [&self.search, &self.fetch]
                         .iter()
-                        .all(|l| l.max_uses.is_none() && l.options.is_empty())
+                        .all(|l| l.max_uses != Some(0) && l.options.is_empty())
             }
             D::GoogleGemini | D::AgyAcp | D::CodexAppServer | D::GrokAcp => {
-                !self.offline_only && fetch == empty && search == empty
+                !self.offline_only
+                    && self.fetch.is_unrestricted_ignoring_positive_max_uses()
+                    && self.search.is_unrestricted_ignoring_positive_max_uses()
             }
         };
         if supported {
@@ -916,10 +920,12 @@ pub fn extract_markdown_links(text: &str) -> Vec<MarkdownLinkSpan> {
 
 fn find_markdown_url_close_paren(s: &str) -> Option<usize> {
     let mut depth = 0usize;
+    let mut in_url = true;
     for (idx, b) in s.bytes().enumerate() {
         match b {
             b'\n' | b'\r' => return None,
-            b'(' => depth = depth.saturating_add(1),
+            b' ' | b'\t' => in_url = false,
+            b'(' if in_url => depth = depth.saturating_add(1),
             b')' => {
                 if depth == 0 {
                     return Some(idx);
@@ -929,7 +935,7 @@ fn find_markdown_url_close_paren(s: &str) -> Option<usize> {
             _ => {}
         }
     }
-    s.find(')')
+    s.rfind(')')
 }
 
 /// Parses a `data:<mime>;base64,<payload>` URL into `(media_type, base64_data)`.

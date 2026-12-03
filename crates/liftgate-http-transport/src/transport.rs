@@ -247,6 +247,7 @@ async fn read_http_response_headers<R: AsyncRead + Unpin>(
             .strip_prefix("HTTP/1.1 ")
             .or_else(|| trimmed.strip_prefix("HTTP/1.0 "))
             .or_else(|| trimmed.strip_prefix("HTTP/2 "))
+            .or_else(|| trimmed.strip_prefix("HTTP/2.0 "))
         else {
             continue;
         };
@@ -720,10 +721,10 @@ async fn pump_http1_sse_body<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-async fn send_tokio_http1_buffered(
+async fn send_tokio_http1_headers(
     parsed: &ParsedHttpUrl,
-    req: HttpRequestSpec,
-) -> Result<HttpJsonResponse, PlatformApiError> {
+    req: &HttpRequestSpec,
+) -> Result<(BufReader<TcpStream>, ParsedResponseHeaders, Instant, u64), PlatformApiError> {
     let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + req.total_timeout;
     let connect_limit = req.connect_timeout.min(req.total_timeout);
@@ -737,7 +738,7 @@ async fn send_tokio_http1_buffered(
             message: format!("connect failed to {}:{}", parsed.host, parsed.port),
             source: Some(e),
         })?;
-    timeout_at(deadline, write_http1_request(&mut stream, parsed, &req))
+    timeout_at(deadline, write_http1_request(&mut stream, parsed, req))
         .await
         .map_err(|_| PlatformApiError::Timeout {
             elapsed_ms: total_timeout_ms,
@@ -748,6 +749,15 @@ async fn send_tokio_http1_buffered(
         .map_err(|_| PlatformApiError::Timeout {
             elapsed_ms: total_timeout_ms,
         })??;
+    Ok((reader, headers, deadline, total_timeout_ms))
+}
+
+async fn send_tokio_http1_buffered(
+    parsed: &ParsedHttpUrl,
+    req: HttpRequestSpec,
+) -> Result<HttpJsonResponse, PlatformApiError> {
+    let (mut reader, headers, deadline, total_timeout_ms) =
+        send_tokio_http1_headers(parsed, &req).await?;
     let body = timeout_at(
         deadline,
         read_http_body_bounded(&mut reader, &headers, 4 * 1024 * 1024),
@@ -767,30 +777,7 @@ async fn send_tokio_http1_head(
     parsed: &ParsedHttpUrl,
     req: HttpRequestSpec,
 ) -> Result<HttpHeadResponse, PlatformApiError> {
-    let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
-    let deadline = Instant::now() + req.total_timeout;
-    let connect_limit = req.connect_timeout.min(req.total_timeout);
-    let connect_fut = TcpStream::connect((parsed.host.as_str(), parsed.port));
-    let mut stream = timeout(connect_limit, connect_fut)
-        .await
-        .map_err(|_| PlatformApiError::Timeout {
-            elapsed_ms: u64::try_from(connect_limit.as_millis()).unwrap_or(u64::MAX),
-        })?
-        .map_err(|e| PlatformApiError::Transport {
-            message: format!("connect failed to {}:{}", parsed.host, parsed.port),
-            source: Some(e),
-        })?;
-    timeout_at(deadline, write_http1_request(&mut stream, parsed, &req))
-        .await
-        .map_err(|_| PlatformApiError::Timeout {
-            elapsed_ms: total_timeout_ms,
-        })??;
-    let mut reader = BufReader::new(stream);
-    let headers = timeout_at(deadline, read_http_response_headers(&mut reader))
-        .await
-        .map_err(|_| PlatformApiError::Timeout {
-            elapsed_ms: total_timeout_ms,
-        })??;
+    let (_reader, headers, _, _) = send_tokio_http1_headers(parsed, &req).await?;
     Ok(HttpHeadResponse {
         status: headers.status,
         location: headers.location,
@@ -847,5 +834,75 @@ mod tests {
             Some("https://doc.rust-lang.org/edition-guide/")
         );
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn send_curl_head_ignores_curlrc_location_and_never_contacts_destination() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dest_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dest");
+        let dest_addr = dest_listener.local_addr().expect("dest addr");
+        let dest_hits = Arc::new(AtomicUsize::new(0));
+        let dest_hits_bg = Arc::clone(&dest_hits);
+        let dest_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = dest_listener.accept().await {
+                dest_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let redirect_server = tokio::spawn(async move {
+            let (mut sock, _) = redirect_listener.accept().await.expect("accept redirect");
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.expect("read");
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{dest_addr}/secret\r\nContent-Length: 0\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            sock.flush().await.expect("flush");
+        });
+
+        let rc_dir = std::env::temp_dir().join(format!("lg-curlrc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&rc_dir).expect("mkdir");
+        for rc_name in [".curlrc", "_curlrc"] {
+            std::fs::write(rc_dir.join(rc_name), "location\n").expect("write curlrc");
+        }
+
+        let res = send_curl_head_with_curl_home(
+            HttpRequestSpec {
+                method: "HEAD",
+                url: format!("http://{redirect_addr}/grounding-api-redirect/tok"),
+                headers: Vec::new(),
+                body: None,
+                proxy: None,
+                force_direct_proxy: true,
+                connect_timeout: Duration::from_secs(2),
+                total_timeout: Duration::from_secs(3),
+            },
+            &rc_dir,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&rc_dir);
+        dest_server.abort();
+
+        let resp = res.expect("curl head must succeed");
+        redirect_server.await.expect("redirect server");
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.location.as_deref(),
+            Some(format!("http://{dest_addr}/secret").as_str())
+        );
+        assert_eq!(
+            dest_hits.load(Ordering::SeqCst),
+            0,
+            "`--disable` must prevent `.curlrc` `location` from following redirects"
+        );
     }
 }
