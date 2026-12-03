@@ -594,7 +594,7 @@ pub(super) fn record_forwarded_mcp_call(
     task_guard: &ActiveTaskGuard,
     state: &mut TurnStreamState,
     is_first_in_prompt_turn: bool,
-    active_tools: &[liftgate_types::canonical::CanonicalToolSpec],
+    req: &NormalizedTurnRequest,
 ) -> (
     PendingMcpCallInfo,
     oneshot::Sender<McpToolCallReply>,
@@ -610,14 +610,14 @@ pub(super) fn record_forwarded_mcp_call(
         wire_arguments,
         patch_repaired,
     } = forwarded;
+    let spec = req.client_tools.iter().find(|t| t.name == client_name);
+    let arguments =
+        apply_claude_edit_default(req.detected_harness, spec.filter(|_| !is_custom), arguments);
     let arg_chars = arguments.chars().count();
     let nonce_suffix = generate_short_nonce();
     let call_id = format!("call_{nonce_suffix}");
 
-    let is_orchestrator = active_tools
-        .iter()
-        .find(|t| t.name == client_name)
-        .is_some_and(is_code_mode_orchestrator_tool);
+    let is_orchestrator = spec.is_some_and(is_code_mode_orchestrator_tool);
     task_guard.begin_tool_call(ToolCallStart {
         call_id: call_id.clone(),
         route: client_tool_route(&wire_mcp_name),

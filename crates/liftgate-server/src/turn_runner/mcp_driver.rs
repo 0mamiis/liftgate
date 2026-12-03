@@ -145,13 +145,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                 (candidate_first_deadline < step_deadline).then_some(candidate_first_deadline);
             let mut banner_filter = AcpBannerFilter::new();
             let mut filter_out = String::new();
-            let mut state = TurnStreamState::new(usage.latest_context_used)
-                .attach_grounding_rewriter(
-                    &step.task_guard,
-                    step.web_cfg.enable_native_web_search,
-                    &step.optimization,
-                    step_deadline,
-                );
+            let mut state = TurnStreamState::for_request(
+                usage.latest_context_used,
+                &step.req,
+                protocol,
+                &step.task_guard,
+                &step.optimization,
+                step_deadline,
+            );
             state.peak_context_used = peak_context_used;
             state.saw_web_search = cascade_saw_web_search;
 
@@ -820,7 +821,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         &step.task_guard,
                         &mut state,
                         is_first_in_prompt,
-                        &step.req.client_tools,
+                        &step.req,
                     );
                     step_tool_arg_chars = step_tool_arg_chars.saturating_add(arg_chars);
                     parked_replies.push((info.nonce_suffix.clone(), reply_tx));
@@ -1078,11 +1079,11 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                         }
                         maybe_upd = acp_rx.recv(), if !acp_closed => {
                             match maybe_upd {
-                                Some(SessionUpdatePayload::UsageUpdate { used, .. }) => {
-                                    if used > 0 {
-                                        peak_context_used = peak_context_used.max(used);
-                                        usage.latest_context_used = used;
-                                    }
+                                Some(SessionUpdatePayload::UsageUpdate { used, size })
+                                    if is_context_window_sample(used, size) =>
+                                {
+                                    peak_context_used = peak_context_used.max(used);
+                                    usage.latest_context_used = used;
                                 }
                                 Some(_) => {}
                                 None => {

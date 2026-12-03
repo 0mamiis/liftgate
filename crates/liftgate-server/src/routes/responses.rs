@@ -267,10 +267,8 @@ pub(super) async fn handle_create_response<B: AcpBackend>(
         },
     );
     let render_opts = OpenAiRenderOptions {
-        emit_web_search_items: normalized.enable_native_web_search
-            && !normalized.gateway_web_search_injected,
-        emit_web_fetch_items: normalized.enable_native_web_fetch
-            && !normalized.gateway_web_fetch_injected,
+        emit_web_search_items: normalized.caller_web_search(),
+        emit_web_fetch_items: normalized.caller_web_fetch(),
         emit_tool_search_items: tools.iter().any(|t| t.tool_type == "tool_search"),
         include_encrypted_reasoning: normalized.include_encrypted_reasoning,
         query_hint: extract_search_query_hint(&normalized.messages),

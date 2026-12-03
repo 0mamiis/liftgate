@@ -415,6 +415,35 @@ fn compaction_summarization_turn_matches_warm_dialogue_hash_for_codex_and_claude
 
 mod bounded_prompts;
 
+#[test]
+fn a_default_annotation_on_a_client_tool_cannot_alias_different_histories() {
+    use crate::anthropic::normalize_anthropic_request;
+    use serde_json::{Value, json};
+
+    let model = ModelId::try_new("gemini-4-neon-xhigh").unwrap();
+    let prefix = |input: Value| {
+        let req = serde_json::from_value(json!({
+            "model":"gemini-4-neon-xhigh","max_tokens":512,
+            "tools":[{"name":"lookup","input_schema":{"type":"object",
+                "properties":{"limit":{"type":"integer","default":1}}}}],
+            "messages":[{"role":"user","content":"look up the record"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":input}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"record"}]}]
+        })).unwrap();
+        let turn = normalize_anthropic_request(req).unwrap();
+        compute_routing_plan(
+            None,
+            &turn.client_tools,
+            WebToolBridgeConfig::default(),
+            &model,
+            &turn.messages,
+        )
+        .prefix_lookup
+        .expect("replayed assistant prefix")
+    };
+    assert_ne!(prefix(json!({})), prefix(json!({"limit":1})));
+}
+
 mod tool_contracts;
 
 mod history;

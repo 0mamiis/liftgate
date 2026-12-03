@@ -154,10 +154,8 @@ pub(super) async fn handle_anthropic_messages<B: AcpBackend>(
         normalized.clear_injected_web_tools();
     }
     let render_opts = AnthropicRenderOptions {
-        emit_web_search: normalized.enable_native_web_search
-            && !normalized.gateway_web_search_injected,
-        emit_web_fetch: normalized.enable_native_web_fetch
-            && !normalized.gateway_web_fetch_injected,
+        emit_web_search: normalized.caller_web_search(),
+        emit_web_fetch: normalized.caller_web_fetch(),
         query_hint: extract_search_query_hint(&normalized.messages),
     };
     let msg_id = format!("msg_{}", generate_short_nonce());

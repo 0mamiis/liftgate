@@ -12,14 +12,16 @@ async fn idle_commentary_waits_for_the_rest_of_a_streamed_url() {
         &[],
     );
     let input = serde_json::from_value(
-        serde_json::json!({"input": "Look this up", "tools": [{"type":"web_search"}]}),
+        serde_json::json!({"input": "Look this up", "stream": true, "tools": [{"type":"web_search"}]}),
     )
     .unwrap();
     let mut req = liftgate_types::openai::normalize_responses_request(&input).unwrap();
     req.interactive_codex_ui = true;
-    let mut state = TurnStreamState::new(0).attach_grounding_rewriter(
+    let mut state = TurnStreamState::for_request(
+        0,
+        &req,
+        TaskProtocol::OpenaiResponses,
         &task,
-        true,
         &OptimizationPolicy::optimized(),
         Instant::now() + Duration::from_secs(10),
     );
@@ -40,6 +42,36 @@ async fn idle_commentary_waits_for_the_rest_of_a_streamed_url() {
         matches!(rx.try_recv(), Ok(TurnEvent::TextDelta(text)) if text == "https://example.org.")
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn text_only_replay_can_join_commentary_with_its_original_whitespace() {
+    let mut state = TurnStreamState::new(0);
+    for text in ["First. ", "\n", "\n Second."] {
+        state.push_visible_text(text, false);
+        state.flush_text_part();
+    }
+    let split = CanonicalMessage {
+        role: CanonicalRole::Assistant,
+        parts: state.assistant_parts,
+    };
+    let merged = CanonicalMessage {
+        role: CanonicalRole::Assistant,
+        parts: vec![CanonicalPart::Text("First. \n\n Second.".into())],
+    };
+    let model = ModelId::try_new("gemini").unwrap();
+    let web = WebToolBridgeConfig::default();
+    assert_eq!(
+        compute_merged_text_alt_hash(None, &[], web, &model, &[], &split),
+        Some(hash_conversation_with_reply(
+            None,
+            &[],
+            web,
+            &model,
+            &[],
+            &merged
+        ))
+    );
 }
 
 #[test]
@@ -194,6 +226,41 @@ fn banner_filter_detects_post_tool_midline_banners_and_preserves_tool_and_prose_
     );
     assert!(f5.take_transient_retry());
     assert_eq!(f5.take_signal(), None);
+}
+
+#[test]
+fn claude_edit_default_preserves_explicit_arguments_and_other_tool_contracts() {
+    use liftgate_types::harness_prompt::DetectedHarness::ClaudeCode;
+    let args = r#"{"file_path":"f","old_string":"A","new_string":"B"}"#;
+    let explicit = r#"{"file_path":"f","old_string":"A","new_string":"B","replace_all":true}"#;
+    let mut schema = serde_json::json!({
+        "type":"object", "required":["file_path","old_string","new_string"],
+        "properties":{"replace_all":{"type":"boolean","default":false}}
+    });
+    let edit = |schema: &serde_json::Value| CanonicalToolSpec {
+        name: "Edit".into(),
+        description: None,
+        kind: CanonicalToolKind::Function {
+            parameters_json: schema.to_string(),
+        },
+    };
+    let optional = edit(&schema);
+    assert_eq!(
+        apply_claude_edit_default(Some(ClaudeCode), Some(&optional), explicit.into()),
+        explicit
+    );
+    assert_eq!(
+        apply_claude_edit_default(None, Some(&optional), args.into()),
+        args
+    );
+    schema["required"]
+        .as_array_mut()
+        .unwrap()
+        .push("replace_all".into());
+    assert_eq!(
+        apply_claude_edit_default(Some(ClaudeCode), Some(&edit(&schema)), args.into()),
+        args
+    );
 }
 
 #[test]
@@ -488,4 +555,25 @@ fn sanitize_apply_patch_error_compacts_the_client_hunk_without_reading_gateway_f
     assert!(sanitized.contains("340 expected line(s) omitted"));
     assert!(sanitized.contains("sample.rs, unused.rs"));
     assert!(sanitized.len() < 1_000);
+}
+
+#[test]
+fn observe_usage_update_ignores_out_of_window_spike() {
+    let mut state = TurnStreamState::new(100_000);
+    state.observe_usage_update(3_669_237, 1_048_576);
+    assert_eq!(state.peak_context_used, 100_000);
+    assert!(!state.tainted_session);
+
+    state.observe_usage_update(231_102, 1_048_576);
+    assert_eq!(state.peak_context_used, 231_102);
+    assert!(!state.tainted_session);
+
+    // Slight pre-compaction overrun (e.g. ~105% of advertised window) is still tracked.
+    state.observe_usage_update(1_100_000, 1_048_576);
+    assert_eq!(state.peak_context_used, 1_100_000);
+    assert!(!state.tainted_session);
+
+    // Genuine compaction drop (>50% drop from peak) still sets tainted_session.
+    state.observe_usage_update(180_000, 1_048_576);
+    assert!(state.tainted_session);
 }

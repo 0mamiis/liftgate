@@ -20,7 +20,9 @@ const COMMENTARY_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(450);
 /// after a commentary message completes, which covers a slowly generated tool call. Anyone
 /// else would see a plain answer split or mislabeled (#41), so they wait for a real boundary.
 pub(super) fn allows_idle_commentary(req: &NormalizedTurnRequest) -> bool {
-    req.interactive_codex_ui && (!req.client_tools.is_empty() || req.enable_native_web_search)
+    req.stream
+        && req.interactive_codex_ui
+        && (!req.client_tools.is_empty() || req.enable_native_web_search)
 }
 
 pub(super) async fn sleep_until_opt(deadline: Option<Instant>) {
@@ -76,27 +78,19 @@ pub(super) fn compute_merged_text_alt_hash(
     model: &ModelId,
     prior_messages: &[CanonicalMessage],
     assistant_msg: &CanonicalMessage,
-    raw_merged_text: &str,
 ) -> Option<ConversationHash> {
-    let text_part_count = assistant_msg
-        .parts
-        .iter()
-        .filter(|p| matches!(p, CanonicalPart::Text(t) if !t.trim().is_empty()))
-        .count();
-    let has_only_text_parts = assistant_msg
-        .parts
-        .iter()
-        .all(|p| matches!(p, CanonicalPart::Text(_)));
-    if text_part_count < 2 || !has_only_text_parts {
-        return None;
-    }
-    let merged_trimmed = raw_merged_text.trim();
-    if merged_trimmed.is_empty() {
+    // Some callers join the message items of a text-only reply when replaying it.
+    let parts = &assistant_msg.parts;
+    let text = parts.iter().filter_map(|part| match part {
+        CanonicalPart::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    if parts.len() < 2 || text.clone().count() != parts.len() {
         return None;
     }
     let alt_msg = CanonicalMessage {
         role: CanonicalRole::Assistant,
-        parts: vec![CanonicalPart::Text(merged_trimmed.to_owned())],
+        parts: vec![CanonicalPart::Text(text.collect())],
     };
     Some(hash_conversation_with_reply(
         system,
@@ -108,6 +102,13 @@ pub(super) fn compute_merged_text_alt_hash(
     ))
 }
 
+#[derive(Default)]
+pub(super) struct ActiveWebFetch {
+    pub(super) url: String,
+    pub(super) pattern: Option<String>,
+    pub(super) emitted_start: bool,
+}
+
 pub(super) struct StreamingClientToolState {
     pub(super) name: String,
     pub(super) call_id: String,
@@ -116,16 +117,20 @@ pub(super) struct StreamingClientToolState {
 }
 
 /// Mutable per-turn stream accumulator shared across `forward_acp_update` and multi-step `web_fetch`.
+#[derive(Default)]
 pub(super) struct TurnStreamState {
+    split_commentary: bool,
+    split_web_search: bool,
+    pending_search_text: bool,
+    pub(super) split_web_fetch: bool,
     pub(super) parsed_buf: Vec<ParsedStreamItem>,
     pub(super) assistant_parts: Vec<CanonicalPart>,
     pub(super) text_accumulator: String,
-    pub(super) raw_merged_text: String,
     pub(super) post_tool_spill_buf: String,
     pub(super) active_searches: HashMap<String, Option<String>>,
     pub(super) seen_search_ids: HashSet<String>,
     pub(super) saw_web_search: bool,
-    pub(super) active_fetches: HashMap<String, (String, Option<String>)>,
+    pub(super) active_fetches: HashMap<String, ActiveWebFetch>,
     pub(super) seen_fetch_ids: HashSet<String>,
     pub(super) seen_client_tools: HashSet<(String, String)>,
     pub(super) active_streaming_tool: Option<StreamingClientToolState>,
@@ -142,43 +147,40 @@ pub(super) struct TurnStreamState {
     pub(super) grounding_rewriter: Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
 }
 
+/// ACP may report cumulative tokens across model steps. Allow a modest overrun of a
+/// known window, and keep positive samples from older workers that omit its size.
+pub(super) fn is_context_window_sample(used: u64, window: u64) -> bool {
+    used != 0 && (window == 0 || used <= window.saturating_add(window / 4))
+}
+
 impl TurnStreamState {
     pub(super) fn new(initial_context_used: u64) -> Self {
         Self {
-            parsed_buf: Vec::new(),
-            assistant_parts: Vec::new(),
-            text_accumulator: String::new(),
-            raw_merged_text: String::new(),
-            post_tool_spill_buf: String::new(),
-            active_searches: HashMap::new(),
-            seen_search_ids: HashSet::new(),
-            saw_web_search: false,
-            active_fetches: HashMap::new(),
-            seen_fetch_ids: HashSet::new(),
-            seen_client_tools: HashSet::new(),
-            active_streaming_tool: None,
-            commentary_idle_deadline: None,
-            truncated_tool_abort: None,
-            emitted_client_tool: false,
-            halted_post_tool_runaway: false,
-            tainted_session: false,
             peak_context_used: initial_context_used,
-            turn_peak_context_used: 0,
             latest_context_used: initial_context_used,
-            step_thought_chars: 0,
-            step_text_chars: 0,
-            grounding_rewriter: None,
+            ..Self::default()
         }
     }
 
-    pub(super) fn attach_grounding_rewriter(
-        mut self,
+    pub(super) fn for_request(
+        initial_context_used: u64,
+        req: &NormalizedTurnRequest,
+        protocol: TaskProtocol,
         task_guard: &ActiveTaskGuard,
-        enable_native_web_search: bool,
         optimization: &OptimizationPolicy,
         deadline: Instant,
     ) -> Self {
-        if enable_native_web_search
+        // Match the text blocks the caller will echo. A Responses stream exposes
+        // substeps as commentary. Messages only splits at rendered tool blocks,
+        // and its non-streaming collector groups searches before the answer.
+        let anthropic = protocol == TaskProtocol::AnthropicMessages;
+        let mut state = Self {
+            split_commentary: protocol == TaskProtocol::OpenaiResponses && req.stream,
+            split_web_search: anthropic && req.stream && req.caller_web_search(),
+            split_web_fetch: anthropic && req.caller_web_fetch(),
+            ..Self::new(initial_context_used)
+        };
+        if req.enable_native_web_search
             && !matches!(
                 optimization.mode(),
                 liftgate_types::provider::OptimizationMode::Passthrough
@@ -187,13 +189,13 @@ impl TurnStreamState {
             let pid = task_guard.provider_id();
             let reg = task_guard.hub().provider_registry();
             let (proxy, force_direct) = reg.proxy_config_for(&pid);
-            self.grounding_rewriter = Some(reg.grounding_redirects().rewriter(
+            state.grounding_rewriter = Some(reg.grounding_redirects().rewriter(
                 proxy,
                 force_direct,
                 deadline,
             ));
         }
-        self
+        state
     }
 
     pub(super) async fn finish_grounding_tail(&mut self, cancel: &CancellationToken) -> String {
@@ -219,7 +221,7 @@ impl TurnStreamState {
     }
 
     pub(super) fn observe_usage_update(&mut self, used: u64, size: u64) {
-        if used == 0 {
+        if !is_context_window_sample(used, size) {
             return;
         }
         if self.peak_context_used >= 64_000 && used.saturating_mul(2) < self.peak_context_used {
@@ -236,25 +238,38 @@ impl TurnStreamState {
         self.latest_context_used = used;
     }
 
+    pub(super) fn start_web_search(&mut self, call_id: &str) {
+        self.saw_web_search = true;
+        // Messages buffers text for all outstanding searches into one result block.
+        if self.split_web_search
+            && !self.pending_search_text
+            && (call_id.is_empty() || !self.seen_search_ids.contains(call_id))
+        {
+            self.flush_text_part();
+            self.pending_search_text = true;
+        }
+    }
+
     pub(super) fn flush_text_part(&mut self) {
+        self.pending_search_text = false;
         let _ = self.flush_commentary_part();
     }
 
     fn flush_commentary_part(&mut self) -> bool {
         self.commentary_idle_deadline = None;
-        let trimmed = self.text_accumulator.trim();
-        let had_text = !trimmed.is_empty();
-        if had_text {
-            self.assistant_parts
-                .push(CanonicalPart::Text(trimmed.to_owned()));
+        if self.text_accumulator.trim().is_empty() {
+            return false;
         }
-        self.text_accumulator.clear();
-        had_text
+        // Hashing trims each part. Keep the raw whitespace for clients that join them.
+        self.assistant_parts
+            .push(CanonicalPart::Text(std::mem::take(
+                &mut self.text_accumulator,
+            )));
+        true
     }
 
     pub(super) fn push_visible_text(&mut self, chunk: &str, allow_idle_flush: bool) {
         self.text_accumulator.push_str(chunk);
-        self.raw_merged_text.push_str(chunk);
         if allow_idle_flush
             && !self.emitted_client_tool
             && self.active_streaming_tool.is_none()
@@ -293,7 +308,7 @@ pub(super) async fn emit_commentary_boundary_if_needed(
     if !send_recorded_text(task_guard, state, events_tx, tail, false, cancel).await {
         return false;
     }
-    if state.flush_commentary_part() {
+    if state.split_commentary && state.flush_commentary_part() {
         return send_cancel_safe(events_tx, TurnEvent::CommentaryBoundary, cancel).await;
     }
     true

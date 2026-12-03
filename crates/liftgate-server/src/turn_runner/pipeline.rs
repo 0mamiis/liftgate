@@ -6,6 +6,7 @@ use super::*;
 )]
 pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     backend: Arc<B>,
+    protocol: TaskProtocol,
     initial_lease: SessionLeaseGuard<B>,
     mut session_reused: bool,
     vision_offload_enabled: bool,
@@ -90,9 +91,11 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
     let mut outbound_prompt_bytes = estimate_acp_blocks_bytes(&current_prompt_blocks);
     let mut initial_acp_blocks: Arc<[AcpPromptBlock]> = Arc::from(current_prompt_blocks);
 
-    let mut state = TurnStreamState::new(initial_context_used).attach_grounding_rewriter(
+    let mut state = TurnStreamState::for_request(
+        initial_context_used,
+        &req,
+        protocol,
         &task_guard,
-        web_cfg.enable_native_web_search,
         &optimization,
         deadline,
     );
@@ -527,9 +530,11 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                         route_meta = route;
                         outbound_prompt_bytes = estimate_acp_blocks_bytes(&blocks);
                         initial_acp_blocks = blocks.into();
-                        state = TurnStreamState::new(0).attach_grounding_rewriter(
+                        state = TurnStreamState::for_request(
+                            0,
+                            &req,
+                            protocol,
                             &task_guard,
-                            web_cfg.enable_native_web_search,
                             &optimization,
                             deadline,
                         );
@@ -826,7 +831,6 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                 final_lease.model_id(),
                 &full_messages,
                 &assistant_msg,
-                &state.raw_merged_text,
             );
             let dialogue_hash =
                 hash_dialogue_with_reply(final_lease.model_id(), &full_messages, &assistant_msg);

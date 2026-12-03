@@ -352,6 +352,18 @@ impl NormalizedTurnRequest {
         }
     }
 
+    /// Whether the caller requested web search results on the wire.
+    #[must_use]
+    pub const fn caller_web_search(&self) -> bool {
+        self.enable_native_web_search && !self.gateway_web_search_injected
+    }
+
+    /// Whether the caller requested web fetch results on the wire.
+    #[must_use]
+    pub const fn caller_web_fetch(&self) -> bool {
+        self.enable_native_web_fetch && !self.gateway_web_fetch_injected
+    }
+
     /// Clears web search / fetch flags that were injected by the gateway rather than requested
     /// by the caller (used when `OptimizationMode::Passthrough` is active).
     pub fn clear_injected_web_tools(&mut self) {
@@ -377,8 +389,8 @@ impl NormalizedTurnRequest {
                     Some(&sys),
                     &self.messages,
                     &self.client_tools,
-                    self.enable_native_web_search && !self.gateway_web_search_injected,
-                    self.enable_native_web_fetch && !self.gateway_web_fetch_injected,
+                    self.caller_web_search(),
+                    self.caller_web_fetch(),
                 )
                 .is_some();
             let is_compaction = crate::session_key::is_compaction_instructions_prompt(&sys)

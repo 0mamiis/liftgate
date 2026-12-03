@@ -389,8 +389,8 @@ pub(super) fn execute_stateful_dialect_turn(
 
     let mcp_server_for_worker = cfg.mcp_server.clone();
     let enable_native_web_search = effective_native_web_search;
-    let client_emits_web_search = req.enable_native_web_search && !req.gateway_web_search_injected;
-    let client_emits_web_fetch = req.enable_native_web_fetch && !req.gateway_web_fetch_injected;
+    let client_emits_web_search = req.caller_web_search();
+    let client_emits_web_fetch = req.caller_web_fetch();
     let is_grok_native = is_grok_cli_program(&spawn_cfg.program);
 
     let cap = cfg.limits.channel_capacity().get();

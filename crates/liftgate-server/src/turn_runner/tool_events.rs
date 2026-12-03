@@ -168,6 +168,10 @@ async fn emit_parsed_items_inner(
                 // Valid parallel tool call arrived before any runaway marker -> clear bridge spill
                 state.post_tool_spill_buf.clear();
 
+                let matched_spec = req.client_tools.iter().find(|t| t.name == name);
+                let wire_arguments = arguments.clone();
+                let arguments =
+                    apply_claude_edit_default(req.detected_harness, matched_spec, arguments);
                 let canonical_args = canonicalize_tool_args(&arguments);
                 if !state
                     .seen_client_tools
@@ -186,7 +190,6 @@ async fn emit_parsed_items_inner(
                 state.flush_text_part();
                 state.emitted_client_tool = true;
 
-                let matched_spec = req.client_tools.iter().find(|t| t.name == name);
                 let (call_id, is_custom) = if let Some(active) =
                     active_stream.filter(|a| a.emitted_start && a.name == name)
                 {
@@ -199,7 +202,6 @@ async fn emit_parsed_items_inner(
                     };
                     (format!("call_{}", generate_short_nonce()), is_custom)
                 };
-                let wire_arguments = arguments.clone();
                 let arguments = normalize_emitted_tool_arguments(
                     arguments,
                     is_custom,
@@ -324,6 +326,55 @@ pub(super) fn normalize_emitted_tool_arguments(
     let mut map = serde_json::Map::with_capacity(1);
     map.insert(fallback_key, serde_json::Value::String(arguments));
     serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Claude Code applies this default before saving an Edit to its transcript. Emit and
+/// retain the same arguments so the replay still matches after the tool catalog changes.
+pub(super) fn apply_claude_edit_default(
+    harness: Option<liftgate_types::harness_prompt::DetectedHarness>,
+    spec: Option<&CanonicalToolSpec>,
+    arguments: String,
+) -> String {
+    use serde_json::Value;
+
+    let Some(CanonicalToolSpec {
+        name,
+        kind: CanonicalToolKind::Function { parameters_json },
+        ..
+    }) = spec
+    else {
+        return arguments;
+    };
+    if name != "Edit"
+        || harness != Some(liftgate_types::harness_prompt::DetectedHarness::ClaudeCode)
+    {
+        return arguments;
+    }
+    let Ok(schema) = serde_json::from_str::<Value>(parameters_json) else {
+        return arguments;
+    };
+    let Some(required) = schema["required"].as_array() else {
+        return arguments;
+    };
+    let replace_all = &schema["properties"]["replace_all"];
+    let has_edit_inputs = ["file_path", "old_string", "new_string"]
+        .iter()
+        .all(|field| required.iter().any(|value| value == field));
+    if !has_edit_inputs
+        || required.iter().any(|value| value == "replace_all")
+        || replace_all["type"] != "boolean"
+        || replace_all["default"] != false
+    {
+        return arguments;
+    }
+    let Ok(mut input) = serde_json::from_str::<serde_json::Map<String, Value>>(&arguments) else {
+        return arguments;
+    };
+    if input.contains_key("replace_all") {
+        return arguments;
+    }
+    input.insert("replace_all".to_owned(), Value::Bool(false));
+    Value::Object(input).to_string()
 }
 
 fn coerce_stringified_container_fields(

@@ -875,6 +875,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
     } else {
         tokio::spawn(run_turn_pipeline(
             backend,
+            protocol,
             lease,
             session_reused,
             vision_offload_enabled,

@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-04
+
+### Fixed
+
+- Keep Claude tool-result continuations on the same Antigravity session when Claude Code fills in the built-in Edit tool’s optional `replace_all: false` or replays commentary across a gateway-local tool call as one text block (#58).
+- Ignore cumulative ACP usage samples far above the advertised context window, including while waiting for a client tool result. Valid context drops still trigger compaction handling.
+
 ## [0.3.15] - 2026-12-04
 
 ### Fixed
