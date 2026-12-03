@@ -190,6 +190,7 @@ impl ProviderProbeError {
                 PlatformApiError::NotFound { .. } => "not_found",
                 PlatformApiError::InvalidUrl { .. } => "invalid_endpoint",
                 PlatformApiError::InvalidRequest { .. } => "invalid_request",
+                PlatformApiError::ContextLengthExceeded { .. } => "context_length_exceeded",
                 PlatformApiError::UpstreamServer { .. } => "upstream_error",
                 PlatformApiError::Transport { .. } => "unreachable",
                 PlatformApiError::Protocol { .. } => "protocol_error",

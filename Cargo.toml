@@ -32,7 +32,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.14"
+version = "0.3.15"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -91,6 +91,7 @@ tokio-util = { version = "0.7.20", default-features = false }
 tower = { version = "0.5.3", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+url = { version = "2.5.9", default-features = false }
 uuid = { version = "1.29.2", default-features = false, features = ["v4", "fast-rng", "std"] }
 windows-sys = { version = "0.61.2", default-features = false }
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2"] }

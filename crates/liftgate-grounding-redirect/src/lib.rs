@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -217,14 +217,9 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
                 return Cow::Borrowed("");
             }
             let next_prev = ready.as_bytes().last().copied();
-            let out = match self
+            let out = self
                 .rewrite_ready_segment(ready, self.prev_byte, cancel)
-                .await
-            {
-                Cow::Borrowed(_) if tail.is_empty() => Cow::Borrowed(chunk),
-                Cow::Borrowed(s) => Cow::Owned(s.to_owned()),
-                Cow::Owned(rewritten) => Cow::Owned(rewritten),
-            };
+                .await;
             self.prev_byte = next_prev;
             return out;
         }
@@ -246,19 +241,36 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
         Cow::Owned(rewritten)
     }
 
-    /// Flushes and resolves any buffered trailing candidate at a tool or end-of-turn boundary.
-    pub async fn finish(&mut self, cancel: &CancellationToken) -> String {
-        if self.tail_buf.is_empty() {
-            return String::new();
+    /// Processes an owned delta, reusing its allocation when the visible output is a prefix.
+    pub async fn push_owned_chunk(
+        &mut self,
+        mut chunk: String,
+        cancel: &CancellationToken,
+    ) -> String {
+        match self.push_chunk(&chunk, cancel).await {
+            Cow::Owned(rewritten) => rewritten,
+            Cow::Borrowed(prefix) => {
+                let len = prefix.len();
+                chunk.truncate(len);
+                chunk
+            }
         }
+    }
+
+    /// Ends one text block. Later blocks share its probe budget and cache but start with a fresh URL boundary.
+    pub async fn finish(&mut self, cancel: &CancellationToken) -> String {
+        let prev_byte = self.prev_byte.take();
         let remaining = std::mem::take(&mut self.tail_buf);
-        let next_prev = remaining.as_bytes().last().copied();
-        let out = self
-            .rewrite_ready_segment(&remaining, self.prev_byte, cancel)
+        if remaining.is_empty() {
+            return remaining;
+        }
+        match self
+            .rewrite_ready_segment(&remaining, prev_byte, cancel)
             .await
-            .into_owned();
-        self.prev_byte = next_prev;
-        out
+        {
+            Cow::Borrowed(_) => remaining,
+            Cow::Owned(rewritten) => rewritten,
+        }
     }
 
     async fn rewrite_ready_segment<'a>(
@@ -278,14 +290,9 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
             let Some(url) = ready.get(start..end) else {
                 continue;
             };
-            if self.turn_outcomes.contains_key(url) {
-                continue;
-            }
-            if let Some(cached) = self.resolver.lookup_cached(url) {
-                self.turn_outcomes.insert(Arc::from(url), Some(cached));
-                continue;
-            }
             if self.probes_used.saturating_add(to_probe.len()) < MAX_RESOLVES_PER_TURN
+                && !self.turn_outcomes.contains_key(url)
+                && self.resolver.lookup_cached(url).is_none()
                 && !to_probe.iter().any(|queued| queued.as_ref() == url)
             {
                 to_probe.push(Arc::from(url));
@@ -304,36 +311,32 @@ impl<T: HttpSseTransport + Clone> StreamingGroundingRewriter<T> {
             }
         }
 
-        let any_changed = spans.iter().any(|&(start, end)| {
-            ready
-                .get(start..end)
-                .and_then(|url| self.turn_outcomes.get(url))
-                .and_then(Option::as_ref)
-                .is_some()
-        });
-        if !any_changed {
-            return Cow::Borrowed(ready);
-        }
-
-        let mut out = String::with_capacity(ready.len());
-        let mut cursor = 0usize;
+        // Only this turn's probes enter turn_outcomes. Shared-cache hits need no new per-turn entry.
+        let mut rewritten = None;
+        let mut cursor = 0;
         for (start, end) in spans {
-            if let Some(before) = ready.get(cursor..start) {
+            let Some(url) = ready.get(start..end) else {
+                continue;
+            };
+            let target = match self.turn_outcomes.get(url) {
+                Some(outcome) => outcome.clone(),
+                None => self.resolver.lookup_cached(url),
+            };
+            if let Some(target) = target
+                && let Some(before) = ready.get(cursor..start)
+            {
+                let out = rewritten.get_or_insert_with(|| String::with_capacity(ready.len()));
                 out.push_str(before);
+                out.push_str(&target);
+                cursor = end;
             }
-            if let Some(url) = ready.get(start..end) {
-                if let Some(Some(resolved)) = self.turn_outcomes.get(url) {
-                    out.push_str(resolved);
-                } else {
-                    out.push_str(url);
-                }
-            }
-            cursor = end;
         }
-        if let Some(rest) = ready.get(cursor..) {
-            out.push_str(rest);
+        if let Some(mut out) = rewritten {
+            out.push_str(ready.get(cursor..).unwrap_or_default());
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(ready)
         }
-        Cow::Owned(out)
     }
 
     async fn probe_batch(
@@ -523,96 +526,36 @@ fn sanitize_resolved_location(raw: &str, disallowed_prefix: &str) -> Option<Stri
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let (scheme, after_scheme) = if let Some(rest) = strip_ascii_case_prefix(trimmed, "https://") {
-        ("https://", rest)
-    } else {
-        ("http://", strip_ascii_case_prefix(trimmed, "http://")?)
+    // Parse with the same URL semantics used by downstream web clients.
+    let (scheme, _) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let target = url::Url::parse(trimmed).ok()?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return None;
+    }
+    let public = match target.host()? {
+        url::Host::Ipv4(ip) => is_public_ipv4(ip),
+        url::Host::Ipv6(ip) => is_public_ipv6(ip),
+        url::Host::Domain(host) => {
+            let name = host.trim_end_matches('.');
+            name.contains('.')
+                && ![".localhost", ".local", ".internal"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
     };
-
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = after_scheme.get(..authority_end)?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = extract_host(authority)?;
-    if !is_public_target_host(host) {
-        return None;
-    }
-
-    let mut normalized = String::with_capacity(trimmed.len().saturating_add(8));
-    normalized.push_str(scheme);
-    for ch in after_scheme.chars() {
-        match ch {
-            ' ' => normalized.push_str("%20"),
-            '(' => normalized.push_str("%28"),
-            ')' => normalized.push_str("%29"),
-            '<' => normalized.push_str("%3C"),
-            '>' => normalized.push_str("%3E"),
-            c => normalized.push(c),
-        }
-        if normalized.len() > MAX_RESOLVED_URL_BYTES {
-            return None;
-        }
-    }
-    if normalized.starts_with(VERTEX_GROUNDING_REDIRECT_PREFIX)
-        || (!disallowed_prefix.is_empty() && normalized.starts_with(disallowed_prefix))
+    if !public
+        || target
+            .as_str()
+            .starts_with(VERTEX_GROUNDING_REDIRECT_PREFIX)
+        || (!disallowed_prefix.is_empty() && target.as_str().starts_with(disallowed_prefix))
     {
         return None;
     }
-    Some(normalized)
-}
-
-fn strip_ascii_case_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.get(..prefix.len())?;
-    if head.eq_ignore_ascii_case(prefix) {
-        s.get(prefix.len()..)
-    } else {
-        None
-    }
-}
-
-fn extract_host(authority: &str) -> Option<&str> {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let (ipv6, after) = bracketed.split_once(']')?;
-        if !after.is_empty() && !after.starts_with(':') {
-            return None;
-        }
-        (!ipv6.is_empty()).then_some(ipv6)
-    } else {
-        let host = match authority.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-            Some(_) => return None,
-            None => authority,
-        };
-        (!host.is_empty()).then_some(host)
-    }
-}
-
-fn is_public_target_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-    {
-        return false;
-    }
-    if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_public_ipv4(v4),
-            IpAddr::V6(v6) => is_public_ipv6(v6),
-        };
-    }
-    // Reject single-label hosts and non-standard numeric/hex/octal IPv4 encodings (`2130706433`,
-    // `0x7f000001`, `127.1`, `0177.0.0.1`) that `IpAddr::from_str` rejects as domain names.
-    lower.contains('.')
-        && lower
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+    let markdown_url = target.as_str().replace('(', "%28").replace(')', "%29");
+    (markdown_url.len() <= MAX_RESOLVED_URL_BYTES).then_some(markdown_url)
 }
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {

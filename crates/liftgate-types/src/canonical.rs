@@ -248,28 +248,6 @@ pub struct HostedWebLimits {
     pub options: serde_json::Map<String, serde_json::Value>,
 }
 
-impl HostedWebLimits {
-    /// Returns `true` when no zero-use, domain, or dialect-specific restrictions are set.
-    ///
-    /// Anthropic harnesses (`WebSearch` in Claude Code / Claude Desktop sends `max_uses: 8`)
-    /// attach a positive per-turn iteration cap by default; closed dialects cannot cap internal
-    /// provider search iterations mid-turn, whereas `max_uses: Some(0)`, domain filters and
-    /// extra options restrict reachable content and must never be dropped silently.
-    #[must_use]
-    pub fn is_unrestricted_ignoring_positive_max_uses(&self) -> bool {
-        self.max_uses != Some(0)
-            && self.allowed_domains.is_empty()
-            && self.blocked_domains.is_empty()
-            && self.options.is_empty()
-    }
-
-    #[must_use]
-    fn same_domains(&self, other: &Self) -> bool {
-        self.allowed_domains == other.allowed_domains
-            && self.blocked_domains == other.blocked_domains
-    }
-}
-
 #[derive(Clone, Default, Debug)]
 pub struct HostedWebPolicy {
     pub search: HostedWebLimits,
@@ -286,20 +264,17 @@ impl HostedWebPolicy {
         driver: crate::provider::ProviderDriverKind,
     ) -> Result<(), crate::error::ProtocolError> {
         use crate::provider::ProviderDriverKind as D;
+        let empty = HostedWebLimits::default();
         let supported = match driver {
             D::AnthropicMessages => !self.offline_only,
             D::OpenAiResponses => {
-                (self.search.is_unrestricted_ignoring_positive_max_uses()
-                    || self.fetch.is_unrestricted_ignoring_positive_max_uses()
-                    || self.search.same_domains(&self.fetch))
+                (self.search == empty || self.fetch == empty || self.search == self.fetch)
                     && [&self.search, &self.fetch]
                         .iter()
-                        .all(|l| l.max_uses != Some(0) && l.options.is_empty())
+                        .all(|l| l.max_uses.is_none() && l.options.is_empty())
             }
             D::GoogleGemini | D::AgyAcp | D::CodexAppServer | D::GrokAcp => {
-                !self.offline_only
-                    && self.fetch.is_unrestricted_ignoring_positive_max_uses()
-                    && self.search.is_unrestricted_ignoring_positive_max_uses()
+                !self.offline_only && self.fetch == empty && self.search == empty
             }
         };
         if supported {
@@ -335,6 +310,8 @@ pub struct NormalizedTurnRequest {
     pub hosted_web_policy: HostedWebPolicy,
     pub auxiliary_task: Option<AuxiliaryTaskKind>,
     pub previous_response_id: Option<String>,
+    /// The caller's upstream prompt cache key, independent of session-affinity identifiers.
+    pub prompt_cache_key: Option<String>,
     pub retain_response_history: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub include_thinking: bool,
@@ -921,21 +898,26 @@ pub fn extract_markdown_links(text: &str) -> Vec<MarkdownLinkSpan> {
 fn find_markdown_url_close_paren(s: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut in_url = true;
+    let mut quoted_title = None;
     for (idx, b) in s.bytes().enumerate() {
         match b {
             b'\n' | b'\r' => return None,
-            b' ' | b'\t' => in_url = false,
-            b'(' if in_url => depth = depth.saturating_add(1),
-            b')' => {
-                if depth == 0 {
-                    return Some(idx);
+            _ if quoted_title.is_some() => {
+                if Some(b) == quoted_title {
+                    quoted_title = None;
                 }
-                depth -= 1;
             }
+            b' ' | b'\t' if depth != 0 => return None,
+            b' ' | b'\t' => in_url = false,
+            b'"' | b'\'' if !in_url => quoted_title = Some(b),
+            b'[' if !in_url => return None,
+            b'(' if in_url => depth = depth.saturating_add(1),
+            b')' if depth == 0 => return Some(idx),
+            b')' => depth -= 1,
             _ => {}
         }
     }
-    s.rfind(')')
+    None
 }
 
 /// Parses a `data:<mime>;base64,<payload>` URL into `(media_type, base64_data)`.

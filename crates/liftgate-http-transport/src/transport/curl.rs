@@ -105,7 +105,7 @@ fn new_curl_command(req: &HttpRequestSpec) -> Command {
     let mut cmd = Command::new(curl_bin);
     // `--disable` MUST be the very first CLI flag so ambient `~/.curlrc` (`location`, `proxy`,
     // `include`, etc.) can never override Liftgate's non-following / vault-scoped contract.
-    cmd.arg("--disable")
+    cmd.args(["--disable", "--globoff"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -125,25 +125,33 @@ fn new_curl_command(req: &HttpRequestSpec) -> Command {
     cmd
 }
 
-pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream, PlatformApiError> {
-    let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
-    let deadline = Instant::now() + req.total_timeout;
-    let temp_body = match req.body.as_deref() {
-        Some(b) if !b.is_empty() => Some(write_temp_request_body(b)?),
-        _ => None,
+/// curl writes these transfer counters to stderr, separately from provider-controlled headers and SSE.
+fn retryable_connect_failure(exit_code: Option<i32>, counters: &str) -> bool {
+    // No origin response, request header bytes, uploaded body bytes, or completed pre-transfer phase.
+    let Some(proxy_status) = counters.strip_prefix("000 0 0 0.000000 ") else {
+        return false;
     };
-    let config_text =
-        build_curl_stdin_config(&req, temp_body.as_ref().and_then(|g| g.0.as_deref()));
+    match exit_code {
+        Some(28 | 35) => matches!(proxy_status, "000" | "200"), // connect timeout or TLS handshake
+        Some(56) => matches!(proxy_status, "502" | "503" | "504"), // transient proxy CONNECT refusal
+        _ => false,
+    }
+}
 
-    let mut cmd = new_curl_command(&req);
-    let connect_secs = req.connect_timeout.as_secs().max(5).to_string();
-    let max_secs = req.total_timeout.as_secs().max(30).to_string();
+async fn spawn_curl_sse(
+    req: &HttpRequestSpec,
+    config_text: &str,
+    remaining: Duration,
+) -> Result<(tokio::process::Child, ProcessGroupGuard), PlatformApiError> {
+    let mut cmd = new_curl_command(req);
+    let connect_secs = req.connect_timeout.min(remaining).as_secs_f64().to_string();
+    let max_secs = remaining.as_secs_f64().to_string();
     let is_https = req
         .url
         .trim_start()
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-    cmd.args(["-q", "-sS", "-N"]);
+    cmd.args(["-sS", "-N"]);
     if !is_https {
         cmd.arg("--http1.1");
     }
@@ -157,6 +165,8 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         &connect_secs,
         "--max-time",
         &max_secs,
+        "--write-out",
+        "%{stderr}\nliftgate-transfer: %{response_code} %{size_request} %{size_upload} %{time_pretransfer} %{http_connect}\n",
         "-D",
         "-",
         "--config",
@@ -184,36 +194,94 @@ pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream,
         drop(stdin);
     }
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| PlatformApiError::Transport {
-            message: "missing curl stdout pipe".to_owned(),
-            source: None,
-        })?;
-    let mut stderr = child.stderr.take();
-    let mut reader = BufReader::new(stdout);
+    Ok((child, group_guard))
+}
 
-    let headers = match timeout_at(deadline, read_http_response_headers(&mut reader)).await {
-        Ok(Ok(h)) => h,
-        Ok(Err(err)) => {
-            let mut err_buf = String::new();
-            if let Some(ref mut se) = stderr {
-                let _ = timeout_at(deadline, se.take(16 * 1024).read_to_string(&mut err_buf)).await;
-            }
-            if !err_buf.trim().is_empty() {
-                return Err(PlatformApiError::Transport {
-                    message: err_buf.trim().to_owned(),
-                    source: None,
-                });
-            }
-            return Err(err);
+pub(super) async fn open_curl_sse(req: HttpRequestSpec) -> Result<HttpSseStream, PlatformApiError> {
+    let total_timeout_ms = u64::try_from(req.total_timeout.as_millis()).unwrap_or(u64::MAX);
+    let deadline = Instant::now() + req.total_timeout;
+    let temp_body = match req.body.as_deref() {
+        Some(b) if !b.is_empty() => Some(write_temp_request_body(b)?),
+        _ => None,
+    };
+    let config_text =
+        build_curl_stdin_config(&req, temp_body.as_ref().and_then(|g| g.0.as_deref()));
+
+    let timeout_error = || PlatformApiError::Timeout {
+        elapsed_ms: total_timeout_ms,
+    };
+    let mut retried = false;
+    let (headers, mut reader, mut child, group_guard) = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error());
         }
-        Err(_) => {
-            return Err(PlatformApiError::Timeout {
-                elapsed_ms: total_timeout_ms,
-            });
+        let (mut child, group_guard) =
+            timeout_at(deadline, spawn_curl_sse(&req, &config_text, remaining))
+                .await
+                .map_err(|_| timeout_error())??;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PlatformApiError::Transport {
+                message: "missing curl stdout pipe".to_owned(),
+                source: None,
+            })?;
+        let mut reader = BufReader::new(stdout);
+        let first = timeout_at(deadline, reader.fill_buf())
+            .await
+            .map_err(|_| timeout_error())?
+            .map_err(|source| PlatformApiError::Transport {
+                message: "failed reading curl response".to_owned(),
+                source: Some(source),
+            })?;
+        if !first.is_empty() {
+            let headers = timeout_at(deadline, read_http_response_headers(&mut reader))
+                .await
+                .map_err(|_| timeout_error())??;
+            break (headers, reader, child, group_guard);
         }
+
+        const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+        let mut diagnostic = String::new();
+        let mut complete_diagnostic = false;
+        if let Some(stderr) = child.stderr.take() {
+            let mut stderr = stderr.take(MAX_DIAGNOSTIC_BYTES as u64);
+            let read = stderr.read_to_string(&mut diagnostic);
+            complete_diagnostic =
+                matches!(timeout_at(deadline, read).await, Ok(Ok(n)) if n < MAX_DIAGNOSTIC_BYTES);
+        }
+        let (message, counters) = diagnostic
+            .trim_end()
+            .rsplit_once("\nliftgate-transfer: ")
+            .unwrap_or((diagnostic.trim(), ""));
+        let exit_code = if complete_diagnostic && !counters.is_empty() {
+            timeout_at(deadline, child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|status| status.code())
+        } else {
+            None
+        };
+        drop(group_guard);
+        let backoff = Duration::from_millis(100 + Uuid::new_v4().as_u64_pair().0 % 100);
+        if !retried
+            && retryable_connect_failure(exit_code, counters)
+            && deadline.saturating_duration_since(Instant::now()) > backoff
+        {
+            retried = true;
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+        return Err(PlatformApiError::Transport {
+            message: if message.trim().is_empty() {
+                "curl closed before HTTP response headers".to_owned()
+            } else {
+                message.trim().to_owned()
+            },
+            source: None,
+        });
     };
 
     if !(200..300).contains(&headers.status) {
@@ -373,7 +441,6 @@ async fn run_curl_oneshot(
         .max(min_timeout_secs.1)
         .to_string();
     cmd.args([
-        "-q",
         "-sS",
         "--proto",
         "=http,https",
@@ -483,4 +550,70 @@ async fn run_curl_oneshot(
         });
     }
     Ok(stdout_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_requires_curl_to_confirm_that_no_request_left_the_gateway() {
+        assert!(retryable_connect_failure(Some(28), "000 0 0 0.000000 200"));
+        assert!(retryable_connect_failure(Some(35), "000 0 0 0.000000 000"));
+        assert!(!retryable_connect_failure(
+            Some(28),
+            "000 148 10 0.001237 200"
+        ));
+        assert!(!retryable_connect_failure(Some(35), ""));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_tunnel_is_reopened_once_on_the_same_proxy() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url =
+            ProxyUrl::try_new(format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = proxy.accept().await.unwrap();
+                let status = if seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    "502 Bad Gateway"
+                } else {
+                    "407 Proxy Authentication Required"
+                };
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("CONNECT liftgate-test.invalid:443 "));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                reader
+                    .get_mut()
+                    .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let req = HttpRequestSpec {
+            method: "POST",
+            url: "https://liftgate-test.invalid/v1/responses".to_owned(),
+            headers: Vec::new(),
+            body: Some(Bytes::from_static(b"{}")),
+            proxy: Some(proxy_url),
+            force_direct_proxy: false,
+            connect_timeout: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            open_curl_sse(req).await,
+            Err(PlatformApiError::Transport { .. })
+        ));
+        server.abort();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
 }

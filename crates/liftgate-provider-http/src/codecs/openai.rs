@@ -512,18 +512,24 @@ pub(super) async fn decode_openai_sse(
             }
             "response.failed" | "error" => {
                 let err_obj = val
-                    .get("response")
-                    .and_then(|r| r.get("error"))
-                    .or_else(|| val.get("error"));
-                let code = err_obj
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .pointer("/response/error")
+                    .or_else(|| val.get("error"))
+                    .unwrap_or(&val);
+                let code = err_obj.get("code").and_then(Value::as_str).unwrap_or("");
                 let msg = err_obj
-                    .and_then(|e| e.get("message"))
+                    .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("upstream OpenAI stream failed")
                     .to_owned();
+                if code == "context_length_exceeded" {
+                    return Err(PlatformApiError::ContextLengthExceeded { message: msg });
+                }
+                if code == "insufficient_quota" {
+                    return Err(PlatformApiError::QuotaExhausted {
+                        status: 429,
+                        message: msg,
+                    });
+                }
                 let lower = msg.to_ascii_lowercase();
                 if code.contains("rate_limit")
                     || lower.contains("rate limit")

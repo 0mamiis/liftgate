@@ -292,72 +292,13 @@ fn dsh_and_pi_auxiliary_web_tools_and_outbound_skill_compaction() {
 }
 
 #[test]
-fn hosted_web_policy_allows_positive_max_uses_while_rejecting_zero_or_domain_filters() {
-    use crate::provider::ProviderDriverKind as D;
-
-    let claude_subrequest = HostedWebPolicy {
-        search: HostedWebLimits {
-            max_uses: Some(8),
-            ..HostedWebLimits::default()
-        },
-        ..HostedWebPolicy::default()
-    };
-    for driver in [
-        D::AgyAcp,
-        D::GoogleGemini,
-        D::OpenAiResponses,
-        D::CodexAppServer,
-        D::GrokAcp,
-        D::AnthropicMessages,
-    ] {
-        assert!(
-            claude_subrequest.validate(driver).is_ok(),
-            "driver {driver:?} should accept positive max_uses without domain restrictions"
-        );
-    }
-
-    let zero_uses = HostedWebPolicy {
-        search: HostedWebLimits {
-            max_uses: Some(0),
-            ..HostedWebLimits::default()
-        },
-        ..HostedWebPolicy::default()
-    };
-    for driver in [
-        D::AgyAcp,
-        D::GoogleGemini,
-        D::OpenAiResponses,
-        D::CodexAppServer,
-        D::GrokAcp,
-    ] {
-        assert!(
-            zero_uses.validate(driver).is_err(),
-            "driver {driver:?} must reject max_uses=0"
-        );
-    }
-
-    let domain_filtered = HostedWebPolicy {
-        search: HostedWebLimits {
-            max_uses: Some(8),
-            allowed_domains: vec!["docs.rs".to_owned()],
-            ..HostedWebLimits::default()
-        },
-        ..HostedWebPolicy::default()
-    };
-    assert!(domain_filtered.validate(D::AgyAcp).is_err());
-    assert!(domain_filtered.validate(D::GoogleGemini).is_err());
-    assert!(domain_filtered.validate(D::CodexAppServer).is_err());
-    assert!(domain_filtered.validate(D::GrokAcp).is_err());
-    assert!(domain_filtered.validate(D::OpenAiResponses).is_ok());
-}
-
-#[test]
 fn extracts_markdown_links_with_balanced_parentheses_in_url() {
-    let sample =
-        "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) for background.";
+    let sample = "Broken [link](https://example.org/a(b and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language) \"A [reference] (2024)\") for background.";
     let links = extract_markdown_links(sample);
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].title, "Rust");
+    assert_eq!(links[0].start_char, sample.find("[Rust]").unwrap());
+    assert_eq!(links[0].end_char, sample.find(" for background").unwrap());
     assert_eq!(
         links[0].url,
         "https://en.wikipedia.org/wiki/Rust_(programming_language)"

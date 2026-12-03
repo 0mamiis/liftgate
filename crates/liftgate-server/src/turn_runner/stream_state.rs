@@ -196,24 +196,8 @@ impl TurnStreamState {
         self
     }
 
-    pub(super) async fn rewrite_grounding_delta<'a>(
-        &mut self,
-        delta: &'a str,
-        cancel: &CancellationToken,
-    ) -> std::borrow::Cow<'a, str> {
-        if self.saw_web_search
-            && let Some(ref mut rw) = self.grounding_rewriter
-        {
-            rw.push_chunk(delta, cancel).await
-        } else {
-            std::borrow::Cow::Borrowed(delta)
-        }
-    }
-
     pub(super) async fn finish_grounding_tail(&mut self, cancel: &CancellationToken) -> String {
-        if let Some(ref mut rw) = self.grounding_rewriter
-            && rw.has_pending_tail()
-        {
+        if let Some(ref mut rw) = self.grounding_rewriter {
             rw.finish(cancel).await
         } else {
             String::new()
@@ -320,19 +304,26 @@ pub(super) async fn emit_visible_text_delta(
     task_guard: &ActiveTaskGuard,
     state: &mut TurnStreamState,
     events_tx: &mpsc::Sender<TurnEvent>,
-    delta: &str,
+    mut delta: String,
     cancel: &CancellationToken,
 ) -> bool {
-    let rewritten = state
-        .rewrite_grounding_delta(delta, cancel)
-        .await
-        .into_owned();
+    let mut allow_idle_flush = allows_idle_commentary(req);
+    if state.saw_web_search
+        && let Some(rw) = &mut state.grounding_rewriter
+    {
+        delta = rw.push_owned_chunk(delta, cancel).await;
+        if rw.has_pending_tail() {
+            // More text arrived even if the complete URL is still buffered.
+            state.commentary_idle_deadline = None;
+            allow_idle_flush = false;
+        }
+    }
     send_recorded_text(
         task_guard,
         state,
         events_tx,
-        rewritten,
-        allows_idle_commentary(req),
+        delta,
+        allow_idle_flush,
         cancel,
     )
     .await

@@ -303,12 +303,10 @@ pub(super) async fn execute_stateless_http_turn(
     let (step0_ready_tx, step0_ready_rx) =
         tokio::sync::oneshot::channel::<Result<(), GatewayError>>();
 
-    let prompt_cache_key = conversation_keys
-        .iter()
-        .rev()
-        .find_map(|key| key.strip_prefix("sess:pck:"))
-        .filter(|key| !key.is_empty() && key.len() <= 64)
-        .map_or_else(|| format!("lg:{harness_id}"), str::to_owned);
+    let prompt_cache_key = req
+        .prompt_cache_key
+        .take()
+        .unwrap_or_else(|| format!("lg:{harness_id}"));
 
     let worker = tokio::spawn(async move {
         let mut step0_ready_tx = Some(step0_ready_tx);
@@ -330,6 +328,22 @@ pub(super) async fn execute_stateless_http_turn(
         };
         let mut hosted_web_seq: u64 = 0;
         let resp_stem = response_id_stem(&response_id_for_store).to_owned();
+
+        let mut gemini_grounding_rewriter =
+            (matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
+                && req.enable_native_web_search
+                && hosted_web
+                && !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough))
+            .then(|| {
+                telemetry_for_worker
+                    .provider_registry()
+                    .grounding_redirects()
+                    .rewriter(
+                        resolved.effective_proxy.clone(),
+                        resolved.profile.force_direct_proxy,
+                        tokio::time::Instant::from_std(turn_deadline),
+                    )
+            });
 
         loop {
             if cancel_child.is_cancelled() {
@@ -446,134 +460,111 @@ pub(super) async fn execute_stateless_http_turn(
             let mut step_text = String::new();
             let mut emitted_raw_calls: Vec<(String, String, String, bool)> = Vec::new();
             let mut stream_err: Option<PlatformApiError> = None;
-            let mut gemini_grounding_rewriter =
-                (matches!(resolved.profile.driver, ProviderDriverKind::GoogleGemini)
-                    && req.enable_native_web_search
-                    && hosted_web
-                    && !matches!(resolved.optimization.mode(), OptimizationMode::Passthrough))
-                .then(|| {
-                    telemetry_for_worker
-                        .provider_registry()
-                        .grounding_redirects()
-                        .rewriter(
-                            resolved.effective_proxy.clone(),
-                            resolved.profile.force_direct_proxy,
-                            tokio::time::Instant::from_std(turn_deadline),
-                        )
-                });
-
             loop {
                 tokio::select! {
                     biased;
                     () = cancel_child.cancelled() => return,
                     maybe_ev = step_rx.recv() => {
-                        match maybe_ev {
-                            Some(Ok(ev)) => match ev {
-                                NativeStreamEvent::ReasoningDelta(d) => {
-                                    step_reasoning.push_str(&d);
-                                    task_guard.record_thought(&d);
-                                    let _ = events_tx.send(TurnEvent::ThoughtDelta(d)).await;
-                                }
-                                NativeStreamEvent::ThinkingSignatureDelta(sig) => {
-                                    let _ = sig;
-                                }
-                                NativeStreamEvent::SignedThinkingBlock {
-                                    thinking,
-                                    signature,
-                                } => {
-                                    let _ = events_tx
-                                        .send(TurnEvent::ThoughtSignature(signature.clone()))
-                                        .await;
-                                    step_signed_thinking_parts.push(CanonicalPart::SignedThinking {
-                                        thinking,
-                                        signature,
-                                    });
-                                }
-                                NativeStreamEvent::RedactedThinkingBlock { data } => {
-                                    step_signed_thinking_parts.push(
-                                        CanonicalPart::RedactedThinking { data: data.clone() },
-                                    );
-                                    let _ =
-                                        events_tx.send(TurnEvent::RedactedThinking(data)).await;
-                                }
-                                NativeStreamEvent::TextDelta(d) => {
-                                    let d = if let Some(ref mut rw) = gemini_grounding_rewriter {
-                                        rw.push_chunk(&d, &cancel_child).await.into_owned()
-                                    } else {
-                                        d
-                                    };
-                                    if !d.is_empty() {
-                                        step_text.push_str(&d);
-                                        task_guard.record_text(&d);
-                                        let _ = events_tx.send(TurnEvent::TextDelta(d)).await;
-                                    }
-                                }
-                                NativeStreamEvent::HostedFetchResult { url, content } => {
-                                    let fetch = HostedWebActivity::Fetch { id: String::new(), url, pattern: None };
-                                    record_hosted_web_activity(
-                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, fetch, Some(content),
-                                    ).await;
-                                }
-                                NativeStreamEvent::HostedWeb(action) => {
-                                    record_hosted_web_activity(
-                                        &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, action, None,
-                                    ).await;
-                                }
-                                NativeStreamEvent::WebSearch { query } => {
-                                    record_hosted_web_activity(
-                                        &task_guard,
-                                        &events_tx,
-                                        &resp_stem,
-                                        &mut hosted_web_seq,
-                                        HostedWebActivity::Search {
-                                            id: String::new(),
-                                            query: (!query.is_empty()).then_some(query),
-                                        },
-                                        None,
-                                    )
-                                    .await;
-                                }
-                                NativeStreamEvent::ToolCall {
-                                    id,
-                                    name,
-                                    arguments_json,
-                                    is_custom,
-                                    thought_signature,
-                                } => {
-                                    if let Some(sig) = thought_signature
-                                        && !sig.is_empty()
-                                    {
-                                        thought_signatures.insert(id.clone(), sig.clone());
-                                        telemetry_for_worker
-                                            .provider_registry()
-                                            .save_thought_signature(signature_scope, &id, sig);
-                                    }
-                                    emitted_raw_calls.push((id, name, arguments_json, is_custom));
-                                }
-                                NativeStreamEvent::Usage(u) => {
-                                    total_usage = total_usage.saturating_add(u);
-                                }
-                                NativeStreamEvent::AnswerComplete => {
-                                    flush_gemini_grounding_tail(
-                                        &mut gemini_grounding_rewriter,
-                                        &cancel_child,
-                                        &mut step_text,
-                                        &task_guard,
-                                        &events_tx,
-                                    )
-                                    .await;
-                                    let _ = events_tx.send(TurnEvent::AnswerComplete).await;
-                                }
-                                NativeStreamEvent::Completed { stop_reason } => {
-                                    final_stop_reason = stop_reason;
-                                }
-                            },
+                        let ev = match maybe_ev {
+                            Some(Ok(ev)) => ev,
                             Some(Err(err)) => {
                                 stream_err = Some(err);
                                 break;
                             }
-                            None => {
-                                break;
+                            None => break,
+                        };
+                        if let Some(rw) = &mut gemini_grounding_rewriter
+                            && !matches!(ev, NativeStreamEvent::TextDelta(_) | NativeStreamEvent::Usage(_) | NativeStreamEvent::ThinkingSignatureDelta(_))
+                        {
+                            let tail = rw.finish(&cancel_child).await;
+                            emit_http_text_delta(tail, &mut step_text, &task_guard, &events_tx).await;
+                        }
+                        match ev {
+                            NativeStreamEvent::ReasoningDelta(d) => {
+                                step_reasoning.push_str(&d);
+                                task_guard.record_thought(&d);
+                                let _ = events_tx.send(TurnEvent::ThoughtDelta(d)).await;
+                            }
+                            NativeStreamEvent::ThinkingSignatureDelta(sig) => {
+                                let _ = sig;
+                            }
+                            NativeStreamEvent::SignedThinkingBlock {
+                                thinking,
+                                signature,
+                            } => {
+                                let _ = events_tx
+                                    .send(TurnEvent::ThoughtSignature(signature.clone()))
+                                    .await;
+                                step_signed_thinking_parts.push(CanonicalPart::SignedThinking {
+                                    thinking,
+                                    signature,
+                                });
+                            }
+                            NativeStreamEvent::RedactedThinkingBlock { data } => {
+                                step_signed_thinking_parts.push(
+                                    CanonicalPart::RedactedThinking { data: data.clone() },
+                                );
+                                let _ =
+                                    events_tx.send(TurnEvent::RedactedThinking(data)).await;
+                            }
+                            NativeStreamEvent::TextDelta(d) => {
+                                let d = if let Some(rw) = &mut gemini_grounding_rewriter {
+                                    rw.push_owned_chunk(d, &cancel_child).await
+                                } else {
+                                    d
+                                };
+                                emit_http_text_delta(d, &mut step_text, &task_guard, &events_tx).await;
+                            }
+                            NativeStreamEvent::HostedFetchResult { url, content } => {
+                                let fetch = HostedWebActivity::Fetch { id: String::new(), url, pattern: None };
+                                record_hosted_web_activity(
+                                    &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, fetch, Some(content),
+                                ).await;
+                            }
+                            NativeStreamEvent::HostedWeb(action) => {
+                                record_hosted_web_activity(
+                                    &task_guard, &events_tx, &resp_stem, &mut hosted_web_seq, action, None,
+                                ).await;
+                            }
+                            NativeStreamEvent::WebSearch { query } => {
+                                record_hosted_web_activity(
+                                    &task_guard,
+                                    &events_tx,
+                                    &resp_stem,
+                                    &mut hosted_web_seq,
+                                    HostedWebActivity::Search {
+                                        id: String::new(),
+                                        query: (!query.is_empty()).then_some(query),
+                                    },
+                                    None,
+                                )
+                                .await;
+                            }
+                            NativeStreamEvent::ToolCall {
+                                id,
+                                name,
+                                arguments_json,
+                                is_custom,
+                                thought_signature,
+                            } => {
+                                if let Some(sig) = thought_signature
+                                    && !sig.is_empty()
+                                {
+                                    thought_signatures.insert(id.clone(), sig.clone());
+                                    telemetry_for_worker
+                                        .provider_registry()
+                                        .save_thought_signature(signature_scope, &id, sig);
+                                }
+                                emitted_raw_calls.push((id, name, arguments_json, is_custom));
+                            }
+                            NativeStreamEvent::Usage(u) => {
+                                total_usage = total_usage.saturating_add(u);
+                            }
+                            NativeStreamEvent::AnswerComplete => {
+                                let _ = events_tx.send(TurnEvent::AnswerComplete).await;
+                            }
+                            NativeStreamEvent::Completed { stop_reason } => {
+                                final_stop_reason = stop_reason;
                             }
                         }
                     }
@@ -604,15 +595,6 @@ pub(super) async fn execute_stateless_http_turn(
                 let _ = events_tx.send(TurnEvent::Failed(Arc::new(acp_err))).await;
                 return;
             }
-
-            flush_gemini_grounding_tail(
-                &mut gemini_grounding_rewriter,
-                &cancel_child,
-                &mut step_text,
-                &task_guard,
-                &events_tx,
-            )
-            .await;
 
             if emitted_raw_calls.is_empty() {
                 if !step_signed_thinking_parts.is_empty() {
@@ -978,21 +960,16 @@ pub(super) async fn execute_stateless_http_turn(
         }),
     }
 }
-async fn flush_gemini_grounding_tail(
-    rewriter: &mut Option<liftgate_grounding_redirect::StreamingGroundingRewriter>,
-    cancel: &CancellationToken,
+
+async fn emit_http_text_delta(
+    text: String,
     step_text: &mut String,
     task_guard: &crate::telemetry::ActiveTaskGuard,
     events_tx: &mpsc::Sender<TurnEvent>,
 ) {
-    if let Some(rw) = rewriter.as_mut()
-        && rw.has_pending_tail()
-    {
-        let tail = rw.finish(cancel).await;
-        if !tail.is_empty() {
-            step_text.push_str(&tail);
-            task_guard.record_text(&tail);
-            let _ = events_tx.send(TurnEvent::TextDelta(tail)).await;
-        }
+    if !text.is_empty() {
+        step_text.push_str(&text);
+        task_guard.record_text(&text);
+        let _ = events_tx.send(TurnEvent::TextDelta(text)).await;
     }
 }

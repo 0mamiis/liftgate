@@ -187,6 +187,7 @@ async fn claude_code_web_search_three_request_flow_and_dynamic_billing_headers()
     for bad_tool in [
         json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 8, "allowed_domains": ["doc.rust-lang.org"] }),
         json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 0 }),
+        json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 1 }),
     ] {
         let mut restricted_req = req2.clone();
         restricted_req["tools"] = json!([bad_tool]);
@@ -669,7 +670,7 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
                 "model": "gemini-4-carbon-high",
                 "max_tokens": 4096,
                 "stream": false,
-                "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
+                "tools": [{ "type": "web_search_20250305", "name": "web_search" }],
                 "messages": [{ "role": "user", "content": "Check Rust 2024 guide link" }]
             }),
         )
@@ -697,7 +698,7 @@ async fn acp_web_search_unwraps_grounding_redirects_and_preserves_session_reuse(
             "model": "gemini-4-carbon-high",
             "max_tokens": 4096,
             "stream": false,
-            "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }],
             "messages": [
                 { "role": "user", "content": "Check Rust 2024 guide link" },
                 { "role": "assistant", "content": [{ "type": "text", "text": unwrapped_text }] },

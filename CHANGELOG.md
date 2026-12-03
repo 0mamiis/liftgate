@@ -4,10 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-04
+
 ### Fixed
 
-- Allow positive `max_uses` iteration caps (such as Claude Code and Claude Desktop's built-in `WebSearch` `max_uses: 8`) on closed web-search dialects while still rejecting `max_uses: 0`, domain filters, and offline restrictions (#54).
+- Support the default `max_uses: 8` on Claude Code and Claude Desktop’s dedicated WebSearch requests. Ordinary requests, custom caps and fetches retain their provider-specific validation (#54).
 - Unwrap Google Search `https://vertexaisearch.cloud.google.com/grounding-api-redirect/` tokens via allowlisted non-following `HEAD` `Location` probes in a dedicated `liftgate-grounding-redirect` crate so `WebSearch` -> `WebFetch` workflows in Claude Code and Claude Desktop receive direct destination URLs in both `web_search_tool_result` and `Sources:` without fetching target pages (#54).
+- Gemini verifies required Claude searches against upstream search evidence and includes sources supplied only in grounding metadata. Interleaved reasoning, search events and idle commentary preserve the order of text and split links.
+- Recover a transient TLS handshake or proxy tunnel failure once within the turn deadline when curl confirms the provider request has not been transmitted. Preserve OpenAI streamed error codes so rate limits and context overflow reach callers correctly. Forward short caller-supplied prompt cache keys independently of session routing.
 
 ## [0.3.14] - 2026-12-04
 
