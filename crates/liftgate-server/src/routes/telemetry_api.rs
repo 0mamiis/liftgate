@@ -500,14 +500,33 @@ pub(super) async fn handle_get_launchers<B: AcpBackend>(
         return StatusCode::NOT_FOUND.into_response();
     };
     let local_titles = local.is_some_and(|axum::Extension(LocalDashboard(local))| local)
-        && headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|h| is_loopback_host(&authority_host(h)));
+        && launcher_titles_allowed(&headers);
     match tokio::task::spawn_blocking(move || inspect(local_titles)).await {
         Ok(Some(rows)) => Json(rows).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+// Titles can contain personal conversation content. A separate loopback origin can inspect
+// launcher metadata, while only the gateway's own page and local non-browser clients see titles.
+fn launcher_titles_allowed(headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    is_loopback_host(&authority_host(host))
+        && headers.get(header::ORIGIN).is_none_or(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("http://"))
+                .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+        })
+        && headers
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "same-origin" || site == "none")
 }
 
 /// `GET /api/telemetry/quota[?provider=<id>][&refresh=1]`: plan quota of every enabled
@@ -593,4 +612,23 @@ pub(super) fn telemetry_error(status: StatusCode, kind: &'static str, message: S
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn local_titles_follow_the_gateway_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        assert!(launcher_titles_allowed(&headers));
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8788".parse().unwrap());
+        assert!(!launcher_titles_allowed(&headers));
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(launcher_titles_allowed(&headers));
+        headers.remove(header::ORIGIN);
+        headers.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(!launcher_titles_allowed(&headers));
+    }
 }

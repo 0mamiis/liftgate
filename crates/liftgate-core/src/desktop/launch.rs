@@ -1,6 +1,6 @@
 use super::*;
 
-/// Launches **Codex App** routed through Liftgate with an persistent, isolated `CODEX_HOME`.
+/// Launches **Codex App** routed through Liftgate with a persistent, isolated `CODEX_HOME`.
 pub async fn launch_codex_app(
     state_paths: &StatePaths,
     args: CodexAppArgs,
@@ -98,12 +98,29 @@ pub async fn launch_codex_app(
             source,
         })?;
     }
-    let user_data_dir = if args.ephemeral || profile_id.is_some() {
-        session_dir.join("user-data")
+    let mut launch_args = args.passthrough_args;
+    let mut flags = launch_args.iter();
+    let mut custom_dir = None;
+    while let Some(arg) = flags.next() {
+        if let Some(dir) = arg.strip_prefix("--user-data-dir=") {
+            custom_dir = Some(dir);
+        } else if arg == "--user-data-dir" {
+            custom_dir = flags.next().map(String::as_str);
+        }
+    }
+    let user_data_dir = if let Some(dir) = custom_dir {
+        std::path::absolute(dir).map_err(|source| CliError::StateIo {
+            path: dir.into(),
+            source,
+        })?
     } else {
-        state_paths
-            .desktop_dir()
-            .join(CODEX_APP_ISOLATED_PROFILE_DIR)
+        let dir = if args.ephemeral || profile_id.is_some() {
+            session_dir.join("user-data")
+        } else {
+            sessions_root.with_file_name(CODEX_APP_ISOLATED_PROFILE_DIR)
+        };
+        launch_args.insert(0, format!("--user-data-dir={}", dir.display()));
+        dir
     };
     let journal_path = state_paths
         .ensure_desktop_journals_dir()?
@@ -126,21 +143,18 @@ pub async fn launch_codex_app(
         } else {
             DesktopSessionPayload::CodexProfile {
                 session_dir: session_dir.clone(),
+                user_data_dir: Some(user_data_dir.clone()),
             }
         },
     };
     if args.restart_app && !args.ephemeral {
-        // A detached watcher waits for two dead-process samples before releasing the profile.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while journal_path.exists() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_journal_release(&journal_path).await;
     }
     {
         let _lock = if args.ephemeral {
             None
         } else {
-            Some(lock_codex_profiles(&journal_path)?)
+            Some(lock_profile_journal(&journal_path, DesktopKind::CodexApp)?)
         };
         if journal_path
             .try_exists()
@@ -148,13 +162,13 @@ pub async fn launch_codex_app(
                 path: journal_path.clone(),
                 source,
             })?
-            || (!args.ephemeral && is_electron_profile_locked(&user_data_dir))
+            || is_electron_profile_locked(&user_data_dir)
         {
             return Err(CliError::CodexProfileInUse { path: codex_home });
         }
         write_journal_file(&journal_path, &initial_journal)?;
     }
-    let mut guard = ForegroundJournalGuard::new(journal_path.clone(), initial_journal);
+    let mut guard = ForegroundJournalGuard::new(journal_path, initial_journal);
     let source_codex_dir = native_codex_home()?;
     let scoped_base_url = target.scoped_base_url();
     seed_codex_home(
@@ -172,17 +186,6 @@ pub async fn launch_codex_app(
         path: user_data_dir.clone(),
         source,
     })?;
-
-    let user_data_dir = canonicalize_clean(&user_data_dir);
-    let mut launch_args = Vec::with_capacity(1 + args.passthrough_args.len());
-    if !args
-        .passthrough_args
-        .iter()
-        .any(|a| a == "--user-data-dir" || a.starts_with("--user-data-dir="))
-    {
-        launch_args.push(format!("--user-data-dir={}", user_data_dir.display()));
-    }
-    launch_args.extend(args.passthrough_args.iter().cloned());
 
     let merged_no_proxy = merge_endpoint_no_proxy(
         std::env::var("NO_PROXY")
@@ -216,9 +219,8 @@ pub async fn launch_codex_app(
     .await?;
 
     finalize_or_watch_session(
-        DesktopKind::CodexApp,
-        &journal_path,
         &mut guard,
+        None,
         tracked_pids,
         args.wait,
         "Codex App launched via Liftgate (zero-pollution)",
@@ -282,9 +284,6 @@ pub async fn launch_claude_desktop(
         )
         .await;
     }
-    // If a previous session had just exited milliseconds ago, ensure any stale journals are swept
-    // before snapshotting clean baseline files.
-    let _ = force_restore_claude_desktop_sessions(state_paths);
 
     let target = ensure_gateway_ready_for_provider_target(
         state_paths,
@@ -315,24 +314,47 @@ pub async fn launch_claude_desktop(
         .unwrap_or_default();
 
     let path_sets = resolve_claude_desktop_path_sets()?;
-    let backups = snapshot_claude_desktop_path_sets(&path_sets)?;
-
-    let session_id = Uuid::new_v4().simple().to_string();
-    let journals_dir = state_paths.ensure_desktop_journals_dir()?;
-    let journal_path = journals_dir.join(format!("claude-desktop-{session_id}.json"));
-    let initial_journal = DesktopSessionJournal {
-        session_id,
+    let journal_path = state_paths
+        .ensure_desktop_journals_dir()?
+        .join("claude-desktop.json");
+    // A just-closed window may still have a watcher restoring its previous settings.
+    wait_for_journal_release(&journal_path).await;
+    // Release the reservation before the rollback guard on every early return.
+    let mut guard;
+    let reservation = lock_profile_journal(&journal_path, DesktopKind::ClaudeDesktop)?;
+    // Earlier versions used one journal per launch; their watchers can still be restoring the same profile.
+    for entry in
+        fs::read_dir(state_paths.desktop_journals_dir()).map_err(|source| CliError::StateIo {
+            path: state_paths.desktop_journals_dir(),
+            source,
+        })?
+    {
+        let entry = entry.map_err(|source| CliError::StateIo {
+            path: state_paths.desktop_journals_dir(),
+            source,
+        })?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("claude-desktop") && name.ends_with(".json"))
+        {
+            return Err(CliError::ClaudeProfileInUse { path: entry.path() });
+        }
+    }
+    let journal = DesktopSessionJournal {
+        session_id: Uuid::new_v4().simple().to_string(),
         kind: DesktopKind::ClaudeDesktop,
         created_at_unix_ms: now_unix_ms(),
         launcher_pid: std::process::id(),
         watcher_pid: None,
         tracked_pids: Vec::new(),
         explicit_bin: args.claude_desktop_bin.clone(),
-        payload: DesktopSessionPayload::ClaudeDesktop { backups },
+        payload: DesktopSessionPayload::ClaudeDesktop {
+            backups: snapshot_claude_desktop_path_sets(&path_sets)?,
+        },
     };
-    // Persist the rollback journal BEFORE modifying any Claude Desktop configuration file.
-    write_journal_file(&journal_path, &initial_journal)?;
-    let mut guard = ForegroundJournalGuard::new(journal_path.clone(), initial_journal);
+    write_journal_file(&journal_path, &journal)?;
+    guard = ForegroundJournalGuard::new(journal_path, journal);
 
     let scoped_base_url = target.scoped_base_url();
     let gateway_3p_url = format!("{}/claude-desktop", scoped_base_url.trim_end_matches('/'));
@@ -363,9 +385,8 @@ pub async fn launch_claude_desktop(
     .await?;
 
     finalize_or_watch_session(
-        DesktopKind::ClaudeDesktop,
-        &journal_path,
         &mut guard,
+        Some(reservation),
         tracked_pids,
         args.wait,
         "Claude Desktop launched via Liftgate (auto-restore armed)",

@@ -53,7 +53,7 @@ impl LauncherInventory {
                 continue;
             }
             let path = entry.path().join("codex-home");
-            if path.is_dir() {
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
                 if saved.len() == MAX_SAVED_PROFILES {
                     self.more_profiles = true;
                     break;

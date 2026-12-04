@@ -1,6 +1,51 @@
 use super::*;
 
-pub(super) fn cleanup_session_journal(journal_path: &Path, journal: &DesktopSessionJournal) {
+pub(super) async fn wait_for_journal_release(path: &Path) {
+    // Detached watchers wait for two dead-process samples before releasing the profile.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub(super) async fn finish_session_journal(
+    path: &Path,
+    journal: &DesktopSessionJournal,
+) -> Result<(), CliError> {
+    // A competing opener or stale sweep holds the profile lock only for synchronous file operations.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match cleanup_session_journal(path, journal) {
+            Err(CliError::StateIo { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn cleanup_session_journal(
+    journal_path: &Path,
+    journal: &DesktopSessionJournal,
+) -> Result<(), CliError> {
+    let _lock = match &journal.payload {
+        DesktopSessionPayload::CodexApp {
+            disposable: true, ..
+        } => None,
+        _ => Some(lock_profile_journal(journal_path, journal.kind)?),
+    };
+    // A detached watcher may arrive after a new launch or an explicit Claude restore.
+    match read_journal_file(journal_path) {
+        Ok(current) if current.session_id == journal.session_id => {}
+        Ok(_) => return Ok(()),
+        Err(CliError::StateIo { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    }
     match &journal.payload {
         DesktopSessionPayload::CodexApp {
             session_dir,
@@ -9,41 +54,40 @@ pub(super) fn cleanup_session_journal(journal_path: &Path, journal: &DesktopSess
         } => {
             remove_dir_all_best_effort(session_dir);
         }
-        DesktopSessionPayload::CodexProfile { session_dir }
+        DesktopSessionPayload::CodexProfile { session_dir, .. }
         | DesktopSessionPayload::CodexApp { session_dir, .. } => {
-            // The foreground process, watcher and crash sweep may all have observed the same
-            // journal. A late cleanup must never remove the next launch's credentials.
-            let Ok(_lock) = lock_codex_profiles(journal_path) else {
-                return;
-            };
-            if !read_journal_file(journal_path)
-                .is_ok_and(|current| current.session_id == journal.session_id)
-            {
-                return;
-            }
             let home = session_dir.join("codex-home");
             if redirected_codex_home(session_dir, &home) {
-                return;
+                return Err(CliError::StateIo {
+                    path: home,
+                    source: std::io::Error::other("expected a physical Liftgate profile directory"),
+                });
             }
             for name in ["auth.json", "config.toml", "agy-models.json"] {
-                if let Err(err) = fs::remove_file(home.join(name))
-                    && err.kind() != std::io::ErrorKind::NotFound
+                let path = home.join(name);
+                if let Err(source) = fs::remove_file(&path)
+                    && source.kind() != std::io::ErrorKind::NotFound
                 {
-                    return;
+                    return Err(CliError::StateIo { path, source });
                 }
             }
-            let _ = fs::remove_file(journal_path);
-            return;
         }
-        DesktopSessionPayload::ClaudeDesktop { backups } => {
-            restore_claude_desktop_backups(backups);
-        }
+        DesktopSessionPayload::ClaudeDesktop { backups } => restore_claude_desktop_backups(backups),
     }
-    let _ = fs::remove_file(journal_path);
+    fs::remove_file(journal_path).map_err(|source| CliError::StateIo {
+        path: journal_path.to_owned(),
+        source,
+    })
 }
 
-pub(super) fn lock_codex_profiles(journal_path: &Path) -> Result<File, CliError> {
-    let path = journal_path.with_extension("lock");
+pub(super) fn lock_profile_journal(
+    journal_path: &Path,
+    kind: DesktopKind,
+) -> Result<File, CliError> {
+    let path = match kind {
+        DesktopKind::CodexApp => journal_path.with_extension("lock"),
+        DesktopKind::ClaudeDesktop => journal_path.with_file_name("claude-desktop.lock"),
+    };
     let open_locked = || {
         let file = File::options()
             .read(true)

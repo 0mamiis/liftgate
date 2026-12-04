@@ -11,9 +11,15 @@ pub async fn run_desktop_watch(args: DesktopWatchArgs) -> Result<(), CliError> {
         Err(err) => return Err(err),
     };
 
+    if args
+        .session_id
+        .as_ref()
+        .is_some_and(|id| *id != journal.session_id)
+    {
+        return Ok(());
+    }
     wait_for_desktop_session_exit(&journal, false).await;
-    cleanup_session_journal(&args.journal, &journal);
-    Ok(())
+    finish_session_journal(&args.journal, &journal).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,72 +97,46 @@ pub fn run_desktop_msix_launch(args: DesktopMsixLaunchArgs) -> Result<(), CliErr
 }
 
 pub(super) async fn finalize_or_watch_session(
-    kind: DesktopKind,
-    journal_path: &Path,
     guard: &mut ForegroundJournalGuard,
+    reservation: Option<File>,
     tracked_pids: Vec<u32>,
     wait_foreground: bool,
     headline_text: &str,
     kv_rows: Vec<(&'static str, String)>,
 ) -> Result<DesktopLaunchOutcome, CliError> {
-    if let Some(journal) = guard.journal.as_mut() {
-        journal.tracked_pids = tracked_pids;
-        write_journal_file(journal_path, journal)?;
-    }
+    guard.journal.tracked_pids = tracked_pids;
+    let recorded = write_journal_file(&guard.journal_path, &guard.journal);
+    drop(reservation);
+    recorded?;
+    let kind = guard.journal.kind;
+    let journal = &guard.journal;
 
-    if wait_foreground
-        && let Some(journal) = guard.journal.as_ref()
-        && wait_for_desktop_session_exit(journal, true).await
-    {
-        guard.finish();
-        return Ok(DesktopLaunchOutcome {
-            kind,
-            headline: headline_text.to_owned(),
-            rows: kv_rows,
-            restored_sessions: None,
-            waited_foreground: true,
-            watcher_fallback_warn: false,
-        });
-    }
-
-    match spawn_detached_watcher(journal_path) {
-        Ok(watcher_pid) => {
-            // Reusable profiles have a stable journal name. Once the watcher starts it owns
-            // that journal; rewriting it could resurrect an already released reservation.
-            if let Some(journal) = guard.journal.as_mut()
-                && !matches!(journal.payload, DesktopSessionPayload::CodexProfile { .. })
-            {
-                journal.watcher_pid = Some(watcher_pid);
-                let _ = write_journal_file(journal_path, journal);
+    let mut watcher_fallback_warn = false;
+    let mut waited_foreground =
+        wait_foreground && wait_for_desktop_session_exit(journal, true).await;
+    if !waited_foreground {
+        match spawn_detached_watcher(&guard.journal_path, &journal.session_id) {
+            Ok(()) => guard.disarm(),
+            Err(_) => {
+                watcher_fallback_warn = true;
+                waited_foreground = wait_for_desktop_session_exit(journal, false).await;
             }
-            guard.disarm();
-            Ok(DesktopLaunchOutcome {
-                kind,
-                headline: headline_text.to_owned(),
-                rows: kv_rows,
-                restored_sessions: None,
-                waited_foreground: false,
-                watcher_fallback_warn: false,
-            })
-        }
-        Err(_) => {
-            if let Some(journal) = guard.journal.as_ref() {
-                wait_for_desktop_session_exit(journal, false).await;
-            }
-            guard.finish();
-            Ok(DesktopLaunchOutcome {
-                kind,
-                headline: headline_text.to_owned(),
-                rows: kv_rows,
-                restored_sessions: None,
-                waited_foreground: true,
-                watcher_fallback_warn: true,
-            })
         }
     }
+    if waited_foreground {
+        guard.finish().await?;
+    }
+    Ok(DesktopLaunchOutcome {
+        kind,
+        headline: headline_text.to_owned(),
+        rows: kv_rows,
+        restored_sessions: None,
+        waited_foreground,
+        watcher_fallback_warn,
+    })
 }
 
-fn spawn_detached_watcher(journal_path: &Path) -> Result<u32, CliError> {
+fn spawn_detached_watcher(journal_path: &Path, session_id: &str) -> Result<(), CliError> {
     let current_exe =
         std::env::current_exe().map_err(|source| CliError::DesktopAppLaunchFailed {
             app: "liftgate watcher",
@@ -166,6 +146,8 @@ fn spawn_detached_watcher(journal_path: &Path) -> Result<u32, CliError> {
     cmd.arg("__desktop-watch")
         .arg("--journal")
         .arg(journal_path)
+        .arg("--session-id")
+        .arg(session_id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -174,8 +156,7 @@ fn spawn_detached_watcher(journal_path: &Path) -> Result<u32, CliError> {
     #[cfg(windows)]
     let _inherit_guard = crate::daemon::StdioInheritGuard::suspend_current();
 
-    let child = cmd
-        .spawn()
+    cmd.spawn()
         .map_err(|source| CliError::DesktopAppLaunchFailed {
             app: "liftgate watcher",
             source: DesktopLaunchError::Spawn {
@@ -186,7 +167,7 @@ fn spawn_detached_watcher(journal_path: &Path) -> Result<u32, CliError> {
     #[cfg(windows)]
     drop(_inherit_guard);
 
-    Ok(child.id())
+    Ok(())
 }
 
 async fn wait_for_desktop_session_exit(
@@ -220,18 +201,18 @@ pub(super) fn is_journal_session_still_running(journal: &DesktopSessionJournal) 
     if journal.tracked_pids.iter().copied().any(is_pid_alive) {
         return true;
     }
-    match journal.kind {
-        DesktopKind::ClaudeDesktop => {
-            !find_running_desktop_pids(DesktopKind::ClaudeDesktop, journal.explicit_bin.as_deref())
-                .is_empty()
+    match &journal.payload {
+        DesktopSessionPayload::CodexProfile {
+            user_data_dir: Some(dir),
+            ..
         }
-        DesktopKind::CodexApp => {
-            if journal.tracked_pids.is_empty() {
-                !find_running_desktop_pids(DesktopKind::CodexApp, journal.explicit_bin.as_deref())
-                    .is_empty()
-            } else {
-                false
-            }
+        | DesktopSessionPayload::CodexApp {
+            user_data_dir: dir, ..
+        } => is_electron_profile_locked(dir),
+        DesktopSessionPayload::CodexProfile { .. } if !journal.tracked_pids.is_empty() => false,
+        DesktopSessionPayload::CodexProfile { .. }
+        | DesktopSessionPayload::ClaudeDesktop { .. } => {
+            !find_running_desktop_pids(journal.kind, journal.explicit_bin.as_deref()).is_empty()
         }
     }
 }

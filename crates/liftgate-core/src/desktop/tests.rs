@@ -176,7 +176,8 @@ fn cross_platform_claude_desktop_paths_cover_macos_linux_and_windows_msix() {
 
 #[test]
 fn seed_ephemeral_codex_home_preserves_source_dir_and_never_copies_chatgpt_oauth_tokens() {
-    let tmp = std::env::temp_dir().join(format!("lg-codex-app-seed-{}", Uuid::new_v4()));
+    // A relative --state-dir must generate a catalog path usable from the app's own cwd.
+    let tmp = PathBuf::from(format!("lg-codex-app-seed-{}", Uuid::new_v4()));
     let fake_user_codex = tmp.join("dot-codex");
     let ephemeral_home = tmp.join("ephemeral-home");
     fs::create_dir_all(&fake_user_codex).unwrap();
@@ -222,6 +223,18 @@ fn seed_ephemeral_codex_home_preserves_source_dir_and_never_copies_chatgpt_oauth
     assert!(merged.contains("remote_control = false"));
     assert!(merged.contains("[mcp_servers.demo]"));
     assert!(!merged.contains("keyring"));
+
+    let catalog_value = merged
+        .lines()
+        .find_map(|line| line.strip_prefix("model_catalog_json = "))
+        .unwrap();
+    let catalog: String = serde_json::from_str(catalog_value).unwrap();
+    assert_eq!(
+        Path::new(&catalog),
+        dunce::canonicalize(&ephemeral_home)
+            .unwrap()
+            .join("agy-models.json")
+    );
 
     let written_auth: Value =
         serde_json::from_slice(&fs::read(ephemeral_home.join("auth.json")).unwrap()).unwrap();
@@ -407,8 +420,8 @@ fn claude_desktop_3p_session_surgically_restores_and_keeps_concurrent_mcp_edits(
     let _ = fs::remove_dir_all(&tmp);
 }
 
-#[test]
-fn interrupted_legacy_home_can_be_reopened_without_a_late_watcher_erasing_the_new_launch() {
+#[tokio::test(start_paused = true)]
+async fn interrupted_legacy_home_can_be_reopened_without_a_late_watcher_erasing_the_new_launch() {
     let id = Uuid::new_v4().simple().to_string();
     let root = std::env::temp_dir().join(format!("lg-profile-test-{id}"));
     let paths = StatePaths::resolve(Some(root.clone())).unwrap();
@@ -429,7 +442,7 @@ fn interrupted_legacy_home_can_be_reopened_without_a_late_watcher_erasing_the_ne
         "payload": {"session_type": "codex-app", "session_dir": dir, "user_data_dir": dir.join("user-data"), "ephemeral_user_data": true}
     })).unwrap();
     write_journal_file(&path, &old).unwrap();
-    cleanup_session_journal(&path, &old);
+    cleanup_session_journal(&path, &old).unwrap();
     assert!(!home.join("auth.json").exists());
     let inventory = launcher_storage(&paths, false).unwrap();
     assert!(
@@ -442,14 +455,23 @@ fn interrupted_legacy_home_can_be_reopened_without_a_late_watcher_erasing_the_ne
 
     let current = DesktopSessionJournal {
         session_id: Uuid::new_v4().to_string(),
-        payload: DesktopSessionPayload::CodexProfile { session_dir: dir },
+        payload: DesktopSessionPayload::CodexProfile {
+            session_dir: dir,
+            user_data_dir: None,
+        },
         ..old.clone()
     };
     write_journal_file(&path, &current).unwrap();
     fs::write(home.join("auth.json"), b"second launch").unwrap();
-    cleanup_session_journal(&path, &old);
+    run_desktop_watch(DesktopWatchArgs {
+        journal: path.clone(),
+        session_id: Some(old.session_id.clone()),
+    })
+    .await
+    .unwrap();
+    cleanup_session_journal(&path, &old).unwrap();
     assert_eq!(fs::read(home.join("auth.json")).unwrap(), b"second launch");
-    cleanup_session_journal(&path, &current);
+    cleanup_session_journal(&path, &current).unwrap();
     assert_eq!(
         fs::read(home.join("state.sqlite")).unwrap(),
         b"original index"

@@ -244,7 +244,7 @@ pub fn force_restore_claude_desktop_sessions(state_paths: &StatePaths) -> Result
         if let Ok(journal) = read_journal_file(&path)
             && journal.kind == DesktopKind::ClaudeDesktop
         {
-            cleanup_session_journal(&path, &journal);
+            cleanup_session_journal(&path, &journal)?;
             count = count.saturating_add(1);
         }
     }

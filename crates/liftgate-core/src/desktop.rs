@@ -230,6 +230,8 @@ enum DesktopSessionPayload {
     // A distinct tag prevents older watchers from treating a persistent home as disposable.
     CodexProfile {
         session_dir: PathBuf,
+        #[serde(default)]
+        user_data_dir: Option<PathBuf>,
     },
     ClaudeDesktop {
         backups: Vec<ClaudePathSetBackup>,
@@ -253,7 +255,7 @@ struct DesktopSessionJournal {
 
 struct ForegroundJournalGuard {
     journal_path: PathBuf,
-    journal: Option<DesktopSessionJournal>,
+    journal: DesktopSessionJournal,
     armed: bool,
 }
 
@@ -261,7 +263,7 @@ impl ForegroundJournalGuard {
     fn new(journal_path: PathBuf, journal: DesktopSessionJournal) -> Self {
         Self {
             journal_path,
-            journal: Some(journal),
+            journal,
             armed: true,
         }
     }
@@ -270,22 +272,17 @@ impl ForegroundJournalGuard {
         self.armed = false;
     }
 
-    fn finish(&mut self) {
-        if self.armed {
-            self.armed = false;
-            if let Some(journal) = self.journal.take() {
-                cleanup_session_journal(&self.journal_path, &journal);
-            }
-        }
+    async fn finish(&mut self) -> Result<(), CliError> {
+        finish_session_journal(&self.journal_path, &self.journal).await?;
+        self.disarm();
+        Ok(())
     }
 }
 
 impl Drop for ForegroundJournalGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(journal) = self.journal.take()
-        {
-            cleanup_session_journal(&self.journal_path, &journal);
+        if self.armed {
+            let _ = cleanup_session_journal(&self.journal_path, &self.journal);
         }
     }
 }
@@ -335,7 +332,7 @@ pub fn sweep_stale_desktop_sessions(state_paths: &StatePaths) {
             if is_journal_session_still_running(&journal) {
                 continue;
             }
-            cleanup_session_journal(&path, &journal);
+            let _ = cleanup_session_journal(&path, &journal);
         }
     }
 
@@ -377,7 +374,7 @@ async fn retire_legacy_v1_codex_app_sessions(state_paths: &StatePaths) {
                 pids_to_stop.push(watcher);
             }
             terminate_specific_pids(&pids_to_stop).await;
-            cleanup_session_journal(&path, &journal);
+            let _ = cleanup_session_journal(&path, &journal);
         }
     }
 

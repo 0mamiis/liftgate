@@ -37,6 +37,11 @@ pub fn seed_codex_home(
         source,
     })?;
 
+    // Codex may read the generated configuration from a different working directory.
+    let codex_home = dunce::canonicalize(codex_home).map_err(|source| CliError::StateIo {
+        path: codex_home.to_owned(),
+        source,
+    })?;
     let catalog_path = codex_home.join("agy-models.json");
     write_file_atomic(&catalog_path, catalog_bytes, false)?;
 

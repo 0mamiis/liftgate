@@ -533,6 +533,9 @@ pub enum CliError {
     )]
     CodexProfileInUse { path: PathBuf },
 
+    #[error("Claude Desktop profile is in use (`{path}`). Close its window before reopening it.")]
+    ClaudeProfileInUse { path: PathBuf },
+
     #[error("failed to launch `{app}`")]
     DesktopAppLaunchFailed {
         app: &'static str,

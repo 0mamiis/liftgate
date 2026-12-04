@@ -227,6 +227,10 @@ pub struct DesktopWatchArgs {
     /// Path to the desktop session journal file.
     #[arg(long)]
     pub journal: PathBuf,
+
+    /// Launch that owns this journal. Omitted by older launchers.
+    #[arg(long)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]

@@ -209,7 +209,7 @@ lg claude-desktop --restore                 # manually replay rollback journals 
   MSIX packages on Windows via headless in-container `Invoke-CommandInDesktopPackage`
   so `CODEX_HOME` survives the COM boundary while preserving `HOME` /
   `USERPROFILE` / `APPDATA` for child `git`, `cargo`, and `ssh` shells).
-- The dashboard’s **Launcher data** page lists data directories on the gateway host. A loopback dashboard also shows recent titles from the Codex CLI and Codex App indexes. Use `lg cxa --history-profile <ID>` to reopen a surviving older home in place. Older homes already deleted on exit cannot be recovered by Liftgate.
+- The dashboard’s **Launcher data** page lists data directories on the gateway host. When opened on the loopback gateway’s own origin, the dashboard also shows recent titles from the Codex CLI and Codex App indexes. Use `lg cxa --history-profile <ID>` to reopen a surviving older home in place. Older homes already deleted on exit cannot be recovered by Liftgate.
 - **Claude Desktop (`lg cd` or `lg ccd`)** snapshots existing `Claude` / `Claude-3p` state
   into an atomic rollback journal (`~/.liftgate/desktop-journals/`), activates a
   scoped Third-Party Inference (`deploymentMode: "3p"`) profile pointed at

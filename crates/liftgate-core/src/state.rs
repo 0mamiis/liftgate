@@ -229,13 +229,13 @@ impl StatePaths {
     pub fn ensure_desktop_journals_dir(&self) -> Result<PathBuf, CliError> {
         let dir = self.desktop_journals_dir();
         ensure_private_dir(&dir)?;
-        Ok(canonicalize_clean(&dir))
+        dunce::canonicalize(&dir).map_err(|source| CliError::StateIo { path: dir, source })
     }
 
     pub fn ensure_desktop_sessions_dir(&self) -> Result<PathBuf, CliError> {
         let dir = self.desktop_dir().join("sessions");
         ensure_private_dir(&dir)?;
-        Ok(canonicalize_clean(&dir))
+        dunce::canonicalize(&dir).map_err(|source| CliError::StateIo { path: dir, source })
     }
 
     pub fn prepare_log_file_for_spawn(&self) -> Result<File, CliError> {
