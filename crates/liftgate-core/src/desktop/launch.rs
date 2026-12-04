@@ -1,6 +1,6 @@
 use super::*;
 
-/// Launches **Codex App** routed through Liftgate with an isolated ephemeral `CODEX_HOME`.
+/// Launches **Codex App** routed through Liftgate with an persistent, isolated `CODEX_HOME`.
 pub async fn launch_codex_app(
     state_paths: &StatePaths,
     args: CodexAppArgs,
@@ -75,19 +75,91 @@ pub async fn launch_codex_app(
 
     let session_id = Uuid::new_v4().simple().to_string();
     let sessions_root = state_paths.ensure_desktop_sessions_dir()?;
-    let session_dir = sessions_root.join(format!("codex-app-{session_id}"));
+    let profile_id = args.history_profile.map(|id| id.simple().to_string());
+    let name = if args.ephemeral {
+        format!("disposable-{session_id}")
+    } else {
+        profile_id.as_ref().map_or_else(
+            || DEFAULT_CODEX_PROFILE.to_owned(),
+            |id| format!("codex-app-{id}"),
+        )
+    };
+    let session_dir = sessions_root.join(&name);
     let codex_home = session_dir.join("codex-home");
-    fs::create_dir_all(&codex_home).map_err(|source| CliError::StateIo {
-        path: codex_home.clone(),
-        source,
-    })?;
-    let codex_home = canonicalize_clean(&codex_home);
-
-    let source_codex_dir = user_home_dir().ok().map(|h| h.join(".codex"));
+    if redirected_codex_home(&session_dir, &codex_home) {
+        return Err(CliError::StateIo {
+            path: codex_home,
+            source: std::io::Error::other("expected a physical Liftgate profile directory"),
+        });
+    }
+    if profile_id.is_some() {
+        fs::read_dir(&codex_home).map_err(|source| CliError::StateIo {
+            path: codex_home.clone(),
+            source,
+        })?;
+    }
+    let user_data_dir = if args.ephemeral || profile_id.is_some() {
+        session_dir.join("user-data")
+    } else {
+        state_paths
+            .desktop_dir()
+            .join(CODEX_APP_ISOLATED_PROFILE_DIR)
+    };
+    let journal_path = state_paths
+        .ensure_desktop_journals_dir()?
+        .join(format!("{name}.json"));
+    let initial_journal = DesktopSessionJournal {
+        session_id,
+        kind: DesktopKind::CodexApp,
+        created_at_unix_ms: now_unix_ms(),
+        launcher_pid: std::process::id(),
+        watcher_pid: None,
+        tracked_pids: Vec::new(),
+        explicit_bin: args.codex_app_bin.clone(),
+        payload: if args.ephemeral {
+            DesktopSessionPayload::CodexApp {
+                session_dir: session_dir.clone(),
+                user_data_dir: user_data_dir.clone(),
+                ephemeral_user_data: true,
+                disposable: true,
+            }
+        } else {
+            DesktopSessionPayload::CodexProfile {
+                session_dir: session_dir.clone(),
+            }
+        },
+    };
+    if args.restart_app && !args.ephemeral {
+        // A detached watcher waits for two dead-process samples before releasing the profile.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while journal_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    {
+        let _lock = if args.ephemeral {
+            None
+        } else {
+            Some(lock_codex_profiles(&journal_path)?)
+        };
+        if journal_path
+            .try_exists()
+            .map_err(|source| CliError::StateIo {
+                path: journal_path.clone(),
+                source,
+            })?
+            || (!args.ephemeral && is_electron_profile_locked(&user_data_dir))
+        {
+            return Err(CliError::CodexProfileInUse { path: codex_home });
+        }
+        write_journal_file(&journal_path, &initial_journal)?;
+    }
+    let mut guard = ForegroundJournalGuard::new(journal_path.clone(), initial_journal);
+    let source_codex_dir = native_codex_home()?;
     let scoped_base_url = target.scoped_base_url();
-    seed_ephemeral_codex_home(
+    seed_codex_home(
         &codex_home,
-        source_codex_dir.as_deref(),
+        Some(&source_codex_dir),
         &scoped_base_url,
         &primary_model,
         &auth_token,
@@ -96,41 +168,12 @@ pub async fn launch_codex_app(
         args.no_code_mode,
         args.code_mode_only,
     )?;
-
-    let persistent_user_data = state_paths
-        .desktop_dir()
-        .join(CODEX_APP_ISOLATED_PROFILE_DIR);
-    let use_ephemeral_profile = args.ephemeral || is_electron_profile_locked(&persistent_user_data);
-    let user_data_dir = if use_ephemeral_profile {
-        session_dir.join("user-data")
-    } else {
-        persistent_user_data
-    };
     fs::create_dir_all(&user_data_dir).map_err(|source| CliError::StateIo {
         path: user_data_dir.clone(),
         source,
     })?;
+
     let user_data_dir = canonicalize_clean(&user_data_dir);
-
-    let journals_dir = state_paths.ensure_desktop_journals_dir()?;
-    let journal_path = journals_dir.join(format!("codex-app-{session_id}.json"));
-    let initial_journal = DesktopSessionJournal {
-        session_id: session_id.clone(),
-        kind: DesktopKind::CodexApp,
-        created_at_unix_ms: now_unix_ms(),
-        launcher_pid: std::process::id(),
-        watcher_pid: None,
-        tracked_pids: Vec::new(),
-        explicit_bin: args.codex_app_bin.clone(),
-        payload: DesktopSessionPayload::CodexApp {
-            session_dir: session_dir.clone(),
-            user_data_dir: user_data_dir.clone(),
-            ephemeral_user_data: use_ephemeral_profile,
-        },
-    };
-    write_journal_file(&journal_path, &initial_journal)?;
-    let mut guard = ForegroundJournalGuard::new(journal_path.clone(), initial_journal);
-
     let mut launch_args = Vec::with_capacity(1 + args.passthrough_args.len());
     if !args
         .passthrough_args
@@ -150,6 +193,10 @@ pub async fn launch_codex_app(
     );
     let mut extra_env: Vec<(String, String)> = vec![
         ("CODEX_HOME".to_owned(), codex_home.display().to_string()),
+        (
+            "CODEX_SQLITE_HOME".to_owned(),
+            codex_home.display().to_string(),
+        ),
         ("AGY_GATEWAY_API_KEY".to_owned(), auth_token),
         ("NO_PROXY".to_owned(), merged_no_proxy.clone()),
         ("no_proxy".to_owned(), merged_no_proxy),
@@ -180,7 +227,7 @@ pub async fn launch_codex_app(
             ("Gateway", format!("{}/v1", target.client.base_url())),
             ("Default Model", primary_model),
             ("Code Mode", tool_mode.to_owned()),
-            ("Ephemeral CODEX_HOME", codex_home.display().to_string()),
+            ("CODEX_HOME", codex_home.display().to_string()),
             ("Isolated Profile", user_data_dir.display().to_string()),
         ],
     )

@@ -4,13 +4,36 @@ pub(super) fn cleanup_session_journal(journal_path: &Path, journal: &DesktopSess
     match &journal.payload {
         DesktopSessionPayload::CodexApp {
             session_dir,
-            user_data_dir,
-            ephemeral_user_data,
+            disposable: true,
+            ..
         } => {
-            if *ephemeral_user_data {
-                remove_dir_all_best_effort(user_data_dir);
-            }
             remove_dir_all_best_effort(session_dir);
+        }
+        DesktopSessionPayload::CodexProfile { session_dir }
+        | DesktopSessionPayload::CodexApp { session_dir, .. } => {
+            // The foreground process, watcher and crash sweep may all have observed the same
+            // journal. A late cleanup must never remove the next launch's credentials.
+            let Ok(_lock) = lock_codex_profiles(journal_path) else {
+                return;
+            };
+            if !read_journal_file(journal_path)
+                .is_ok_and(|current| current.session_id == journal.session_id)
+            {
+                return;
+            }
+            let home = session_dir.join("codex-home");
+            if redirected_codex_home(session_dir, &home) {
+                return;
+            }
+            for name in ["auth.json", "config.toml", "agy-models.json"] {
+                if let Err(err) = fs::remove_file(home.join(name))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return;
+                }
+            }
+            let _ = fs::remove_file(journal_path);
+            return;
         }
         DesktopSessionPayload::ClaudeDesktop { backups } => {
             restore_claude_desktop_backups(backups);
@@ -19,9 +42,23 @@ pub(super) fn cleanup_session_journal(journal_path: &Path, journal: &DesktopSess
     let _ = fs::remove_file(journal_path);
 }
 
+pub(super) fn lock_codex_profiles(journal_path: &Path) -> Result<File, CliError> {
+    let path = journal_path.with_extension("lock");
+    let open_locked = || {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        Ok(file)
+    };
+    open_locked().map_err(|source| CliError::StateIo { path, source })
+}
+
 pub(super) fn restore_or_unlink_new_config_file(path: &Path, key_to_strip: &str) {
     let Ok(mut obj) = read_json_object_or_empty(path) else {
-        let _ = fs::remove_file(path);
         return;
     };
     obj.remove(key_to_strip);

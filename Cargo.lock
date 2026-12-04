@@ -965,6 +965,7 @@ dependencies = [
  "liftgate-auto-update",
  "liftgate-desktop-catalog",
  "liftgate-harness",
+ "liftgate-launcher-history",
  "liftgate-server",
  "liftgate-types",
  "serde",
@@ -1023,6 +1024,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "liftgate-launcher-history"
+version = "0.3.17"
+dependencies = [
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -1116,6 +1126,7 @@ dependencies = [
  "liftgate-context-capture",
  "liftgate-desktop-catalog",
  "liftgate-grounding-redirect",
+ "liftgate-launcher-history",
  "liftgate-media-retention",
  "liftgate-provider-http",
  "liftgate-provider-quota",

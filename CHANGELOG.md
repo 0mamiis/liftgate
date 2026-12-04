@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Codex App reopens its saved Liftgate home across launches. Use `--ephemeral` for a disposable window. Claude Desktop (`lg cd` or `lg ccd`) keeps conversations created on its first 3P launch.
+- The dashboard lists launcher data directories and commands to reopen surviving Codex App profiles. Loopback dashboards also show recently indexed Codex conversation titles. Routing and context optimization now have separate sidebar entries.
+
 ## [0.3.17] - 2026-12-04
 
 ### Fixed

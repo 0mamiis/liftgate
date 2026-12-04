@@ -3,7 +3,7 @@
 //! # Architecture
 //!
 //! - **Codex App** (`Codex.app` / `OpenAI.Codex` MSIX / `codex-desktop`):
-//!   - Synthesizes an isolated physical `CODEX_HOME` under `~/.liftgate/desktop/sessions/`
+//!   - Reuses an isolated physical `CODEX_HOME` under `~/.liftgate/desktop/sessions/`
 //!     containing `config.toml` (merged read-only from `~/.codex/config.toml` with
 //!     `cli_auth_credentials_store = "file"`, `forced_login_method = "api"`, and inline
 //!     `[model_providers.agy]` bearer routing), `agy-models.json`, and a dedicated API-key
@@ -116,6 +116,7 @@ pub const LIFTGATE_CLAUDE_3P_PROFILE_ID: &str = "00000000-0000-4000-8000-0000008
 /// Human-readable profile name shown in Claude Desktop while the Liftgate session is active.
 pub const LIFTGATE_CLAUDE_3P_PROFILE_NAME: &str = "Liftgate (Antigravity ACP)";
 
+use liftgate_launcher_history::DEFAULT_CODEX_PROFILE;
 const CODEX_APP_ISOLATED_PROFILE_DIR: &str = "codex-app-isolated";
 const LEGACY_V1_CODEX_APP_PROFILE_DIR: &str = "codex-app";
 const CLAUDE_DESKTOP_CONFIG_FILENAME: &str = "claude_desktop_config.json";
@@ -223,6 +224,12 @@ enum DesktopSessionPayload {
         session_dir: PathBuf,
         user_data_dir: PathBuf,
         ephemeral_user_data: bool,
+        #[serde(default)]
+        disposable: bool,
+    },
+    // A distinct tag prevents older watchers from treating a persistent home as disposable.
+    CodexProfile {
+        session_dir: PathBuf,
     },
     ClaudeDesktop {
         backups: Vec<ClaudePathSetBackup>,
@@ -405,3 +412,6 @@ use platform_launch::*;
 
 mod processes;
 pub use processes::*;
+
+mod storage;
+pub(crate) use storage::launcher_storage;

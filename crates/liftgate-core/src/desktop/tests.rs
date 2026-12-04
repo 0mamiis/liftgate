@@ -374,12 +374,30 @@ fn claude_desktop_3p_session_surgically_restores_and_keeps_concurrent_mcp_edits(
     )
     .unwrap();
 
-    // Restore session and assert zero Liftgate residue while keeping user's concurrent edit.
+    let history = paths.threep_dir.join("conversations");
+    fs::create_dir(&history).unwrap();
+    fs::write(history.join("saved"), "first conversation").unwrap();
+    let mut meta = read_json_object_or_empty(&paths.meta_path).unwrap();
+    meta.get_mut("entries")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "personal"}));
+    meta.insert("appliedId".into(), json!("personal"));
+    write_json_object_atomic(&paths.meta_path, &meta, false).unwrap();
+
     restore_claude_desktop_backups(&backups);
 
-    assert!(!paths.threep_dir.exists());
+    assert_eq!(
+        fs::read(history.join("saved")).unwrap(),
+        b"first conversation"
+    );
+    assert!(!paths.profile_path.exists());
+    let restored_meta = read_json_object_or_empty(&paths.meta_path).unwrap();
+    assert_eq!(restored_meta["entries"], json!([{"id": "personal"}]));
+    assert_eq!(restored_meta["appliedId"], "personal");
     let restored_cfg = read_json_object_or_empty(&paths.normal_config_path).unwrap();
-    assert!(!restored_cfg.contains_key("deploymentMode"));
+    assert_eq!(restored_cfg["deploymentMode"], "1p");
     assert!(restored_cfg.contains_key("mcpServers"));
     assert_eq!(
         restored_cfg.get("preferences"),
@@ -387,4 +405,54 @@ fn claude_desktop_3p_session_surgically_restores_and_keeps_concurrent_mcp_edits(
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn interrupted_legacy_home_can_be_reopened_without_a_late_watcher_erasing_the_new_launch() {
+    let id = Uuid::new_v4().simple().to_string();
+    let root = std::env::temp_dir().join(format!("lg-profile-test-{id}"));
+    let paths = StatePaths::resolve(Some(root.clone())).unwrap();
+    let dir = paths
+        .ensure_desktop_sessions_dir()
+        .unwrap()
+        .join(format!("codex-app-{id}"));
+    let home = dir.join("codex-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("state.sqlite"), b"original index").unwrap();
+    fs::write(home.join("auth.json"), b"first launch").unwrap();
+    let path = paths
+        .ensure_desktop_journals_dir()
+        .unwrap()
+        .join(format!("codex-app-{id}.json"));
+    let old: DesktopSessionJournal = serde_json::from_value(json!({
+        "session_id": id, "kind": "codex-app", "created_at_unix_ms": 0, "launcher_pid": 0,
+        "payload": {"session_type": "codex-app", "session_dir": dir, "user_data_dir": dir.join("user-data"), "ephemeral_user_data": true}
+    })).unwrap();
+    write_journal_file(&path, &old).unwrap();
+    cleanup_session_journal(&path, &old);
+    assert!(!home.join("auth.json").exists());
+    let inventory = launcher_storage(&paths, false).unwrap();
+    assert!(
+        inventory
+            .directories
+            .iter()
+            .any(|row| row.profile_id.as_deref() == Some(&id)
+                && canonicalize_clean(&row.path) == home)
+    );
+
+    let current = DesktopSessionJournal {
+        session_id: Uuid::new_v4().to_string(),
+        payload: DesktopSessionPayload::CodexProfile { session_dir: dir },
+        ..old.clone()
+    };
+    write_journal_file(&path, &current).unwrap();
+    fs::write(home.join("auth.json"), b"second launch").unwrap();
+    cleanup_session_journal(&path, &old);
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), b"second launch");
+    cleanup_session_journal(&path, &current);
+    assert_eq!(
+        fs::read(home.join("state.sqlite")).unwrap(),
+        b"original index"
+    );
+    fs::remove_dir_all(root).unwrap();
 }

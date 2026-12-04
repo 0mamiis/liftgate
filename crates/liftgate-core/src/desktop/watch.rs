@@ -104,10 +104,10 @@ pub(super) async fn finalize_or_watch_session(
         write_journal_file(journal_path, journal)?;
     }
 
-    if wait_foreground {
-        if let Some(journal) = guard.journal.as_ref() {
-            wait_for_desktop_session_exit(journal, true).await;
-        }
+    if wait_foreground
+        && let Some(journal) = guard.journal.as_ref()
+        && wait_for_desktop_session_exit(journal, true).await
+    {
         guard.finish();
         return Ok(DesktopLaunchOutcome {
             kind,
@@ -121,7 +121,11 @@ pub(super) async fn finalize_or_watch_session(
 
     match spawn_detached_watcher(journal_path) {
         Ok(watcher_pid) => {
-            if let Some(journal) = guard.journal.as_mut() {
+            // Reusable profiles have a stable journal name. Once the watcher starts it owns
+            // that journal; rewriting it could resurrect an already released reservation.
+            if let Some(journal) = guard.journal.as_mut()
+                && !matches!(journal.payload, DesktopSessionPayload::CodexProfile { .. })
+            {
                 journal.watcher_pid = Some(watcher_pid);
                 let _ = write_journal_file(journal_path, journal);
             }
@@ -137,7 +141,7 @@ pub(super) async fn finalize_or_watch_session(
         }
         Err(_) => {
             if let Some(journal) = guard.journal.as_ref() {
-                wait_for_desktop_session_exit(journal, true).await;
+                wait_for_desktop_session_exit(journal, false).await;
             }
             guard.finish();
             Ok(DesktopLaunchOutcome {
@@ -185,13 +189,16 @@ fn spawn_detached_watcher(journal_path: &Path) -> Result<u32, CliError> {
     Ok(child.id())
 }
 
-async fn wait_for_desktop_session_exit(journal: &DesktopSessionJournal, honor_ctrl_c: bool) {
+async fn wait_for_desktop_session_exit(
+    journal: &DesktopSessionJournal,
+    honor_ctrl_c: bool,
+) -> bool {
     let mut consecutive_dead_checks: u8 = 0;
     loop {
         if !is_journal_session_still_running(journal) {
             consecutive_dead_checks = consecutive_dead_checks.saturating_add(1);
             if consecutive_dead_checks >= 2 {
-                break;
+                return true;
             }
         } else {
             consecutive_dead_checks = 0;
@@ -200,7 +207,7 @@ async fn wait_for_desktop_session_exit(journal: &DesktopSessionJournal, honor_ct
         if honor_ctrl_c {
             tokio::select! {
                 biased;
-                _ = tokio::signal::ctrl_c() => break,
+                _ = tokio::signal::ctrl_c() => return false,
                 () = tokio::time::sleep(Duration::from_millis(600)) => {}
             }
         } else {

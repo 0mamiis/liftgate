@@ -156,7 +156,7 @@ impl HarnessSubcommand {
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "claude" | "cc" => Some(Self::Claude),
-            "claude-desktop" | "cd" | "claude-app" => Some(Self::ClaudeDesktop),
+            "claude-desktop" | "cd" | "ccd" | "claude-app" => Some(Self::ClaudeDesktop),
             "codex" | "cx" | "x" => Some(Self::Codex),
             "codex-app" | "cxa" | "codex-desktop" => Some(Self::CodexApp),
             "opencode" | "oc" => Some(Self::Opencode),
@@ -240,6 +240,7 @@ fn harness_value_flags(kind: HarnessSubcommand) -> &'static [&'static str] {
             "--model",
             "--codex-bin",
             "--codex-app-bin",
+            "--history-profile",
         ],
         HarnessSubcommand::CodexApp => &[
             "--state-dir",
@@ -253,6 +254,7 @@ fn harness_value_flags(kind: HarnessSubcommand) -> &'static [&'static str] {
             "--model",
             "--codex-bin",
             "--codex-app-bin",
+            "--history-profile",
         ],
         HarnessSubcommand::Opencode => &[
             "--state-dir",
