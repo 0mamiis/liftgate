@@ -9,6 +9,11 @@ repository.workspace = true
 
 [features]
 default = []
+bench-alloc = []
 
 [dependencies]
 serde.workspace = true
+
+[[bench]]
+name = "wheel"
+harness = false
