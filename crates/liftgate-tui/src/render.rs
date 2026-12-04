@@ -189,7 +189,9 @@ pub async fn run_status(state_paths: &StatePaths, args: StatusArgs) -> Result<()
 
     let pill_tone = match report.mode {
         GatewayStatusMode::Managed => Tone::Ok,
-        GatewayStatusMode::External | GatewayStatusMode::Remote => Tone::Info,
+        GatewayStatusMode::Starting | GatewayStatusMode::External | GatewayStatusMode::Remote => {
+            Tone::Info
+        }
         GatewayStatusMode::Offline => Tone::Err,
     };
     ui::banner(

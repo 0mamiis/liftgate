@@ -56,8 +56,10 @@ pub async fn entry() -> ExitCode {
         }
     };
 
-    let is_foreground_server = matches!(parsed.command, Some(Commands::Serve(_)))
-        || (parsed.command.is_none() && !bare_interactive_invocation);
+    let is_foreground_server = matches!(
+        parsed.command,
+        Some(Commands::Serve(_) | Commands::InternalDaemonServe)
+    ) || (parsed.command.is_none() && !bare_interactive_invocation);
     let default_level = if is_foreground_server { "info" } else { "warn" };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
@@ -117,6 +119,10 @@ async fn dispatch(
         }
         Some(Commands::Top(args)) => {
             tui::run_top(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::InternalDaemonServe) => {
+            serve::run_managed_serve(&state_paths).await?;
             Ok(0)
         }
         Some(Commands::Serve(args)) => {
