@@ -33,7 +33,7 @@ use crate::harness::{
 };
 use crate::serve::{ENV_ALLOW_NO_AGY, ENV_SHUTDOWN_TOKEN, active_embedded_ui};
 use crate::state::{
-    DaemonState, EffectiveTargetMode, StatePaths, format_connect_url, now_unix_ms,
+    DaemonPhase, DaemonState, EffectiveTargetMode, StatePaths, format_connect_url, now_unix_ms,
     resolve_effective_agy_auto_update, resolve_effective_agy_bin, resolve_effective_agy_proxy,
     resolve_effective_capture_full_context, resolve_effective_lg_auto_update,
     resolve_effective_low_cache_capture_payload, resolve_effective_low_cache_threshold_bps,
@@ -100,6 +100,26 @@ pub async fn start_daemon_with_options(
     force_restart: bool,
     allow_missing_agy: bool,
 ) -> Result<DaemonStartOutcome, CliError> {
+    let control = registration::control_lock(state_paths).await?;
+    start_locked(
+        state_paths,
+        explicit_exe,
+        serve,
+        force_restart,
+        allow_missing_agy,
+        control,
+    )
+    .await
+}
+
+pub(crate) async fn start_locked(
+    state_paths: &StatePaths,
+    explicit_exe: Option<&Path>,
+    serve: ServeArgs,
+    force_restart: bool,
+    allow_missing_agy: bool,
+    control: File,
+) -> Result<DaemonStartOutcome, CliError> {
     let settings = state_paths.read_settings()?;
     let effective_proxy = resolve_effective_agy_proxy(serve.agy_proxy.as_deref(), &settings)?;
     let effective_auto_update = resolve_effective_agy_auto_update(
@@ -146,14 +166,16 @@ pub async fn start_daemon_with_options(
     )?;
 
     let existing_daemon = state_paths.read_daemon()?;
-    if !force_restart
-        && let Some(existing) = &existing_daemon
-        && is_pid_alive(existing.pid)
-    {
+    let live = match &existing_daemon {
+        Some(d) if registration::active_or_launching(state_paths, d)? => Some(d),
+        _ => None,
+    };
+    if !force_restart && let Some(existing) = live {
         let existing_client = GatewayClient::new(existing.listen, existing.api_key.clone());
-        if existing_client
-            .check_health(Duration::from_millis(800))
-            .await
+        if existing.phase.is_starting()
+            || existing_client
+                .check_health(Duration::from_millis(800))
+                .await
         {
             let requested_key = normalize_optional_api_key(serve.api_key.as_deref());
             let config_matches = existing.listen == serve.listen
@@ -179,6 +201,10 @@ pub async fn start_daemon_with_options(
                 && existing.max_idle_sessions == serve.max_idle_sessions
                 && existing.max_stored_responses == serve.max_stored_responses
                 && existing.turn_timeout_secs == serve.turn_timeout_secs;
+            drop(control);
+            if existing.phase.is_starting() {
+                return wait_for_daemon(state_paths, existing, None, config_matches).await;
+            }
             let live_model_count = existing_client.fetch_models().await.map_or(0, |m| m.len());
             return Ok(DaemonStartOutcome {
                 daemon: existing.clone(),
@@ -206,27 +232,22 @@ pub async fn start_daemon_with_options(
         return Err(CliError::AgyBinaryNotFound);
     }
 
-    let existing_owns_target_listen = existing_daemon
-        .as_ref()
-        .is_some_and(|d| is_pid_alive(d.pid) && d.listen == serve.listen);
-    if !existing_owns_target_listen {
-        let pre_probe = GatewayClient::new(serve.listen, serve.api_key.clone());
-        if pre_probe.check_health(Duration::from_millis(500)).await {
-            return Err(CliError::PortOccupiedUnmanaged { addr: serve.listen });
+    // Check all requested sockets before stopping a managed gateway on another address.
+    // Binding again in the child is authoritative if another process wins the race.
+    for addr in std::iter::once(serve.listen).chain(serve.ui_listen.filter(|&a| a != serve.listen))
+    {
+        if !live.is_some_and(|d| d.listen == addr || d.ui_listen == Some(addr)) {
+            std::net::TcpListener::bind(addr).map_err(|source| {
+                if source.kind() == io::ErrorKind::AddrInUse {
+                    CliError::PortOccupiedUnmanaged { addr }
+                } else {
+                    CliError::BindListener { addr, source }
+                }
+            })?;
         }
     }
-
-    if let Some(existing) = existing_daemon {
-        if is_pid_alive(existing.pid) {
-            let _ = stop_daemon(state_paths).await?;
-        } else {
-            state_paths.remove_daemon()?;
-        }
-    }
-
-    let probe = GatewayClient::new(serve.listen, serve.api_key.clone());
-    if probe.check_health(Duration::from_millis(400)).await {
-        return Err(CliError::PortOccupiedUnmanaged { addr: serve.listen });
+    if existing_daemon.is_some() {
+        stop_locked(state_paths).await?;
     }
 
     let log_out = state_paths.prepare_log_file_for_spawn()?;
@@ -245,93 +266,21 @@ pub async fn start_daemon_with_options(
     let mut cmd = Command::new(&exe_path);
     cmd.arg("--state-dir")
         .arg(state_paths.root())
-        .arg("serve")
-        .arg("--listen")
-        .arg(serve.listen.to_string())
-        .arg("--agy-proxy")
-        .arg(effective_proxy.as_ref().map_or("off", ProxyUrl::as_str))
-        .arg("--vision-offload")
-        .arg(if effective_vision_offload {
-            "true"
-        } else {
-            "false"
-        })
-        .arg("--mcp-tool-bridge")
-        .arg(if effective_mcp_tool_bridge {
-            "true"
-        } else {
-            "false"
-        })
-        .arg("--max-low-cache-records")
-        .arg(effective_max_low_cache_records.get().to_string())
-        .arg("--low-cache-threshold-pct")
-        .arg((effective_low_cache_threshold_bps.get() / 100).to_string())
-        .arg("--low-cache-capture-payload")
-        .arg(if effective_low_cache_capture_payload {
-            "true"
-        } else {
-            "false"
-        })
-        .arg("--capture-full-context")
-        .arg(if effective_capture_full_context {
-            "true"
-        } else {
-            "false"
-        })
-        .arg("--max-context-captures")
-        .arg(effective_max_context_captures.get().to_string())
-        .arg("--max-context-capture-mib")
-        .arg(effective_max_context_capture_mib.get().to_string())
-        .arg("--default-model")
-        .arg(&serve.default_model)
-        .arg("--acp-mode")
-        .arg(&serve.acp_mode)
-        .arg("--max-line-bytes")
-        .arg(serve.max_line_bytes.to_string())
-        .arg("--max-body-bytes")
-        .arg(serve.max_body_bytes.to_string())
-        .arg("--channel-capacity")
-        .arg(serve.channel_capacity.to_string())
-        .arg("--max-idle-sessions")
-        .arg(serve.max_idle_sessions.to_string())
-        .arg("--max-stored-responses")
-        .arg(serve.max_stored_responses.to_string())
-        .arg("--turn-timeout-secs")
-        .arg(serve.turn_timeout_secs.to_string());
-
-    if let Some(ref resolved_agy) = maybe_resolved_agy {
-        cmd.arg("--agy-bin").arg(resolved_agy);
-    } else if can_skip_agy {
+        .arg("__daemon-serve");
+    if can_skip_agy {
         cmd.env(ENV_ALLOW_NO_AGY, "1");
     }
-    if let Some(ui_addr) = serve.ui_listen {
-        cmd.arg("--ui-listen").arg(ui_addr.to_string());
+    if let Some(value) = serve
+        .agy_auto_update
+        .or(serve.no_agy_auto_update.then_some(false))
+    {
+        cmd.env("AGY_AUTO_UPDATE", value.to_string());
     }
-    if let Some(cwd) = &serve.acp_cwd {
-        cmd.arg("--acp-cwd").arg(cwd);
-    }
-    if let Some(ui_dir) = &serve.ui_dir {
-        cmd.arg("--ui-dir").arg(ui_dir);
-    }
-    if serve.no_agy_auto_update || serve.agy_auto_update.is_some() {
-        cmd.arg("--agy-auto-update").arg(if effective_auto_update {
-            "true"
-        } else {
-            "false"
-        });
-    }
-    if serve.no_lg_auto_update || serve.lg_auto_update.is_some() {
-        cmd.arg("--lg-auto-update")
-            .arg(if effective_lg_auto_update {
-                "true"
-            } else {
-                "false"
-            });
-    }
-    if let Some(key) = &clean_api_key {
-        cmd.env("AGY_GATEWAY_API_KEY", key);
-    } else {
-        cmd.env_remove("AGY_GATEWAY_API_KEY");
+    if let Some(value) = serve
+        .lg_auto_update
+        .or(serve.no_lg_auto_update.then_some(false))
+    {
+        cmd.env("LG_AUTO_UPDATE", value.to_string());
     }
     cmd.env(ENV_SHUTDOWN_TOKEN, &shutdown_token)
         .env("NO_COLOR", "1")
@@ -344,38 +293,14 @@ pub async fn start_daemon_with_options(
     let mut child = {
         #[cfg(windows)]
         let _stdio_guard = StdioInheritGuard::suspend_current();
-        cmd.spawn()
+        tokio::process::Command::from(cmd)
+            .spawn()
             .map_err(|source| CliError::DaemonSpawn { source })?
     };
-    let pid = child.id();
-
-    let client = GatewayClient::new(serve.listen, clean_api_key.clone());
-    let mut ready = false;
-    for _ in 0..50 {
-        if let Ok(Some(exit_status)) = child.try_wait() {
-            let log_tail = tail_file_lines(&state_paths.log_file(), 25).unwrap_or_default();
-            return Err(CliError::DaemonExitedEarly {
-                code: exit_status.code(),
-                log_tail,
-            });
-        }
-        if client.check_health(Duration::from_millis(500)).await {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-
-    if !ready {
-        let _ = terminate_pid_fallback(pid);
-        let _ = force_kill_pid_if_needed(pid);
-        return Err(CliError::DaemonHealthTimeout {
-            url: format!("{}/healthz", client.base_url()),
-            log_path: state_paths.log_file(),
-        });
-    }
+    let pid = child.id().ok_or(CliError::DaemonLaunchCancelled)?;
 
     let state = DaemonState {
+        phase: DaemonPhase::Launching,
         pid,
         listen: serve.listen,
         ui_listen: serve.ui_listen,
@@ -406,27 +331,73 @@ pub async fn start_daemon_with_options(
         started_at_unix_ms: now_unix_ms(),
         log_file: state_paths.log_file(),
     };
-    state_paths.write_daemon(&state)?;
+    // The child takes the same control lock before binding. An interrupted or failed
+    // reservation can never result in an unregistered listener.
+    if let Err(err) = state_paths.write_daemon(&state) {
+        let _ = child.kill().await;
+        return Err(err);
+    }
+    drop(control);
+    wait_for_daemon(state_paths, &state, Some(child), true).await
+}
 
-    let live_model_count = client.fetch_models().await.map_or(0, |m| m.len());
-    Ok(DaemonStartOutcome {
-        daemon: state,
-        already_running: false,
-        config_matches: true,
-        live_model_count,
-    })
+async fn wait_for_daemon(
+    paths: &StatePaths,
+    expected: &DaemonState,
+    mut child: Option<tokio::process::Child>,
+    config_matches: bool,
+) -> Result<DaemonStartOutcome, CliError> {
+    let client = GatewayClient::new(expected.listen, expected.api_key.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let exit = child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+        if exit.is_some() || !is_pid_alive(expected.pid) {
+            return Err(CliError::DaemonExitedEarly {
+                code: exit.and_then(|s| s.code()),
+                log_tail: tail_file_lines(&paths.log_file(), 25).unwrap_or_default(),
+            });
+        }
+        let current = paths
+            .read_daemon()?
+            .filter(|d| d.pid == expected.pid && d.shutdown_token == expected.shutdown_token)
+            .ok_or(CliError::DaemonLaunchCancelled)?;
+        if current.phase == DaemonPhase::Ready
+            && client.check_health(Duration::from_millis(500)).await
+        {
+            return Ok(DaemonStartOutcome {
+                live_model_count: client.fetch_models().await.map_or(0, |m| m.len()),
+                daemon: current,
+                already_running: child.is_none(),
+                config_matches,
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::DaemonHealthTimeout {
+                pid: expected.pid,
+                url: format!("{}/healthz", client.base_url()),
+                log_path: paths.log_file(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 pub async fn stop_daemon(state_paths: &StatePaths) -> Result<StopOutcome, CliError> {
+    let _control = registration::control_lock(state_paths).await?;
+    stop_locked(state_paths).await
+}
+
+async fn stop_locked(state_paths: &StatePaths) -> Result<StopOutcome, CliError> {
     let Some(daemon) = state_paths.read_daemon()? else {
         return Ok(StopOutcome { stopped_pid: None });
     };
 
     let pid = daemon.pid;
-    if is_pid_alive(pid) {
+    if registration::owns_process(state_paths, &daemon)? {
         let client = GatewayClient::new(daemon.listen, daemon.api_key.clone());
         let mut graceful_sent = false;
-        if !daemon.shutdown_token.is_empty()
+        if !daemon.phase.is_starting()
+            && !daemon.shutdown_token.is_empty()
             && client
                 .request_shutdown(&daemon.shutdown_token)
                 .await
@@ -437,31 +408,33 @@ pub async fn stop_daemon(state_paths: &StatePaths) -> Result<StopOutcome, CliErr
 
         if graceful_sent {
             for _ in 0..50 {
-                if !is_pid_alive(pid) {
+                if !registration::owns_process(state_paths, &daemon)? {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
 
-        if is_pid_alive(pid) && is_liftgate_process(pid) {
+        if registration::owns_process(state_paths, &daemon)?
+            && (daemon.phase != DaemonPhase::Legacy || is_liftgate_process(pid))
+        {
             terminate_pid_fallback(pid)?;
             for _ in 0..20 {
-                if !is_pid_alive(pid) {
+                if !registration::owns_process(state_paths, &daemon)? {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if is_pid_alive(pid) {
+            if registration::owns_process(state_paths, &daemon)? {
                 let _ = force_kill_pid_if_needed(pid);
                 for _ in 0..10 {
-                    if !is_pid_alive(pid) {
+                    if !registration::owns_process(state_paths, &daemon)? {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-            if is_pid_alive(pid) {
+            if registration::owns_process(state_paths, &daemon)? {
                 return Err(CliError::DaemonStopFailed {
                     pid,
                     source: DaemonStopError::StillAliveAfterSignal,
@@ -480,7 +453,8 @@ pub fn serve_args_from_daemon_state(old: &DaemonState) -> ServeArgs {
     let defaults = ServeArgs::default();
     // A daemon started with the previous built-in limits picks up the new defaults on restart
     // or upgrade; limits a user chose explicitly are kept.
-    let legacy_limits = old.max_body_bytes == liftgate_types::config::LEGACY_DEFAULT_MAX_BODY_BYTES
+    let legacy_limits = old.phase == DaemonPhase::Legacy
+        && old.max_body_bytes == liftgate_types::config::LEGACY_DEFAULT_MAX_BODY_BYTES
         && old.max_line_bytes == liftgate_types::config::LEGACY_DEFAULT_MAX_LINE_BYTES;
     let (max_line_bytes, max_body_bytes) = if legacy_limits {
         (defaults.max_line_bytes, defaults.max_body_bytes)
@@ -528,6 +502,7 @@ pub async fn restart_daemon(
     state_paths: &StatePaths,
     args: RestartArgs,
 ) -> Result<DaemonStartOutcome, CliError> {
+    let control = registration::control_lock(state_paths).await?;
     let prev = state_paths.read_daemon()?;
     let mut serve = prev
         .as_ref()
@@ -613,7 +588,7 @@ pub async fn restart_daemon(
         serve.max_context_capture_mib = Some(mib);
     }
 
-    let outcome = start_daemon(state_paths, serve, true).await?;
+    let outcome = start_locked(state_paths, None, serve, true, false, control).await?;
     if args.open {
         let url = build_authenticated_dashboard_url(
             &outcome.daemon.dashboard_base_url(),
@@ -645,3 +620,5 @@ pub use aliases::*;
 
 mod platform;
 pub use platform::*;
+
+pub(crate) mod registration;

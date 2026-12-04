@@ -196,6 +196,10 @@ pub enum Commands {
     /// Run the HTTP gateway and Web UI in the foreground.
     Serve(ServeArgs),
 
+    /// Serve the launch reserved by the local daemon controller.
+    #[command(name = "__daemon-serve", hide = true)]
+    InternalDaemonServe,
+
     /// Internal detached reaper that cleans up or restores desktop session state once the GUI app exits.
     #[command(name = "__desktop-watch", hide = true)]
     InternalDesktopWatch(DesktopWatchArgs),

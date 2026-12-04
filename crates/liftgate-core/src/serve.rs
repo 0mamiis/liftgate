@@ -24,10 +24,11 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::cli::{ServeArgs, normalize_optional_api_key};
+use crate::daemon::{registration::ManagedLaunch, serve_args_from_daemon_state};
 use crate::error::CliError;
 use crate::state::{
-    StatePaths, format_connect_url, resolve_effective_agy_auto_update, resolve_effective_agy_bin,
-    resolve_effective_agy_proxy, resolve_effective_capture_full_context,
+    DaemonPhase, StatePaths, format_connect_url, resolve_effective_agy_auto_update,
+    resolve_effective_agy_bin, resolve_effective_agy_proxy, resolve_effective_capture_full_context,
     resolve_effective_lg_auto_update, resolve_effective_low_cache_capture_payload,
     resolve_effective_low_cache_threshold_bps, resolve_effective_max_context_capture_mib,
     resolve_effective_max_context_captures, resolve_effective_max_low_cache_records,
@@ -135,6 +136,41 @@ pub async fn run_serve_with_hook(
     args: ServeArgs,
     on_ready: Option<&(dyn Fn(&ServeReadyInfo) + Send + Sync)>,
 ) -> Result<(), CliError> {
+    serve(state_paths, args, on_ready, None).await
+}
+
+/// A managed child claims its reservation before binding and retains the owner lock
+/// through shutdown. The launching terminal can disconnect at any point.
+pub async fn run_managed_serve(paths: &StatePaths) -> Result<(), CliError> {
+    let mut launch = ManagedLaunch::claim(paths).await?;
+    let mut args = serve_args_from_daemon_state(&launch.state);
+    args.agy_proxy = Some(
+        launch
+            .state
+            .agy_proxy
+            .clone()
+            .unwrap_or_else(|| "off".to_owned()),
+    );
+    let (ready, initialized) = tokio::sync::oneshot::channel();
+    let server = serve(paths, args, None, Some((&mut launch, ready)));
+    tokio::pin!(server);
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown_signal() => Ok(()),
+        result = &mut server => result,
+        initialized = tokio::time::timeout(Duration::from_secs(120), initialized) => {
+            let _ = initialized.map_err(|_| CliError::DaemonInitTimeout)?;
+            server.await
+        }
+    }
+}
+
+async fn serve(
+    state_paths: &StatePaths,
+    args: ServeArgs,
+    on_ready: Option<&(dyn Fn(&ServeReadyInfo) + Send + Sync)>,
+    mut managed: Option<(&mut ManagedLaunch, tokio::sync::oneshot::Sender<()>)>,
+) -> Result<(), CliError> {
     let default_model = ModelId::try_new(&args.default_model)?;
     let acp_mode = AcpModeId::try_new(&args.acp_mode)?;
     let limits = GatewayLimits::try_new(
@@ -185,7 +221,11 @@ pub async fn run_serve_with_hook(
     );
     let allow_missing_agy = provider_registry.config_snapshot().active_provider.as_str() != "agy"
         || std::env::var(ENV_ALLOW_NO_AGY).as_deref() == Ok("1");
-    let maybe_binary_path = resolve_effective_agy_bin(args.agy_bin, &settings);
+    let maybe_binary_path = if managed.is_some() {
+        args.agy_bin
+    } else {
+        resolve_effective_agy_bin(args.agy_bin, &settings)
+    };
     if maybe_binary_path.is_none() && !allow_missing_agy {
         return Err(CliError::AgyBinaryNotFound);
     }
@@ -214,6 +254,10 @@ pub async fn run_serve_with_hook(
     } else {
         None
     };
+
+    if let Some((launch, _)) = &mut managed {
+        launch.publish(state_paths, DaemonPhase::Starting)?;
+    }
 
     tracing::info!(
         listen = %args.listen,
@@ -479,6 +523,11 @@ pub async fn run_serve_with_hook(
             )
             .await;
         });
+    }
+
+    if let Some((launch, ready)) = managed {
+        launch.publish(state_paths, DaemonPhase::Ready)?;
+        let _ = ready.send(());
     }
 
     tracing::info!(

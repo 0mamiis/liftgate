@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-04
+
+### Fixed
+
+- Background gateways remain manageable when a terminal disconnects during startup. Concurrent `lg start` calls wait for the same instance, and `lg status` shows its PID while it initializes.
+
 ## [0.3.16] - 2026-12-04
 
 ### Fixed

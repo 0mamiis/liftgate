@@ -451,8 +451,21 @@ pub enum CliError {
     #[error("background gateway exited unexpectedly (exit code: {code:?})\n{log_tail}")]
     DaemonExitedEarly { code: Option<i32>, log_tail: String },
 
-    #[error("timed out waiting for gateway health check at `{url}` (inspect logs at `{}`)", log_path.display())]
-    DaemonHealthTimeout { url: String, log_path: PathBuf },
+    #[error("timed out waiting for gateway PID {pid} at `{url}` (inspect logs at `{}`)", log_path.display())]
+    DaemonHealthTimeout {
+        pid: u32,
+        url: String,
+        log_path: PathBuf,
+    },
+
+    #[error("the background gateway launch was cancelled or replaced")]
+    DaemonLaunchCancelled,
+
+    #[error("another daemon operation holds `{}`", path.display())]
+    DaemonLockBusy { path: PathBuf },
+
+    #[error("background gateway initialization exceeded its deadline")]
+    DaemonInitTimeout,
 
     #[error("failed to stop background gateway (PID {pid})")]
     DaemonStopFailed {

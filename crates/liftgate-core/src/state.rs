@@ -798,9 +798,29 @@ pub fn resolve_effective_agy_bin(
     })
 }
 
+/// Records whether the child has claimed the launch and finished initialization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonPhase {
+    /// Older releases recorded only fully initialized daemons.
+    #[default]
+    Legacy,
+    Launching,
+    Starting,
+    Ready,
+}
+
+impl DaemonPhase {
+    pub(crate) fn is_starting(self) -> bool {
+        matches!(self, Self::Launching | Self::Starting)
+    }
+}
+
 /// Persisted metadata describing a background `liftgate` daemon managed via `~/.liftgate/daemon.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonState {
+    #[serde(default)]
+    pub phase: DaemonPhase,
     pub pid: u32,
     pub listen: SocketAddr,
     #[serde(default)]
