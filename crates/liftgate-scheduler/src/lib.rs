@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,12 +94,16 @@ pub struct Spec {
 #[derive(Serialize)]
 pub struct Job {
     #[serde(skip)]
+    ticket: Option<Ticket>,
+    #[serde(skip)]
+    occurrence: u64,
+    #[serde(skip)]
     name: Arc<str>,
     #[serde(skip)]
     revision: Arc<str>,
     #[serde(skip)]
     initial_secs: Option<u32>,
-    group: Box<str>,
+    group: Arc<str>,
     policy: Policy,
     #[serde(skip)]
     epoch: u64,
@@ -109,6 +113,8 @@ pub struct Job {
     deadline: Option<u64>,
     due: Option<NonZeroU64>,
     jitter: u32,
+    #[serde(skip)]
+    released_from: Option<Address>,
     bucket: Option<Address>,
     queued: bool,
     running: Option<NonZeroU64>,
@@ -131,35 +137,12 @@ struct Event {
     due: Option<NonZeroU64>,
     jitter: u32,
 }
-use liftgate_timing_wheel::{Address, TimingWheel};
+use liftgate_timing_wheel::{Address, Ticket, Timer, TimingWheel};
 
-fn levels<S: serde::Serializer>(wheel: &TimingWheel, s: S) -> Result<S::Ok, S::Error> {
+fn levels<S: serde::Serializer>(wheel: &TimingWheel<Arc<str>>, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_u8(wheel.levels())
 }
 
-/// Created only for an expired timer. Exclusive access lets Drop enqueue and
-/// renew synchronously without shared locks, channels or boxed callbacks.
-struct Expiry<'a> {
-    owner: &'a mut Wheel,
-    id: u32,
-    now: u64,
-}
-impl Drop for Expiry<'_> {
-    fn drop(&mut self) {
-        let w = &mut self.owner;
-        let Some(j) = w.jobs.rows.get_mut(self.id as usize) else {
-            return;
-        };
-        if j.running.is_none() && !j.queued {
-            j.queued = true;
-            w.queue.push_back(self.id);
-            w.record(self.id, "queued", self.now);
-        } else {
-            w.record(self.id, "skipped", self.now);
-        }
-        w.renew(self.id, self.now, None);
-    }
-}
 #[derive(Clone, Serialize, Default)]
 pub struct Details {
     pub targets: Vec<(&'static str, &'static str)>,
@@ -180,6 +163,7 @@ impl From<&'static str> for Completion {
     }
 }
 pub struct Run {
+    pub group: Arc<str>,
     pub id: Arc<str>,
     pub revision: Arc<str>,
     epoch: u64,
@@ -202,17 +186,19 @@ struct Active {
     name: Arc<str>,
 }
 #[derive(Serialize)]
-pub struct Wheel {
-    config: Config,
+struct Agenda {
+    #[serde(skip)]
+    owner: Weak<Mutex<Agenda>>,
+    #[serde(skip)]
+    now: u64,
+    config: Arc<Config>,
     cursor: u64,
     jobs: Jobs,
     events: VecDeque<Event>,
     seq: u64,
     geometry_seq: u64,
     #[serde(rename = "levels", serialize_with = "levels")]
-    timers: TimingWheel,
-    #[serde(skip)]
-    fired: Vec<u32>,
+    timers: TimingWheel<Arc<str>>,
     #[serde(skip)]
     queue: VecDeque<u32>,
     #[serde(skip)]
@@ -224,30 +210,106 @@ enum Delay {
     Initial(u32),
     Retry(u32),
 }
-impl Wheel {
+/// Recurring job policy and worker dispatch over a one-shot clock.
+/// Callbacks only keep a weak link back to the agenda.
+pub struct Scheduler {
+    config: Arc<Config>,
+    agenda: Arc<Mutex<Agenda>>,
+    elapsed: Vec<Arc<Timer>>,
+}
+/// Compatibility name for the dashboard scheduler.
+pub type Wheel = Scheduler;
+impl Serialize for Scheduler {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.state().serialize(s)
+    }
+}
+impl Scheduler {
     pub fn new(config: Config) -> Option<Self> {
         if !config.valid() {
             return None;
         }
+        let timers = TimingWheel::new(config.slots, 0)?;
+        let config = Arc::new(config);
+        let agenda = Arc::new_cyclic(|owner| {
+            Mutex::new(Agenda {
+                owner: owner.clone(),
+                now: 0,
+                config: Arc::clone(&config),
+                timers,
+                cursor: 0,
+                geometry_seq: 0,
+                jobs: Jobs::default(),
+                events: VecDeque::new(),
+                seq: 0,
+                queue: VecDeque::new(),
+                active: Vec::new(),
+                random: RandomState::new(),
+            })
+        });
         Some(Self {
-            timers: TimingWheel::new(config.slots, 0)?,
+            agenda,
             config,
-            cursor: 0,
-            geometry_seq: 0,
-            jobs: Jobs::default(),
-            events: VecDeque::new(),
-            seq: 0,
-            fired: Vec::new(),
-            queue: VecDeque::new(),
-            active: Vec::new(),
-            random: RandomState::new(),
+            elapsed: Vec::new(),
         })
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, Agenda> {
+        self.agenda.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Observe one occurrence. An upgraded strong reference defers its
+    /// delivery and renewal until released. It never pins the scheduler.
+    pub fn watch(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
+        let state = self.state();
+        let id = *state.jobs.names.get(name)?;
+        Some(state.jobs.rows.get(id as usize)?.ticket.as_ref()?.watch())
     }
     pub fn config(&self) -> &Config {
         &self.config
     }
     pub fn candidate(&self, edit: Edit) -> Option<Config> {
-        let mut c = self.config.clone();
+        self.state().candidate(edit)
+    }
+    pub fn configure(&mut self, config: Config, now: u64) {
+        self.state().configure(config, now);
+        let config = self.state().config.clone();
+        self.config = config;
+    }
+    pub fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
+        if specs.len() < self.elapsed.capacity() / 4 {
+            self.elapsed.shrink_to(specs.len());
+        }
+        self.state().reconcile(specs, now);
+    }
+    /// Advance the clock and release due references outside the agenda lock.
+    /// The clock does not dispatch work or choose recurrence.
+    pub fn tick(&mut self, now: u64) {
+        self.agenda
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tick(now, &mut self.elapsed);
+        self.elapsed.clear();
+    }
+    pub fn dispatch_into(&mut self, now: u64, runs: &mut Vec<Run>) {
+        self.state().dispatch(now, runs);
+    }
+    pub fn advance_into(&mut self, now: u64, runs: &mut Vec<Run>) {
+        self.tick(now);
+        self.dispatch_into(now, runs);
+    }
+    pub fn advance(&mut self, now: u64) -> Vec<Run> {
+        let mut runs = Vec::new();
+        self.advance_into(now, &mut runs);
+        runs
+    }
+    pub fn finish(&mut self, run: Run, result: impl Into<Completion>, now: u64) {
+        let result = result.into();
+        self.state().finish(run, result, now);
+    }
+}
+
+impl Agenda {
+    pub fn candidate(&self, edit: Edit) -> Option<Config> {
+        let mut c = (*self.config).clone();
         match edit {
             Edit::Wheel {
                 tick_ms,
@@ -310,13 +372,68 @@ impl Wheel {
     }
     fn insert(&mut self, id: u32, deadline: u64, now: u64) {
         let tick = deadline.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-        let bucket = self.timers.arm_located(id, tick);
+        self.disarm(id);
+        let Some(job) = self.jobs.rows.get(id as usize) else {
+            return;
+        };
+        let occurrence = self.seq + 1;
+        let name = job.name.clone();
+        let tag = name.clone();
+        let owner = self.owner.clone();
+        // Each occurrence owns a genuine FnOnce, installed at registration.
+        let timer = Timer::new(move || {
+            if let Some(state) = owner.upgrade() {
+                let mut agenda = state.lock().unwrap_or_else(|e| e.into_inner());
+                agenda.on_period(&name, occurrence);
+            }
+        });
+        let Some((ticket, bucket)) = self.timers.schedule_at(tick, tag, timer) else {
+            return;
+        };
         if let Some(j) = self.jobs.rows.get_mut(id as usize) {
-            j.bucket = bucket;
+            j.occurrence = occurrence;
+            j.ticket = Some(ticket);
+            j.bucket = Some(bucket);
             j.deadline = Some(deadline);
             j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
         }
         self.record(id, "scheduled", now);
+    }
+    fn disarm(&mut self, id: u32) {
+        if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+            j.occurrence = 0;
+            j.released_from = None;
+            if let Some(ticket) = j.ticket.take() {
+                // A lease could still be held after expiry. Disarm even then.
+                if !self.timers.cancel(&ticket)
+                    && let Some(t) = ticket.watch().upgrade()
+                {
+                    t.cancel();
+                }
+            }
+        }
+    }
+    /// The recurring policy is the only callback that schedules a successor.
+    fn on_period(&mut self, name: &str, occurrence: u64) {
+        let Some(&id) = self.jobs.names.get(name) else {
+            return;
+        };
+        let Some(j) = self.jobs.rows.get_mut(id as usize) else {
+            return;
+        };
+        if j.occurrence != occurrence {
+            return;
+        }
+        j.ticket = None;
+        j.bucket = j.released_from.take();
+        if j.running.is_none() && !j.queued {
+            j.queued = true;
+            self.queue.push_back(id);
+            self.record(id, "queued", self.now);
+        } else {
+            self.record(id, "skipped", self.now);
+        }
+        self.renew(id, self.now, None);
     }
     fn renew(&mut self, id: u32, now: u64, delay_override: Option<Delay>) {
         let Some(j) = self.jobs.rows.get_mut(id as usize) else {
@@ -358,19 +475,21 @@ impl Wheel {
             return;
         }
         let resize = config.slots != self.config.slots || config.tick_ms != self.config.tick_ms;
+        let mut previous = None;
         if resize {
             self.cursor = now / config.tick_ms;
-            let Some(mut timers) = TimingWheel::new(config.slots, self.cursor) else {
+            let Some(timers) = TimingWheel::new(config.slots, self.cursor) else {
                 return;
             };
-            timers.resize(self.jobs.rows.len() as u32);
-            self.timers = timers;
+
+            previous = Some(std::mem::replace(&mut self.timers, timers));
             self.geometry_seq = self.seq + 1;
             for j in &mut self.jobs.rows {
                 j.bucket = None;
+                j.released_from = None;
             }
         }
-        self.config = config;
+        self.config = Arc::new(config);
         self.record(u32::MAX, "configured", now);
         for id in 0..self.jobs.rows.len() as u32 {
             let Some(j) = self.jobs.rows.get_mut(id as usize) else {
@@ -388,10 +507,20 @@ impl Wheel {
                 j.epoch += 1;
                 j.policy = policy;
                 j.queued = false;
-                self.timers.cancel(id);
+                self.disarm(id);
                 self.renew(id, now, first.map(Delay::Initial));
-            } else if resize && let Some(d) = j.deadline {
-                self.insert(id, d, now);
+            } else if let Some(old) = previous.as_mut()
+                && let Some(d) = j.deadline
+                && let Some(timer) = j.ticket.as_ref().and_then(|t| old.detach(t))
+            {
+                let tick = d.div_ceil(self.config.tick_ms).max(self.cursor + 1);
+                if let Some((ticket, bucket)) = self.timers.schedule_at(tick, j.name.clone(), timer)
+                {
+                    j.ticket = Some(ticket);
+                    j.bucket = Some(bucket);
+                    j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
+                    self.record(id, "scheduled", now);
+                }
             }
         }
         self.queue
@@ -412,22 +541,12 @@ impl Wheel {
             return;
         }
         let mut next = 0;
-        // Left compaction only re-arms moved nodes. The destination has
-        // already been vacated; unaffected timers keep their bucket links.
-        for (old, j) in rows.iter().enumerate() {
-            let old = old as u32;
+        // Routes have their own stable tickets. Moving a dashboard row
+        // never touches a timer or invalidates an external lease.
+        for j in rows.iter() {
             if let Some(key) = names.get_mut(&j.name) {
-                if old != next
-                    && let Some(due) = j.due
-                {
-                    self.timers.cancel(old);
-                    self.timers
-                        .arm(next, due.get().div_ceil(self.config.tick_ms));
-                }
                 *key = next;
                 next += 1;
-            } else {
-                self.timers.cancel(old);
             }
         }
         self.queue.retain_mut(|id| {
@@ -442,7 +561,7 @@ impl Wheel {
         rows.retain(|j| names.contains_key(&j.name));
     }
     pub fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
-        let Ok(capacity) = u32::try_from(specs.len()) else {
+        let Ok(_) = u32::try_from(specs.len()) else {
             return;
         };
         for id in 0..self.jobs.rows.len() as u32 {
@@ -457,6 +576,7 @@ impl Wheel {
                 continue;
             }
             self.jobs.names.remove(&j.name);
+            self.disarm(id);
             self.record(id, "removed", now);
         }
         if self.jobs.names.len() != self.jobs.rows.len() {
@@ -465,7 +585,7 @@ impl Wheel {
         let extra = specs.len().saturating_sub(self.jobs.rows.len());
         self.jobs.rows.reserve(extra);
         self.jobs.names.reserve(extra);
-        self.timers.resize(capacity);
+
         for (name, spec) in specs {
             if self.jobs.names.contains_key(name.as_str()) {
                 continue;
@@ -477,11 +597,14 @@ impl Wheel {
             let name: Arc<str> = name.into();
             self.jobs.names.insert(Arc::clone(&name), id);
             self.jobs.rows.push(Job {
+                ticket: None,
+                occurrence: 0,
                 name,
                 revision: spec.revision.into(),
                 initial_secs: spec.initial_secs,
-                group: spec.group.into_boxed_str(),
+                group: spec.group.into(),
                 policy,
+                released_from: None,
                 bucket: None,
                 queued: false,
                 running: None,
@@ -507,21 +630,23 @@ impl Wheel {
             self.jobs.rows.shrink_to_fit();
             self.jobs.names.shrink_to_fit();
             self.queue.shrink_to(len);
-            self.fired.shrink_to(len);
         }
     }
 
-    /// Convenience wrapper. Repeated callers can reuse storage with advance_into.
-    pub fn advance(&mut self, now: u64) -> Vec<Run> {
-        let mut runs = Vec::new();
-        self.advance_into(now, &mut runs);
-        runs
-    }
-    /// Append dispatches to the caller's reusable buffer.
-    pub fn advance_into(&mut self, now: u64, runs: &mut Vec<Run>) {
+    fn tick(&mut self, now: u64, elapsed: &mut Vec<Arc<Timer>>) {
+        self.now = self.now.max(now);
         self.timers
-            .advance_observed(now / self.config.tick_ms, &mut self.fired, |id, address| {
+            .collect_elapsed(now / self.config.tick_ms, elapsed, |tag, address| {
+                let Some(&id) = self.jobs.names.get(tag) else {
+                    return;
+                };
                 if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+                    let Some(address) = address else {
+                        j.released_from = j.bucket.take();
+                        j.due = None;
+                        j.deadline = None;
+                        return;
+                    };
                     let from = j.bucket.replace(address);
                     Self::event(
                         &mut self.events,
@@ -535,16 +660,8 @@ impl Wheel {
                 }
             });
         self.cursor = self.timers.cursor();
-        for n in 0..self.fired.len() {
-            if let Some(&id) = self.fired.get(n) {
-                drop(Expiry {
-                    owner: self,
-                    id,
-                    now,
-                });
-            }
-        }
-        self.fired.clear();
+    }
+    fn dispatch(&mut self, now: u64, runs: &mut Vec<Run>) {
         let available = self.config.concurrency.saturating_sub(self.active.len());
         runs.reserve(available.min(self.queue.len()));
         for _ in 0..self.queue.len() {
@@ -568,6 +685,7 @@ impl Wheel {
                     name: Arc::clone(&j.name),
                 });
                 runs.push(Run {
+                    group: j.group.clone(),
                     id: Arc::clone(&j.name),
                     token: self.seq,
                     epoch: j.epoch,
@@ -608,7 +726,7 @@ impl Wheel {
                 event.details = details;
             }
             if let Some(delay) = retry {
-                self.timers.cancel(id);
+                self.disarm(id);
                 self.renew(id, now, Some(Delay::Retry(delay)));
             }
         }
@@ -633,17 +751,41 @@ mod tests {
         w
     }
     #[test]
+    fn lease_survives_resize_and_renews_only_on_last_release() {
+        let mut w = wheel();
+        let first = w.watch("a").unwrap();
+        let lease = first.upgrade().unwrap();
+        let mut c = w.config().clone();
+        c.slots = 32;
+        w.configure(c, 0);
+        assert!(first.ptr_eq(&w.watch("a").unwrap()));
+        assert!(w.advance(1000).is_empty());
+        assert!(w.state().jobs.rows[0].bucket.is_none());
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        assert!(first.upgrade().is_none());
+        assert!(w.watch("a").unwrap().upgrade().is_some());
+        assert!(w.state().jobs.rows[0].queued);
+    }
+    #[test]
+    fn remove_disarms_a_held_expired_callback() {
+        let mut w = wheel();
+        let lease = w.watch("a").unwrap().upgrade().unwrap();
+        w.tick(1000);
+        w.reconcile(BTreeMap::new(), 1000);
+        w.reconcile(BTreeMap::from([("a".into(), spec("2"))]), 1000);
+        drop(lease);
+        assert!(w.advance(1000).is_empty());
+        assert_eq!(w.advance(2000).len(), 1);
+    }
+    #[test]
     fn drop_renews_across_revolutions_and_coalesces_after_sleep() {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
-        let due = w.jobs.rows[w.jobs.names["a"] as usize]
-            .due
-            .map(NonZeroU64::get)
-            .unwrap();
+        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
         assert!((301000..=331000).contains(&due));
         assert!(w.advance(due - 1).is_empty());
         assert!(w.advance(due).is_empty());
-        assert!(w.events.iter().any(|e| e.kind == "skipped"));
+        assert!(w.state().events.iter().any(|e| e.kind == "skipped"));
         w.finish(run, "ok", due);
         for n in 1..100 {
             let now = n * 1_000_000;
@@ -651,7 +793,7 @@ mod tests {
             assert!(w.advance(now).is_empty());
             w.finish(run, "ok", now);
         }
-        assert_eq!(w.events.len(), 128);
+        assert_eq!(w.state().events.len(), 128);
     }
     #[test]
     fn busy_retry_replaces_regular_timer_and_respects_live_edits() {
@@ -663,15 +805,12 @@ mod tests {
         };
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, retry(), 1000);
-        let due = w.jobs.rows[w.jobs.names["a"] as usize]
-            .due
-            .map(NonZeroU64::get)
-            .unwrap();
+        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
         assert!((61000..=91000).contains(&due));
-        assert!(w.jobs.rows[0].retry);
-        assert_eq!(w.jobs.rows[0].completed, 0);
-        assert!(!w.jobs.rows[0].initial);
-        assert_eq!(w.events.back().unwrap().kind, "retry");
+        assert!(w.state().jobs.rows[0].retry);
+        assert_eq!(w.state().jobs.rows[0].completed, 0);
+        assert!(!w.state().jobs.rows[0].initial);
+        assert_eq!(w.state().events.back().unwrap().kind, "retry");
         let run = w.advance(due).pop().unwrap();
         let c = w
             .candidate(Edit::Task {
@@ -682,9 +821,7 @@ mod tests {
         w.configure(c, due);
         w.finish(run, retry(), due);
         assert_eq!(
-            w.jobs.rows[w.jobs.names["a"] as usize]
-                .due
-                .map(NonZeroU64::get),
+            w.state().jobs.rows[0].due.map(NonZeroU64::get),
             Some(due + 900000)
         );
         assert!(w.advance(due + 899999).is_empty());
@@ -694,20 +831,12 @@ mod tests {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, "ok", 1000);
-        let due = w.jobs.rows[w.jobs.names["a"] as usize]
-            .due
-            .map(NonZeroU64::get)
-            .unwrap();
+        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
         let mut c = w.config().clone();
         c.tick_ms = 250;
         c.slots = 32;
         w.configure(c.clone(), 1111);
-        assert_eq!(
-            w.jobs.rows[w.jobs.names["a"] as usize]
-                .due
-                .map(NonZeroU64::get),
-            Some(due)
-        );
+        assert_eq!(w.state().jobs.rows[0].due.map(NonZeroU64::get), Some(due));
         let policy = Policy {
             enabled: false,
             ..Policy::every(300, 0)
@@ -744,29 +873,34 @@ mod tests {
             )]),
             0,
         );
-        assert_eq!(w.timers.levels(), 3);
-        assert_eq!(w.events.back().unwrap().to, Some([3, 1]));
+        assert_eq!(w.state().timers.levels(), 3);
+        assert_eq!(w.state().events.back().unwrap().to, Some([3, 1]));
         assert!(w.advance(4096000).is_empty());
-        let middle = w.jobs.rows[0].bucket.unwrap();
+        let middle = w.state().jobs.rows[0].bucket.unwrap();
         assert_eq!(middle[0], 2);
-        let due = w.jobs.rows[0].due.unwrap().get();
+        let due = w.state().jobs.rows[0].due.unwrap().get();
         let boundary = due / 64000 * 64000;
         w.advance(boundary);
         if due > boundary {
-            assert_eq!(w.events.back().unwrap().from, Some(middle));
-            assert_eq!(w.jobs.rows[0].bucket, Some([1, ((due / 1000) % 64) as u8]));
+            assert_eq!(w.state().events.back().unwrap().from, Some(middle));
+            assert_eq!(
+                w.state().jobs.rows[0].bucket,
+                Some([1, ((due / 1000) % 64) as u8])
+            );
             w.advance(due);
         }
         assert!(
-            w.events
+            w.state()
+                .events
                 .iter()
                 .any(|e| e.kind == "queued" && e.from.is_some())
         );
         let mut c = w.config().clone();
         c.slots = 256;
         w.configure(c, due);
-        assert!(w.geometry_seq > 0);
-        assert_eq!(w.events.back().unwrap().to, w.jobs.rows[0].bucket);
+        assert!(w.state().geometry_seq > 0);
+        let addr = w.state().events.back().unwrap().to;
+        assert_eq!(addr, w.state().jobs.rows[0].bucket);
     }
     #[test]
     fn compaction_preserves_live_tokens_queue_order_and_deadlines() {
@@ -779,15 +913,15 @@ mod tests {
         let a = w.advance(1000).pop().unwrap();
         w.finish(a, "ok", 1000);
         let b = w.advance(1000).pop().unwrap();
-        let due = w.jobs.rows[1].due;
+        let due = w.state().jobs.rows[1].due;
         specs.remove("a");
         specs.remove("c");
         specs.insert("e".into(), spec("2"));
         w.reconcile(specs, 1000);
         w.finish(b, "ok", 1000);
-        assert_eq!(w.jobs.rows[0].name.as_ref(), "b");
-        assert_eq!(w.jobs.rows[0].last, Some("ok"));
-        assert_eq!(w.jobs.rows[0].due, due);
+        assert_eq!(w.state().jobs.rows[0].name.as_ref(), "b");
+        assert_eq!(w.state().jobs.rows[0].last, Some("ok"));
+        assert_eq!(w.state().jobs.rows[0].due, due);
         for name in ["d", "e"] {
             let run = w.advance(2000).pop().unwrap();
             assert_eq!(run.id.as_ref(), name);
@@ -815,7 +949,7 @@ mod tests {
         );
         assert!(w.advance(2000).is_empty());
         w.finish(first, "failed", 2000);
-        assert_eq!(w.jobs.rows[w.jobs.names["a"] as usize].last, None);
+        assert_eq!(w.state().jobs.rows[0].last, None);
         let second = w.advance(2000).pop().unwrap();
         assert_eq!(second.id.as_ref(), "b");
         w.finish(second, "ok", 2000);

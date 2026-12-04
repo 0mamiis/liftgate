@@ -188,7 +188,8 @@ working directory.
 | `crates/liftgate-agy-instances` | Revisioned, cancel-safe lifecycle pool for AGY backends. |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
-| `crates/liftgate-timing-wheel` | Dependency-free hierarchical timer index with dense 32-bit IDs and 16-byte nodes. |
+| `crates/liftgate-timing-wheel` | Dependency-free hierarchical index, generic reference wheel and one-shot callbacks. |
+| `crates/liftgate-task-runner` | Async group callbacks and supervised Tokio workers. |
 | `crates/liftgate-scheduler` | Recurring policies, FIFO dispatch, run tokens and bounded history over the timer index. |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
@@ -225,7 +226,7 @@ liftgate-core, liftgate-tui, liftgate-auto-update-tui -> liftgate-display-format
 liftgate-core, liftgate-tui -> liftgate-transfer-progress
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
-                              liftgate-provider-quota, liftgate-scheduler, liftgate-provider-stateful,
+                              liftgate-provider-quota, liftgate-task-runner, liftgate-scheduler, liftgate-provider-stateful,
                               liftgate-tool-virtualizer, liftgate-tool-failures,
                               liftgate-usage-ledger, liftgate-context-capture,
                               liftgate-media-retention
@@ -245,20 +246,34 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 
 ## Recurring gateway work
 
-The gateway registers a task ID, group and launch revision with the wheel.
-The scheduler maps readable names to dense 32-bit indices. Queues and
-timers use these indices. History and worker handles share immutable names.
-The default dial shows the logical slot (absolute tick modulo first-ring size).
-Internally, the highest differing bits of cursor and deadline select the ring.
-Far deadlines move down only when their coarse bucket is crossed. Each ring
-is visited at most once per jump, and missed periods coalesce.
+The ownership model comes from [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h)
+and its [bucket rotation](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.cc).
+`ReferenceWheel<T>` accepts an arbitrary `Arc<T>`. Each placement holds
+one reference. Multiple placements can extend the lifetime of the same
+object. The last release runs its ordinary destructor.
 
-Expiry creates a short-lived guard with exclusive access to the scheduler.
-Dropping it queues the task once, samples the next delay and arms the successor.
-Cancellation, resize and shutdown never create expiry guards. Resizing
-preserves deadlines and rounds them to the new tick. Running tasks retain a
-concurrency permit until completion. A removed or replaced job cannot inherit
-an old run's result.
+The C++ implementation chains callback entries for intermediate levels.
+Here a 32-bit index moves between buckets while the reference stays in place.
+The highest differing bits of cursor and deadline select the level.
+Each ring is visited at most once per jump. The default dial shows the
+absolute tick modulo the first ring size.
+
+`TimingWheel::after(delay, closure)` wraps a one-shot action and returns
+a weak handle. Holding an upgraded reference past expiry defers execution.
+The callback runs on the last releasing thread. Cancellation and shutdown
+disarm pending actions. Raw reference wheels simply release their objects.
+To re-enter shared state, collect expired references under the lock and
+drop them after unlocking.
+
+`Scheduler` supplies a recurring callback that weakly references its owner.
+On release it queues one occurrence, coalesces missed periods and schedules
+a fresh timer with jitter. Each weak handle tracks only one occurrence.
+A geometry change transfers existing references and rounds deadlines to
+the new tick. A policy or revision change invalidates superseded callbacks.
+Group names, bounded history, admission and retries belong to the scheduler.
+`Runner::register(group, |invocation| async move { ... })` binds application
+work to a group. Tokio workers return run tokens, including on join failure.
+A removed or replaced job cannot inherit an old run's result.
 
 The server reconciles eligible profiles every five seconds and rechecks the
 launch revision before dispatch. A single gateway-owned worker set serves

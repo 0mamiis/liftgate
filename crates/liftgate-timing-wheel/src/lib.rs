@@ -1,206 +1,265 @@
-//! Hierarchical timer index in caller-defined monotonic ticks.
+//! One-shot callbacks on an injected monotonic clock.
 //!
-//! The owner assigns dense IDs in 0..len and controls their lifetime. IDs
-//! are indices, not capabilities: cancel before assigning a slot to a new
-//! owner. There is at most one deadline per ID. No clock, locks or runtime.
+//! The wheel releases its strong reference when a deadline passes. Holding
+//! another strong reference delays the callback. Watching through Weak does
+//! not. No executor, retry, recurrence or application state lives here.
+//!
+//! ```
+//! use liftgate_timing_wheel::TimingWheel;
+//! let mut wheel = TimingWheel::new(64, 0).unwrap();
+//! let watch = wheel.after(5, || println!("expired")).unwrap();
+//! let lease = watch.upgrade().unwrap();
+//! wheel.advance_to(5);
+//! drop(lease); // last owner releases the callback
+//! assert!(watch.upgrade().is_none());
+//! ```
 #![forbid(unsafe_code)]
+mod index;
+pub use index::{Address, TimerIndex};
 
-/// Physical address: one-based level, zero-based bucket within the level.
-pub type Address = [u8; 2];
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
-const END: u32 = u32::MAX;
+type Action = Box<dyn FnOnce() + Send + 'static>;
 
-/// The deadline doubles as the occupancy flag (tick zero cannot be armed).
-#[derive(Clone, Copy, Default)]
-struct Node {
-    tick: u64,
-    prev: u32,
-    next: u32,
+/// A single callback, optionally shared by several routes. Dropping the last
+/// reference after expiration runs it synchronously on the releasing thread.
+/// Callbacks should be short and non-panicking. Transfer async work to an executor.
+pub struct Timer {
+    callback: Mutex<Option<Action>>,
+    elapsed: AtomicBool,
 }
-#[derive(Clone, Copy)]
-struct Bucket {
-    head: u32,
-    tail: u32,
-}
-impl Default for Bucket {
-    fn default() -> Self {
-        Self {
-            head: END,
-            tail: END,
-        }
+impl Timer {
+    pub fn new(callback: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        Self::with_action(Box::new(callback))
     }
-}
-
-pub struct TimingWheel {
-    cursor: u64,
-    bits: u32,
-    nodes: Vec<Node>,
-    buckets: Vec<Bucket>,
-}
-
-impl TimingWheel {
-    /// The first ring has 32, 64, 128 or 256 slots. Higher rings have 64.
-    pub fn new(slots: u64, cursor: u64) -> Option<Self> {
-        matches!(slots, 32 | 64 | 128 | 256).then(|| Self {
-            cursor,
-            bits: slots.trailing_zeros(),
-            nodes: Vec::new(),
-            buckets: Vec::new(),
+    fn with_action(callback: Action) -> Arc<Self> {
+        Arc::new(Self {
+            callback: Mutex::new(Some(callback)),
+            elapsed: AtomicBool::new(false),
         })
     }
-    /// Set the valid ID range. Shrinking disarms truncated IDs.
-    pub fn resize(&mut self, len: u32) {
-        for id in len..self.nodes.len() as u32 {
-            self.cancel(id);
+    fn take(&self) -> Option<Action> {
+        self.callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+    /// Invalidate all routes to this callback, even after the wheel released it.
+    pub fn cancel(&self) -> bool {
+        self.take().is_some()
+    }
+    /// Transfer the action once. References to the previous timer become inert.
+    pub fn supersede(&self) -> Option<Arc<Self>> {
+        self.take().map(Self::with_action)
+    }
+    pub fn is_pending(&self) -> bool {
+        self.callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if *self.elapsed.get_mut()
+            && let Some(action) = self
+                .callback
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            action();
         }
-        self.nodes.resize(len as usize, Node::default());
-        if self.nodes.len() < self.nodes.capacity() / 4 {
-            self.nodes.shrink_to_fit();
-        }
+    }
+}
+
+/// Weak identity of one scheduled route. Dropping it has no side effects.
+pub struct Ticket<T: ?Sized = Timer> {
+    slot: u32,
+    serial: u64,
+    timer: Weak<T>,
+}
+impl<T: ?Sized> Ticket<T> {
+    pub fn watch(&self) -> Weak<T> {
+        self.timer.clone()
+    }
+}
+
+/// Bucket ownership for arbitrary entries, including trait objects. Moving
+/// between levels preserves the reference. Expiration and teardown release it.
+/// No callback, cancellation policy or executor is required.
+pub struct ReferenceWheel<T: ?Sized, Tag = ()> {
+    serial: u64,
+    index: TimerIndex,
+    routes: Vec<Option<(Tag, Arc<T>, u64)>>,
+    vacant: Vec<u32>,
+    elapsed: Vec<u32>,
+}
+impl<T: ?Sized, Tag> ReferenceWheel<T, Tag> {
+    pub fn new(slots: u64, cursor: u64) -> Option<Self> {
+        Some(Self {
+            serial: 0,
+            index: TimerIndex::new(slots, cursor)?,
+            routes: vec![],
+            vacant: vec![],
+            elapsed: vec![],
+        })
     }
     pub fn cursor(&self) -> u64 {
-        self.cursor
+        self.index.cursor()
     }
-    /// Number of materialized rings, including currently empty ones.
     pub fn levels(&self) -> u8 {
-        if self.buckets.is_empty() {
-            0
-        } else {
-            1 + ((self.buckets.len() - (1usize << self.bits)) / 64) as u8
-        }
+        self.index.levels()
     }
-    fn location(&self, tick: u64) -> (usize, usize) {
-        let base = 1usize << self.bits;
-        let upper = (tick ^ self.cursor) >> self.bits;
-        if upper == 0 {
-            return (tick as usize & (base - 1), base);
-        }
-        let level = (63 - upper.leading_zeros()) / 6;
-        let start = base + 64 * level as usize;
-        (
-            start + ((tick >> (self.bits + 6 * level)) as usize & 63),
-            start + 64,
-        )
-    }
-    /// Remove an armed timer in constant time, including from the middle of a bucket.
-    pub fn cancel(&mut self, id: u32) -> bool {
-        let Some(node) = self.nodes.get_mut(id as usize).filter(|n| n.tick != 0) else {
-            return false;
-        };
-        let Node { tick, prev, next } = *node;
-        node.tick = 0;
-        let (index, _) = self.location(tick);
-        if let Some(b) = self.buckets.get_mut(index) {
-            if prev == END {
-                b.head = next;
-            } else if let Some(n) = self.nodes.get_mut(prev as usize) {
-                n.next = next;
-            }
-            if next == END {
-                b.tail = prev;
-            } else if let Some(n) = self.nodes.get_mut(next as usize) {
-                n.prev = prev;
-            }
-        }
-        true
-    }
-    /// Insert or replace a future deadline. An invalid request leaves the timer intact.
-    /// The first use of a higher ring grows the bucket table.
-    pub fn arm(&mut self, id: u32, tick: u64) -> bool {
-        self.arm_located(id, tick).is_some()
-    }
-    /// Like arm, returning the address of the bucket receiving the timer.
-    pub fn arm_located(&mut self, id: u32, tick: u64) -> Option<Address> {
-        if tick <= self.cursor || id as usize >= self.nodes.len() {
-            return None;
-        }
-        self.cancel(id);
-        self.link(id, tick)
-    }
-    fn link(&mut self, id: u32, tick: u64) -> Option<Address> {
-        let (index, needed) = self.location(tick);
-        if needed > self.buckets.len() {
-            self.buckets.resize(needed, Bucket::default());
-        }
-        let b = self.buckets.get_mut(index)?;
-        let prev = b.tail;
-        if prev == END {
-            b.head = id;
-        } else if let Some(t) = self.nodes.get_mut(prev as usize) {
-            t.next = id;
-        }
-        b.tail = id;
-        if let Some(n) = self.nodes.get_mut(id as usize) {
-            *n = Node {
-                tick,
-                prev,
-                next: END,
-            };
-        }
-        let base = 1usize << self.bits;
-        Some(if needed == base {
-            [1, index as u8]
-        } else {
-            [
-                1 + ((needed - base) / 64) as u8,
-                ((index - base) % 64) as u8,
-            ]
-        })
-    }
-    /// Append expired IDs to a reusable buffer. Large jumps visit each
-    /// crossed bucket at most once, without replaying elapsed ticks. Order
-    /// across distinct missed deadlines is unspecified.
-    pub fn advance_to(&mut self, tick: u64, out: &mut Vec<u32>) {
-        self.advance_observed(tick, out, |_, _| {});
-    }
-    /// Report actual cascades as nodes are linked. The synchronous observer
-    /// must not panic. Direct expiry after a long jump emits no cascade.
-    pub fn advance_observed(
+
+    /// Place a reference at a future absolute tick.
+    pub fn schedule_at(
         &mut self,
         tick: u64,
-        out: &mut Vec<u32>,
-        mut moved: impl FnMut(u32, Address),
-    ) {
-        if tick <= self.cursor {
-            return;
+        tag: Tag,
+        timer: Arc<T>,
+    ) -> Option<(Ticket<T>, Address)> {
+        if tick <= self.cursor() {
+            return None;
         }
-        let old = std::mem::replace(&mut self.cursor, tick);
-        let mut offset = 0;
-        let mut shift = 0;
-        let mut bits = self.bits;
-        // Lower rings first: survivors from a crossed upper bucket always
-        // move into a lower ring, and must not be visited twice.
-        while offset < self.buckets.len() && shift < 64 {
-            let from = old >> shift;
-            let to = tick >> shift;
-            if from == to {
-                break;
+        self.serial = self.serial.checked_add(1)?;
+        let slot = if let Some(slot) = self.vacant.pop() {
+            slot
+        } else {
+            let slot = u32::try_from(self.routes.len()).ok()?;
+            self.index.resize(slot.checked_add(1)?);
+            self.routes.push(None);
+            slot
+        };
+        let address = self.index.arm_located(slot, tick)?;
+        let ticket = Ticket {
+            serial: self.serial,
+            slot,
+            timer: Arc::downgrade(&timer),
+        };
+        *self.routes.get_mut(slot as usize)? = Some((tag, timer, self.serial));
+        Some((ticket, address))
+    }
+    /// Detach a route and return its reference to the caller. Use the
+    /// ticket only on its issuing wheel.
+    pub fn detach(&mut self, ticket: &Ticket<T>) -> Option<Arc<T>> {
+        let entry = self.routes.get_mut(ticket.slot as usize)?;
+        if entry.as_ref()?.2 != ticket.serial
+            || !std::ptr::addr_eq(Arc::as_ptr(&entry.as_ref()?.1), ticket.timer.as_ptr())
+        {
+            return None;
+        }
+        self.index.cancel(ticket.slot);
+        self.vacant.push(ticket.slot);
+        entry.take().map(|(_, t, _)| t)
+    }
+    /// Advance and release elapsed references. No knowledge of callback behavior.
+    pub fn advance_to(&mut self, tick: u64) {
+        let mut released = Vec::new();
+        self.collect_elapsed(tick, &mut released, |_, _| {});
+    }
+    /// For owners with shared state: collect references under the owner's
+    /// lock and release them *outside* it. Callbacks can then re-enter safely.
+    /// The observer sees the destination bucket, or None on leaving the wheel.
+    pub fn collect_elapsed(
+        &mut self,
+        tick: u64,
+        released: &mut Vec<Arc<T>>,
+        mut moved: impl FnMut(&Tag, Option<Address>),
+    ) {
+        self.index
+            .advance_observed(tick, &mut self.elapsed, |slot, address| {
+                if let Some(Some((tag, _, _))) = self.routes.get(slot as usize) {
+                    moved(tag, Some(address));
+                }
+            });
+        for slot in self.elapsed.drain(..) {
+            if let Some((tag, timer, _)) = self.routes.get_mut(slot as usize).and_then(Option::take)
+            {
+                self.vacant.push(slot);
+                moved(&tag, None);
+                released.push(timer);
             }
-            let slots = 1u64 << bits;
-            for n in 1..=(to - from).min(slots) {
-                let index = offset + ((from + n) & (slots - 1)) as usize;
-                let Some(b) = self.buckets.get_mut(index) else {
-                    continue;
-                };
-                let mut id = std::mem::take(b).head;
-                while id != END {
-                    let Some(node) = self.nodes.get_mut(id as usize) else {
-                        break;
-                    };
-                    let next = node.next;
-                    let deadline = node.tick;
-                    if deadline <= tick {
-                        node.tick = 0;
-                        out.push(id);
-                    } else if let Some(address) = self.link(id, deadline) {
-                        moved(id, address);
-                    }
-                    id = next;
+        }
+    }
+}
+
+/// One-shot callback adapter. Shutdown disarms outstanding callbacks.
+pub struct TimingWheel<Tag = ()>(ReferenceWheel<Timer, Tag>);
+impl TimingWheel<()> {
+    /// Register a one-shot callback. Zero waits until the next tick.
+    pub fn after(
+        &mut self,
+        delay: u64,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Option<Weak<Timer>> {
+        let tick = self.cursor().checked_add(delay.max(1))?;
+        self.schedule_at(tick, (), Timer::new(callback))
+            .map(|(ticket, _)| ticket.timer)
+    }
+}
+impl<Tag> TimingWheel<Tag> {
+    pub fn new(slots: u64, cursor: u64) -> Option<Self> {
+        ReferenceWheel::new(slots, cursor).map(Self)
+    }
+    pub fn cursor(&self) -> u64 {
+        self.0.cursor()
+    }
+    pub fn levels(&self) -> u8 {
+        self.0.levels()
+    }
+    pub fn schedule_at(
+        &mut self,
+        tick: u64,
+        tag: Tag,
+        timer: Arc<Timer>,
+    ) -> Option<(Ticket, Address)> {
+        self.0.schedule_at(tick, tag, timer)
+    }
+    /// Transfer a pending reference when rebuilding the wheel geometry.
+    pub fn detach(&mut self, ticket: &Ticket) -> Option<Arc<Timer>> {
+        self.0.detach(ticket)
+    }
+    /// Detach this route and disarm the callback shared by all its routes.
+    pub fn cancel(&mut self, ticket: &Ticket) -> bool {
+        if let Some(timer) = self.0.detach(ticket) {
+            match Arc::try_unwrap(timer) {
+                Ok(mut timer) => *timer.elapsed.get_mut() = false,
+                Err(shared) => {
+                    shared.cancel();
                 }
             }
-            offset += slots as usize;
-            shift += bits;
-            bits = 6;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn advance_to(&mut self, tick: u64) {
+        self.collect_elapsed(tick, &mut Vec::new(), |_, _| {});
+    }
+    /// Drop the collected references outside any lock the callback may acquire.
+    pub fn collect_elapsed(
+        &mut self,
+        tick: u64,
+        released: &mut Vec<Arc<Timer>>,
+        moved: impl FnMut(&Tag, Option<Address>),
+    ) {
+        let start = released.len();
+        self.0.collect_elapsed(tick, released, moved);
+        for timer in released.iter().skip(start) {
+            timer.elapsed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+impl<Tag> Drop for TimingWheel<Tag> {
+    fn drop(&mut self) {
+        // Shutdown cancels outstanding work, including shared timers with
+        // another route already elapsed. Never invoke user work during teardown.
+        for (_, timer, _) in self.0.routes.iter().flatten() {
+            timer.cancel();
         }
     }
 }
@@ -208,66 +267,63 @@ impl TimingWheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     #[test]
-    fn agrees_with_linear_reference_across_boundaries_and_large_jumps() {
-        assert_eq!(size_of::<Node>(), 16);
-        for slots in [32, 64, 128, 256] {
-            let mut w = TimingWheel::new(slots, 0).unwrap();
-            w.resize(128);
-            let mut deadlines = [0u64; 128];
-            let mut out = Vec::new();
-            let mut seed = 99u64;
-            for step in 0..30000 {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let id = (seed >> 32) as usize % deadlines.len();
-                let delta = 1 + ((seed >> 20) % (1 << (seed % 22)));
-                match step % 7 {
-                    0 => {
-                        assert_eq!(w.cancel(id as u32), deadlines[id] != 0);
-                        deadlines[id] = 0;
-                    }
-                    1 => {
-                        let now = w.cursor() + delta;
-                        out.clear();
-                        w.advance_to(now, &mut out);
-                        out.sort_unstable();
-                        let expected: Vec<_> = deadlines
-                            .iter_mut()
-                            .enumerate()
-                            .filter_map(|(i, d)| {
-                                if *d != 0 && *d <= now {
-                                    *d = 0;
-                                    Some(i as u32)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        assert_eq!(out, expected);
-                    }
-                    _ => {
-                        deadlines[id] = w.cursor() + delta;
-                        assert!(w.arm(id as u32, deadlines[id]));
-                    }
-                }
-            }
-        }
+    fn same_entry_in_two_buckets_fires_once_on_last_release() {
+        let mut w = TimingWheel::new(64, 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let t = Timer::new(move || tx.send(1).unwrap());
+        let watch = Arc::downgrade(&t);
+        w.schedule_at(1, (), t.clone()).unwrap();
+        w.schedule_at(4100, (), t).unwrap();
+        w.advance_to(4096);
+        assert!(rx.try_recv().is_err());
+        let lease = watch.upgrade().unwrap();
+        w.advance_to(4100);
+        assert!(rx.try_recv().is_err());
+        drop(lease);
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(watch.upgrade().is_none());
     }
     #[test]
-    fn shrink_reuse_and_maximum_tick() {
-        let mut w = TimingWheel::new(32, 0).unwrap();
-        w.resize(3);
-        for i in 0..3 {
-            assert!(w.arm(i, u64::MAX));
-        }
-        assert!(!w.arm(0, 0));
-        assert!(!w.arm(3, 1));
-        w.resize(1);
-        w.resize(3);
-        let mut out = vec![];
-        w.advance_to(u64::MAX - 1, &mut out);
-        assert!(out.is_empty());
-        w.advance_to(u64::MAX, &mut out);
-        assert_eq!(out, vec![0]);
+    fn stale_ticket_cannot_detach_reinserted_business_object() {
+        let mut w = ReferenceWheel::new(64, 0).unwrap();
+        let (first, _) = w.schedule_at(7, (), Arc::new(42)).unwrap();
+        let entry = w.detach(&first).unwrap();
+        w.schedule_at(7, (), entry).unwrap();
+        assert!(w.detach(&first).is_none());
+        w.advance_to(7);
+        assert!(first.watch().upgrade().is_none());
+    }
+    #[test]
+    fn supersede_cancel_and_shutdown_are_silent() {
+        let mut w = TimingWheel::new(64, 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let t = w
+            .after(1, move || tx.send(1).unwrap())
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let replacement = t.supersede().unwrap();
+        assert!(t.supersede().is_none());
+        drop(t);
+        w.schedule_at(9, (), replacement).unwrap();
+        w.advance_to(8);
+        assert!(rx.try_recv().is_err());
+        w.advance_to(9);
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        let lease = w
+            .after(0, || panic!("cancelled"))
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        w.advance_to(10);
+        assert!(lease.cancel());
+        drop(lease);
+        let t = Timer::new(|| panic!("shutdown"));
+        w.schedule_at(11, (), t.clone()).unwrap();
+        w.schedule_at(20, (), t).unwrap();
+        w.advance_to(11);
+        assert!(w.after(u64::MAX, || panic!("overflow")).is_none());
     }
 }

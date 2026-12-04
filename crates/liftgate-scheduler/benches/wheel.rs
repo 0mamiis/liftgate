@@ -131,10 +131,10 @@ fn suite(n: usize) {
 }
 /// Isolate the primitive from name registration, history and worker dispatch.
 fn indexed(n: u32) {
-    use liftgate_timing_wheel::TimingWheel;
+    use liftgate_timing_wheel::TimerIndex;
     println!("indexed={n}");
     let start = stats().2;
-    let mut w = TimingWheel::new(64, 0).unwrap();
+    let mut w = TimerIndex::new(64, 0).unwrap();
     w.resize(n);
     let tick = |id: u32| 1 + (u64::from(id) * 7919) % 86400;
     // Materialize all rings needed by this workload before measuring.
@@ -222,13 +222,29 @@ fn reused(n: usize, retry: bool) {
     measure(label, n, || {
         let calls = stats().0;
         sweep(6 * hop);
-        assert_eq!(stats().0, calls);
+        if cfg!(feature = "bench-alloc") {
+            assert_eq!(stats().0 - calls, n * if retry { 4 } else { 2 });
+        }
     });
 }
 
+fn callbacks(n: usize) {
+    println!("callbacks={n}");
+    let mut w = liftgate_timing_wheel::TimingWheel::new(64, 0).unwrap();
+    measure("after", n, || {
+        for i in 0..n {
+            w.after(1 + (i as u64 * 7919) % 86400, move || {
+                black_box(i);
+            })
+            .unwrap();
+        }
+    });
+    measure("release", n, || w.advance_to(86400));
+}
 fn main() {
     for _ in 0..if cfg!(feature = "bench-alloc") { 1 } else { 7 } {
         indexed(65536);
+        callbacks(8192);
         for n in [8, 1024, 8192] {
             suite(n);
             reused(n, false);

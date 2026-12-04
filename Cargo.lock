@@ -1190,6 +1190,7 @@ dependencies = [
  "liftgate-provider-stateful",
  "liftgate-proxy-env",
  "liftgate-scheduler",
+ "liftgate-task-runner",
  "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",
@@ -1210,6 +1211,14 @@ dependencies = [
 [[package]]
 name = "liftgate-session-aliases"
 version = "0.3.18"
+
+[[package]]
+name = "liftgate-task-runner"
+version = "0.3.18"
+dependencies = [
+ "liftgate-scheduler",
+ "tokio",
+]
 
 [[package]]
 name = "liftgate-timing-wheel"

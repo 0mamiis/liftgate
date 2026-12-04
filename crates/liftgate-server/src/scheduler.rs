@@ -5,12 +5,11 @@ use crate::{
     routes::AppState,
 };
 use liftgate_provider_registry::{launch_revision, persist::write_json_private};
-use liftgate_scheduler::{Config, Edit, Policy, Spec, Wheel};
+use liftgate_scheduler::{Config, Edit, Policy, Scheduler, Spec};
 use liftgate_types::{provider::ProviderId, quota::QuotaFailureKind};
 use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::{
     sync::{Notify, watch},
-    task::JoinSet,
     time::Instant,
 };
 
@@ -54,7 +53,7 @@ impl UpdateStats {
     }
 }
 struct Runtime {
-    wheel: Wheel,
+    wheel: Scheduler,
     updates: UpdateStats,
 }
 
@@ -174,18 +173,21 @@ fn specs<B: AcpBackend>(
     }
     list
 }
-async fn execute<B: AcpBackend>(state: AppState<B>, id: &str, revision: &str) -> &'static str {
-    if id == CLEAN {
-        if state.pool.reap_expired_idle_sessions_with_pool(
-            crate::telemetry::unix_timestamp_ms(),
-            crate::session_pool::DEFAULT_MAX_IDLE_SESSION_AGE_MS,
-            &state.agy_backends,
-        ) > 0
-        {
-            state.telemetry.notify_change();
-        }
-        return "ok";
+fn cleanup<B: AcpBackend>(state: &AppState<B>) {
+    if state.pool.reap_expired_idle_sessions_with_pool(
+        crate::telemetry::unix_timestamp_ms(),
+        crate::session_pool::DEFAULT_MAX_IDLE_SESSION_AGE_MS,
+        &state.agy_backends,
+    ) > 0
+    {
+        state.telemetry.notify_change();
     }
+}
+async fn refresh_quota<B: AcpBackend>(
+    state: AppState<B>,
+    id: &str,
+    revision: &str,
+) -> &'static str {
     let registry = state.telemetry.provider_registry();
     let Some(p) = id
         .strip_prefix("quota/")
@@ -246,7 +248,7 @@ pub async fn run<B: AcpBackend>(
     if invalid {
         tracing::error!("invalid scheduler.json: upgrades, warming and edits disabled");
     }
-    let Some(wheel) = Wheel::new(loaded.unwrap_or_else(defaults)) else {
+    let Some(wheel) = Scheduler::new(loaded.unwrap_or_else(defaults)) else {
         return;
     };
     let registry = state.telemetry.provider_registry();
@@ -271,9 +273,23 @@ pub async fn run<B: AcpBackend>(
         return;
     };
     let ctx = QuotaContext::for_gateway(&state);
-    let mut workers = JoinSet::new();
-    let mut runs = std::collections::HashMap::new();
-    let mut dispatch = Vec::new();
+    let mut runner = liftgate_task_runner::Runner::default();
+    let cleanup_state = state.clone();
+    runner.register(CLEAN, move |_| {
+        cleanup(&cleanup_state);
+        std::future::ready("ok".into())
+    });
+    let quota_state = state.clone();
+    runner.register("quota", move |args| {
+        let state = quota_state.clone();
+        async move { refresh_quota(state, &args.id, &args.revision).await.into() }
+    });
+    if let Some(host) = updater.clone() {
+        runner.register(UPDATE, move |_| {
+            let host = host.clone();
+            async move { host.sweep().await }
+        });
+    }
     let mut reconcile = 0;
     loop {
         if *stop.borrow() {
@@ -312,34 +328,17 @@ pub async fn run<B: AcpBackend>(
             let mut rt = service.runtime();
             let wheel = &mut rt.wheel;
             let now = service.now();
-            wheel.advance_into(now, &mut dispatch);
-            for run in dispatch.drain(..) {
-                let host = updater.clone();
-                let state = state.clone();
-                let id = run.id.clone();
-                let revision = run.revision.clone();
-                let task = workers.spawn(async move {
-                    if id.as_ref() == UPDATE
-                        && let Some(host) = host
-                    {
-                        host.sweep().await
-                    } else {
-                        execute(state, &id, &revision).await.into()
-                    }
-                });
-                runs.insert(task.id(), run);
-            }
+            runner.advance_to(wheel, now);
             let tick = wheel.config().tick_ms;
             service.start + Duration::from_millis(((now / tick + 1) * tick).min(reconcile))
         };
         tokio::select! {
             biased;
             _=stop.wait_for(|s|*s)=>break,
-            Some(done)=workers.join_next_with_id(),if !workers.is_empty()=>{
-                let (id,result)=done.unwrap_or_else(|err|(err.id(),"failed".into()));
-                if let Some(run)=runs.remove(&id){let mut rt=service.runtime();
-                    if run.id.as_ref()==UPDATE{rt.updates.record(&result);}
-                    rt.wheel.finish(run,result,service.now());}
+            Some((run,result))=runner.next(),if !runner.is_empty()=>{
+                let mut rt=service.runtime();
+                if run.group.as_ref()==UPDATE{rt.updates.record(&result);}
+                rt.wheel.finish(run,result,service.now());
             }
             _=service.wake.notified()=>{},
             _=tokio::time::sleep_until(next)=>{},
