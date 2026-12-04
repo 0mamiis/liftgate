@@ -33,6 +33,59 @@ pub struct QuotaContext {
     pub limits: QuotaLimits,
 }
 
+impl QuotaContext {
+    /// Use identical launch inputs for background and dashboard probes.
+    pub fn for_gateway<B: crate::acp_client::AcpBackend>(
+        state: &crate::routes::AppState<B>,
+    ) -> Self {
+        Self {
+            agy: state.backend.agy_launch(),
+            cwd: state
+                .config
+                .isolated_session_cwd
+                .clone()
+                .unwrap_or_else(std::env::temp_dir),
+            limits: QuotaLimits::default(),
+        }
+    }
+}
+
+pub(crate) static WARMUP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0"));
+
+pub(crate) fn automatic(profile: &ProviderProfileConfig, probe: &QuotaProbe) -> bool {
+    // Unattended work must never execute a command or arguments from an editable profile.
+    profile.enabled
+        && profile.command.is_none()
+        && profile.command_args.is_empty()
+        && profile.explicit_data_dir().is_none()
+        && probe.login == ProbeLogin::Cli
+}
+
+pub(crate) fn plan_probe(
+    registry: &ProviderRuntimeRegistry,
+    ctx: &QuotaContext,
+    profile: &ProviderProfileConfig,
+    proxy: Option<&ProxyUrl>,
+) -> Option<(QuotaDriver, QuotaProbe)> {
+    if !profile.enabled {
+        return None;
+    }
+    let driver = QuotaDriver::for_driver(profile.driver)?;
+    let dir = registry.resolved_data_dir(profile);
+    let probe = build_probe(driver, profile, dir.as_deref(), proxy, ctx, |k| {
+        std::env::var(k).ok()
+    });
+    Some((driver, probe))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QuotaRead {
+    Normal,
+    Force,
+    CacheOnly,
+}
+
 /// Reads the quota of every enabled quota-capable provider (or only `only`), in parallel.
 /// `force` bypasses the cache TTL. Providers keep their `providers.json` order.
 pub async fn read_quota_report(
@@ -40,6 +93,25 @@ pub async fn read_quota_report(
     ctx: QuotaContext,
     only: Option<ProviderId>,
     force: bool,
+) -> QuotaReport {
+    quota_report(
+        registry,
+        ctx,
+        only,
+        if force {
+            QuotaRead::Force
+        } else {
+            QuotaRead::Normal
+        },
+    )
+    .await
+}
+
+pub(crate) async fn quota_report(
+    registry: Arc<ProviderRuntimeRegistry>,
+    ctx: QuotaContext,
+    only: Option<ProviderId>,
+    mode: QuotaRead,
 ) -> QuotaReport {
     // One snapshot decides eligibility, command and proxy, so a concurrent edit cannot mix
     // two versions of a profile.
@@ -53,34 +125,52 @@ pub async fn read_quota_report(
         if !profile.enabled || only.as_ref().is_some_and(|id| *id != profile.id) {
             continue;
         }
-        let Some(driver) = QuotaDriver::for_driver(profile.driver) else {
+        let Some((driver, probe)) = plan_probe(&registry, &ctx, &profile, proxy.as_ref()) else {
             continue;
         };
         let revision = launch_revision(&profile, proxy.as_ref());
-        let data_dir = registry.resolved_data_dir(&profile);
-        let probe = build_probe(
-            driver,
-            &profile,
-            data_dir.as_deref(),
-            proxy.as_ref(),
-            &ctx,
-            |k| std::env::var(k).ok(),
-        );
         // The deadline covers the time queued behind another read and finding the program.
         let deadline = Instant::now() + ctx.limits.timeout;
-        let read =
-            registry
-                .quota_cache()
-                .begin(profile.id.as_str(), driver, probe, force, deadline);
-        pending.push((profile, revision, read));
+        let background = registry
+            .scheduler
+            .get()
+            .filter(|_| *WARMUP && automatic(&profile, &probe))
+            .and_then(|service| service.enabled(profile.id.as_str()));
+        let cache = registry.quota_cache();
+        let read = match mode {
+            QuotaRead::CacheOnly => {
+                let Some(read) = cache.cached(profile.id.as_str(), &driver, &probe) else {
+                    continue;
+                };
+                read
+            }
+            QuotaRead::Normal if background == Some(true) => cache
+                .cached(profile.id.as_str(), &driver, &probe)
+                .unwrap_or_else(|| {
+                    cache.begin(profile.id.as_str(), driver, probe, false, deadline)
+                }),
+            QuotaRead::Normal | QuotaRead::Force => cache.begin(
+                profile.id.as_str(),
+                driver,
+                probe,
+                matches!(mode, QuotaRead::Force),
+                deadline,
+            ),
+        };
+        pending.push((profile, revision, background, read));
     }
     // A removal that raced the registration above drops those reads' slots too.
     registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
 
     // The reads already run on the cache's tasks: awaiting them in order costs no time.
     let mut providers = Vec::with_capacity(pending.len());
-    for (profile, revision, read) in pending {
-        providers.push(provider_quota(&profile, revision, read.wait().await));
+    for (profile, revision, background, read) in pending {
+        providers.push(provider_quota(
+            &profile,
+            revision,
+            background,
+            read.wait().await,
+        ));
     }
     QuotaReport { providers }
 }
@@ -88,6 +178,7 @@ pub async fn read_quota_report(
 fn provider_quota(
     profile: &ProviderProfileConfig,
     launch_revision: String,
+    background_refresh: Option<bool>,
     reading: QuotaReading,
 ) -> ProviderQuota {
     let (snapshot, error, fetched_at_unix_ms) = match reading.outcome {
@@ -117,6 +208,7 @@ fn provider_quota(
         launch_revision: Some(launch_revision),
         fetched_at_unix_ms,
         cached: reading.cached,
+        background_refresh,
         snapshot,
         error,
     }
@@ -198,9 +290,17 @@ fn build_probe(
             Vec::new(),
         ),
     };
-    let login = if matches!(driver, QuotaDriver::Agy(_)) && data_dir.is_some() {
+    let login = if matches!(driver, QuotaDriver::Agy(_))
+        && (data_dir.is_some()
+            || profile.uses_default_isolated_dir()
+            || liftgate_provider_instances::has_agy_state_dir_arg(profile))
+    {
         ProbeLogin::Unsupported {
             reason: "isolated agy instances do not support /usage quota probing yet",
+        }
+    } else if profile.uses_default_isolated_dir() && data_dir.is_none() {
+        ProbeLogin::Unsupported {
+            reason: "isolated login directory is unavailable",
         }
     } else {
         probe_login(driver, profile, env)
@@ -348,6 +448,17 @@ mod tests {
         // Codex reads no key variable on its own, so the same env leaves it on its login.
         let codex_cli = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
         assert_eq!(probe_login(codex, &codex_cli, xai), ProbeLogin::Cli);
+    }
+
+    #[test]
+    fn missing_or_argument_selected_isolation_never_reads_the_default_login() {
+        let mut builtin = profile("agy", ProviderDriverKind::AgyAcp);
+        builtin.command_args.push("--gemini_dir=work".to_owned());
+        for p in [builtin, profile("agy-2", ProviderDriverKind::AgyAcp)] {
+            let probe = build_probe(QuotaDriver::Agy(AgyUsage), &p, None, None, &ctx(), no_env);
+            assert!(matches!(probe.login, ProbeLogin::Unsupported { .. }));
+            assert!(!automatic(&p, &probe));
+        }
     }
 
     #[test]

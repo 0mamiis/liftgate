@@ -332,6 +332,10 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
         .route(LAUNCHERS_PATH, get(handle_get_launchers::<B>))
         .route(QUOTA_PATH, get(handle_get_quota::<B>))
         .route(
+            SCHEDULER_PATH,
+            get(handle_scheduler::<B>).post(handle_scheduler::<B>),
+        )
+        .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
         )

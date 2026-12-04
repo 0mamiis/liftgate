@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   CircleAlert,
   CircleDollarSign,
+  Timer,
   FlaskConical,
   Gauge,
   Layers,
@@ -43,6 +44,7 @@ import { LaunchersView } from "@/views/Launchers";
 import { ProvidersView } from "@/views/Providers";
 import { SessionsView } from "@/views/Sessions";
 import { ToolCallsView } from "@/views/ToolCalls";
+import { SchedulerView } from "@/views/Scheduler";
 import { UsageView } from "@/views/Usage";
 
 const SIDEBAR_KEY = "lg_sidebar_collapsed";
@@ -58,6 +60,7 @@ const NAV: ReadonlyArray<{ group: "observe" | "infra"; items: ReadonlyArray<NavI
     items: [
       { id: "overview", icon: LayoutDashboard },
       { id: "usage", icon: CircleDollarSign },
+      { id: "scheduler", icon: Timer },
       { id: "tools", icon: Wrench },
       { id: "catalog", icon: Library },
       { id: "context", icon: ScrollText },
@@ -307,6 +310,7 @@ export function App(): React.JSX.Element {
           )}
 
           {view === "overview" && <OverviewView arg={arg} navigate={navigate} />}
+          {view === "scheduler" && <SchedulerView />}
           {view === "usage" && <UsageView arg={arg} navigate={navigate} />}
           {view === "tools" && <ToolCallsView arg={arg} navigate={navigate} />}
           {view === "catalog" && <CatalogView arg={arg} navigate={navigate} />}

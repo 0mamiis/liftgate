@@ -1160,6 +1160,13 @@ name = "liftgate-proxy-env"
 version = "0.3.18"
 
 [[package]]
+name = "liftgate-scheduler"
+version = "0.3.18"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "liftgate-server"
 version = "0.3.18"
 dependencies = [
@@ -1181,6 +1188,7 @@ dependencies = [
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
  "liftgate-proxy-env",
+ "liftgate-scheduler",
  "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",

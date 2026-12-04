@@ -188,6 +188,7 @@ working directory.
 | `crates/liftgate-agy-instances` | Revisioned, cancel-safe lifecycle pool for AGY backends. |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
+| `crates/liftgate-scheduler` | Monotonic hashed timing wheel, recurring policies, FIFO dispatch, run tokens and bounded history. Depends only on Serde. |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
@@ -223,7 +224,7 @@ liftgate-core, liftgate-tui, liftgate-auto-update-tui -> liftgate-display-format
 liftgate-core, liftgate-tui -> liftgate-transfer-progress
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
-                              liftgate-provider-quota, liftgate-provider-stateful,
+                              liftgate-provider-quota, liftgate-scheduler, liftgate-provider-stateful,
                               liftgate-tool-virtualizer, liftgate-tool-failures,
                               liftgate-usage-ledger, liftgate-context-capture,
                               liftgate-media-retention
@@ -240,3 +241,24 @@ liftgate-types             -> liftgate-tool-parser,
 
 Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 `ratatui`, process supervision) stay in the crates that need them.
+
+## Recurring gateway work
+
+The gateway registers a task ID, group and launch revision with the wheel.
+Each timer carries an absolute tick. Its bucket is the tick modulo the slot
+count. Future revolutions stay in the bucket. After a long suspension the
+wheel scans at most one revolution and coalesces missed executions.
+
+Only due timers arm their destructor. Dropping them collects the expired IDs.
+The same advance queues each ID once, samples the next delay and inserts the
+successor. Cancellation, resize and shutdown drop unarmed timers. Resizing
+preserves deadlines and rounds them to the new tick. Running tasks retain a
+concurrency permit until completion. A removed or replaced job cannot inherit
+an old run's result.
+
+The server reconciles eligible profiles every five seconds and rechecks the
+launch revision before dispatch. A single gateway-owned worker set serves
+all listeners. The quota cache owns the underlying CLI probe and deduplicates
+concurrent dashboard and scheduler requests. The scheduler stores only task
+IDs and outcome codes in its event history. Settings edits are serialized and
+atomically persisted before the new policy becomes visible.

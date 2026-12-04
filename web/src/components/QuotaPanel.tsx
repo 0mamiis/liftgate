@@ -147,7 +147,7 @@ function isAuthFailure(err: unknown): boolean {
  * newest request per provider, across every mounted panel, may commit its answer. A gateway
  * without the endpoint is not asked again until the client or the gateway version changes.
  */
-function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
+function useProviderQuotas(targets: readonly Target[], gatewayVersion: string, watching: boolean) {
   const { client } = useGateway();
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [unsupported, setUnsupported] = useState(() => sharedOf(client).unsupported === gatewayVersion);
@@ -173,7 +173,7 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
 
   const read = useCallback(
     /** `loud` reads dim the card and spin the button; background re-reads stay quiet. */
-    (list: readonly Target[], force: boolean, loud: boolean) => {
+    (list: readonly Target[], force: boolean, loud: boolean, cacheOnly = false) => {
       const shared = sharedOf(client);
       const version = versionRef.current;
       if (shared.unsupported === version) return;
@@ -196,7 +196,7 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
           return { ...prev, [id]: row };
         });
         client
-          .quota({ provider: id, refresh: force })
+          .quota({ provider: id, refresh: force, cacheOnly })
           .then(
             (report) => {
               if (!owns()) return;
@@ -275,16 +275,37 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
     }, RECHECK_DELAY);
     return () => window.clearTimeout(timer);
   }, [recheck, targets, read]);
+  // Only poll gateways and profiles advertising the cache-only protocol. Older gateways
+  // would silently ignore the parameter and could start a CLI for each periodic read.
+  const warmIds = targets
+    .filter(({ id, account }) => rows[id]?.account === account && rows[id]?.quota?.background_refresh !== undefined)
+    .map(({ id }) => id).join("\n");
+  useEffect(() => {
+    if (!watching || !warmIds || unsupported) return;
+    const ids = new Set(warmIds.split("\n"));
+    const list = targets.filter(({ id }) => ids.has(id));
+    const poll = () => {
+      if (document.visibilityState === "visible") read(list, false, false, true);
+    };
+    const timer = window.setInterval(poll, 30_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [watching, warmIds, unsupported, targets, read]);
+
   const refresh = useCallback(() => {
     if (targets.length > 0) read(targets, true, true);
   }, [targets, read]);
   /** A background re-read of `ids` (every provider when absent). */
   const refreshQuietly = useCallback(
     (ids?: ReadonlySet<string>) => {
-      const list = ids ? targets.filter((target) => ids.has(target.id)) : targets;
+      const scheduled = new Set(warmIds.split("\n"));
+      const list = targets.filter(({id}) => !scheduled.has(id) && (!ids || ids.has(id)));
       if (list.length > 0) read(list, true, false);
     },
-    [targets, read],
+    [targets, read, warmIds],
   );
 
   return { rows, unsupported, forcing: forcing > 0, refresh, refreshQuietly };
@@ -658,13 +679,14 @@ export interface QuotaState {
  * `grok`), read through each provider's own CLI, again after turns on a provider and after its
  * windows reset. An inspector also shows why its CLI could not report quota.
  */
-export function useQuota(provider?: ProviderTelemetrySummary): QuotaState {
+export function useQuota(provider?: ProviderTelemetrySummary, watching = true): QuotaState {
   const { client, snapshot } = useGateway();
   const key = targetsKey(provider ? [provider] : snapshot?.providers ?? []);
   const targets = useMemo(() => parseTargets(key), [key]);
   const { rows, unsupported, forcing, refresh, refreshQuietly } = useProviderQuotas(
     targets,
     snapshot?.gateway_version ?? "",
+    watching,
   );
   useRefreshAfterTurns(callsKey(snapshot?.usage), refreshQuietly, provider?.id);
 
@@ -728,7 +750,7 @@ export function QuotaStatus({ quota }: { quota: QuotaState }): React.JSX.Element
   return (
     <div className="flex flex-none items-center gap-1.5 pb-1">
       {updated && (
-        <span className="text-[11.5px] text-fg-4" title={t.source}>
+        <span className="text-[11.5px] text-fg-4" title={quota.shown.some(({row}) => row?.quota?.background_refresh) ? t.background : t.source}>
           {updated}
         </span>
       )}

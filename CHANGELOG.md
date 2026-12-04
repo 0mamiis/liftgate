@@ -4,9 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The gateway refreshes eligible CLI plan quotas in memory at startup and then every five minutes plus a random 0–30 seconds, even with no dashboard open. Visible quota panels read the shared cache every 30 seconds. Set `LIFTGATE_QUOTA_WARMUP=0` to disable background probes.
+
+- The new Scheduler dashboard shows the live timing wheel, jobs and recent events. Wheel settings, group defaults and individual overrides persist across restarts. Idle session cleanup shares the wheel.
+
 ### Fixed
 
-- Instance quota inspectors refresh after completed turns and quota resets, show the age of the last reading and offer manual refresh. A deleted instance link no longer opens another provider's controls.
+- On-demand quota inspectors refresh after completed turns and quota resets. All inspectors show the age of the last reading and offer manual refresh. A deleted instance link no longer opens another provider's controls.
 - Automatic CLI IDs and dashboard suggestions skip retained login directories. A stale dashboard create cannot overwrite an existing instance or its key. Codex key-based profiles keep their authentication mode in the suggested login command.
 
 ### Changed

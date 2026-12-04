@@ -153,7 +153,8 @@ export interface GatewayClient {
    * Plan quota of every enabled stateful provider, or only `provider`. `refresh` asks the
    * gateway to skip its short cache (it still reuses an answer a few seconds old).
    */
-  quota(options?: { provider?: string; refresh?: boolean }): Promise<QuotaReport>;
+  scheduler(edit?: import("@/types/scheduler").Edit): Promise<import("@/types/scheduler").SchedulerReport>;
+  quota(options?: { provider?: string; refresh?: boolean; cacheOnly?: boolean }): Promise<QuotaReport>;
   /** Usage per interval between consecutive `bounds` (ascending unix ms, e.g. local midnights). */
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse>;
   resetUsage(): Promise<UsageSummary>;
@@ -358,10 +359,18 @@ export class HttpGatewayClient implements GatewayClient {
     return this.request("/api/telemetry/launchers", { headers: { "X-Liftgate-Client": "dashboard" } });
   }
 
-  quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
+  scheduler(edit?: import("@/types/scheduler").Edit): Promise<import("@/types/scheduler").SchedulerReport> {
+    return this.request("/api/telemetry/scheduler", {
+      headers: { "X-Liftgate-Client": "dashboard" },
+      ...(edit ? { method: "POST", body: edit } : {}),
+    });
+  }
+
+  quota(options: { provider?: string; refresh?: boolean; cacheOnly?: boolean } = {}): Promise<QuotaReport> {
     const params = new URLSearchParams();
     if (options.provider) params.set("provider", options.provider);
-    if (options.refresh) params.set("refresh", "1");
+    if (options.cacheOnly) params.set("cache_only", "1");
+    else if (options.refresh) params.set("refresh", "1");
     const query = params.toString();
     // A keyless gateway on a LAN address answers quota reads only to clients that name
     // themselves, which a cross-site `<img src>` cannot.

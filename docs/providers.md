@@ -168,9 +168,29 @@ allowance that is left in each window (5-hour, weekly, billing period), when it 
 credits. The gateway reads it through each CLI's own official interface and
 login: `agy -p /usage --output-format json` (answered locally, no model turn),
 `codex app-server` `account/rateLimits/read`, and `grok agent stdio`
-`_x.ai/billing`. Answers are cached for a minute; API-key logins have no plan
+`_x.ai/billing`. On-demand answers are cached for a minute. API-key logins have no plan
 quota and are not shown. The data is also available from
 `GET /api/telemetry/quota` (see the [API reference](api.md)).
+
+The gateway warms eligible quotas at startup and when a new login profile is
+registered, even with all dashboards closed. Each expiry schedules the next
+read after 300 seconds plus a newly drawn delay from 0 to 30 seconds. Failed
+reads use the same schedule. Tick rounding and queueing can delay execution.
+Custom commands, arguments and explicit state directories remain on demand.
+API-key profiles and isolated AGY instances cannot supply plan quota.
+
+Open **Scheduler** to inspect slots, upcoming runs, outcomes and the latest
+128 events. Change the quota group default or override an individual task.
+Overrides follow the task ID across restarts and re-registration. Pausing
+stops future runs and lets active work finish. Idle session cleanup shares
+this wheel. Auto-update retains its independent idle checks.
+
+Visible quota panels check the shared cache every 30 seconds and when the tab
+becomes visible. These checks never start a CLI. Manual refresh remains
+available. Only on-demand profiles refresh after completed turns and window
+resets. Set `LIFTGATE_QUOTA_WARMUP=0` before starting the gateway to disable
+unattended quota probes. Only scheduling settings persist in `scheduler.json`.
+Quota answers and event history stay in memory.
 
 ## Optimization modes
 

@@ -115,7 +115,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         config: GatewayRuntimeConfig {
             title_model_file: None,
             spill_dir: None,
-            settings_path: None,
+            settings_path: Some(dir.join("settings.json")),
             default_model: ModelId::fallback_primary(),
             acp_mode: AcpModeId::try_new("agent").unwrap(),
             api_key: None,
@@ -156,6 +156,88 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             (status, serde_json::from_slice::<Value>(&body).unwrap())
         }
     };
+
+    // A cold cache-only request cannot start a CLI, even with refresh=1.
+    let (_, cold) = get("/api/telemetry/quota?cache_only=1&refresh=1").await;
+    assert_eq!(cold["providers"], serde_json::json!([]));
+    if std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0") {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(liftgate_server::scheduler::run(state.clone(), stopped));
+        // No demand read. Only the installation-owned fake AGY should appear.
+        let warmed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (_, report) = get("/api/telemetry/quota?cache_only=1").await;
+                if report["providers"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+                {
+                    break report;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let (status, report) = get("/api/telemetry/scheduler").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            report["wheel"]["config"]["defaults"]["quota"]["period_secs"],
+            300
+        );
+        assert!(report["wheel"]["jobs"]["quota/agy"]["due"].is_number());
+        assert!(!report.to_string().contains("fake-agy"));
+        let post = |origin: &'static str, tick_ms: u32| {
+            let router = router.clone();
+            async move {
+                let body = serde_json::json!({"type":"wheel","tick_ms":tick_ms,"slots":32,"concurrency":2});
+                let resp = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/telemetry/scheduler")
+                            .header("host", "127.0.0.1:8787")
+                            .header("origin", origin)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.headers()["cache-control"], "no-store");
+                resp.status()
+            }
+        };
+        assert_eq!(
+            post("https://other.invalid", 500).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post("http://127.0.0.1:8787", 0).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!dir.join("scheduler.json").exists());
+        assert_eq!(post("http://127.0.0.1:8787", 500).await, StatusCode::OK);
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("scheduler.json")).unwrap()).unwrap();
+        assert_eq!(config["tick_ms"], 500);
+        assert_eq!(
+            get("/api/telemetry/scheduler").await.1["wheel"]["config"],
+            config
+        );
+        let _ = stop.send_replace(true);
+        assert!(worker.await.is_ok());
+        assert!(warmed.is_ok_and(|report| {
+            let Some(rows) = report["providers"].as_array() else {
+                return false;
+            };
+            rows.len() == 1
+                && rows.first().is_some_and(|p| {
+                    p["provider_id"] == "agy"
+                        && p["cached"] == true
+                        && p["background_refresh"] == true
+                        && p["snapshot"].is_object()
+                })
+        }));
+    }
 
     let (status, report) = get("/api/telemetry/quota").await;
     assert_eq!(status, StatusCode::OK, "{report}");

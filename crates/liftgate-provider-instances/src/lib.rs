@@ -43,6 +43,15 @@ fn dir_arg(arg: &str) -> Option<DirArg<'_>> {
         .then(|| value.map_or(DirArg::Next, DirArg::Inline))
 }
 
+/// Whether the CLI arguments override the login directory, including relative paths.
+#[must_use]
+pub fn has_agy_state_dir_arg(profile: &ProviderProfileConfig) -> bool {
+    profile
+        .command_args
+        .iter()
+        .any(|arg| dir_arg(arg).is_some())
+}
+
 /// Absolute state directories explicitly selected in AGY arguments. The working directory
 /// for a relative argument belongs to the child and cannot be inferred from the registry.
 pub fn absolute_agy_state_dirs(profile: &ProviderProfileConfig) -> impl Iterator<Item = &Path> {
@@ -101,7 +110,7 @@ pub fn build_agy_extra_args(
     data_dir: Option<&Path>,
 ) -> Vec<String> {
     let mut args = profile.command_args.clone();
-    let has_gemini_dir = args.iter().any(|arg| dir_arg(arg).is_some());
+    let has_gemini_dir = has_agy_state_dir_arg(profile);
     if let Some(dir) = data_dir
         && !has_gemini_dir
     {

@@ -158,7 +158,10 @@ pub(super) const QUOTA_PATH: &str = "/api/telemetry/quota";
 /// `Cache-Control: no-store`: account data and the guards' verdicts must never come from an
 /// HTTP cache. Outermost, so nothing answers around it.
 pub(super) async fn no_store_for_private_dashboard_reads(req: Request, next: Next) -> Response {
-    let private = matches!(req.uri().path(), QUOTA_PATH | LAUNCHERS_PATH);
+    let private = matches!(
+        req.uri().path(),
+        QUOTA_PATH | LAUNCHERS_PATH | SCHEDULER_PATH
+    );
     let mut resp = next.run(req).await;
     if private {
         resp.headers_mut()
@@ -200,3 +203,4 @@ fn append_cors_headers(headers: &mut HeaderMap, requested_headers: Option<Header
         }),
     );
 }
+pub(super) const SCHEDULER_PATH: &str = "/api/telemetry/scheduler";

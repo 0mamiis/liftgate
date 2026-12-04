@@ -1,3 +1,4 @@
+import { demoScheduler } from "./scheduler";
 /**
  * Synthetic gateway for `vite dev` (`?demo`). It implements the full
  * `GatewayClient` contract, including the issue #21 endpoints, so every view
@@ -1429,6 +1430,7 @@ function demoQuota(now: number, refresh: boolean): QuotaReport {
 }
 
 export function createDemoClient(): GatewayClient {
+  const schedulerStart = performance.now();
   let tasks = buildTasks();
   const usageHistory = buildUsageHistory();
   const customPrices = new Map<string, ModelPrice>();
@@ -2465,6 +2467,7 @@ export function createDemoClient(): GatewayClient {
         { launcher: "dsh", path: "~/.dsh", present: false, profile_id: null },
       ] };
     },
+    scheduler: async () => demoScheduler(schedulerStart),
     quota(options: { provider?: string; refresh?: boolean } = {}): Promise<QuotaReport> {
       const all = demoQuota(Date.now(), options.refresh ?? false).providers;
       const providers = options.provider ? all.filter((p) => p.provider_id === options.provider) : all;

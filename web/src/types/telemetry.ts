@@ -1160,6 +1160,8 @@ export interface ProviderQuota {
   /** When `snapshot` (or, without one, the failure) was read. */
   fetched_at_unix_ms: number;
   cached: boolean;
+  /** The gateway keeps this instance warm and supports cache-only polls. */
+  background_refresh?: boolean;
   /** With `error` too: the newest read failed for a passing reason and this is the last good answer. */
   snapshot?: QuotaSnapshot | null;
   error?: { kind: QuotaFailureKind; message: string } | null;
