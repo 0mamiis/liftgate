@@ -528,6 +528,14 @@ pub enum CliError {
     )]
     DesktopAppAlreadyRunning { app: &'static str, pids: String },
 
+    #[error(
+        "Codex App profile is in use at `{path}`. Close its window before reopening it, or use `--ephemeral` for a disposable window."
+    )]
+    CodexProfileInUse { path: PathBuf },
+
+    #[error("Claude Desktop profile is in use (`{path}`). Close its window before reopening it.")]
+    ClaudeProfileInUse { path: PathBuf },
+
     #[error("failed to launch `{app}`")]
     DesktopAppLaunchFailed {
         app: &'static str,

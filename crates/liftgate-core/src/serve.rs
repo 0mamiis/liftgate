@@ -13,7 +13,9 @@ use liftgate_server::{
         wait_for_shutdown_signal,
     },
     provider_runtime::ProviderRuntimeRegistry,
-    routes::{AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router, serve_router},
+    routes::{
+        AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router_with_launchers, serve_router,
+    },
     session_pool::SessionPool,
     telemetry::{CacheTelemetryConfig, TelemetryConfig, TelemetryHub},
     tool_calls::ToolCallLimits,
@@ -445,7 +447,14 @@ async fn serve(
         admin_shutdown,
     };
 
-    let router = build_router(app_state.clone());
+    let launcher_paths = state_paths.clone();
+    let router = build_router_with_launchers(app_state.clone(), move |local_titles| {
+        crate::desktop::launcher_storage(&launcher_paths, local_titles)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "failed to inspect launcher data directories");
+            })
+            .ok()
+    });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks = JoinSet::new();
 
@@ -569,7 +578,7 @@ async fn serve(
     }
 
     if let Some(extra_listener) = ui_listener {
-        let ui_router = build_router(app_state.clone());
+        let ui_router = router.clone();
         let mut ui_stop_rx = stop_rx.clone();
         bg_tasks.spawn(async move {
             let _ = serve_router(extra_listener, ui_router, async move {

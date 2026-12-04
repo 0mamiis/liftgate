@@ -206,7 +206,7 @@ const COCKPIT_ITEMS: &[CockpitItem] = &[
     CockpitItem {
         hotkey: 'w',
         label: "Launch Codex App",
-        desc: "Open Codex desktop GUI with isolated ephemeral CODEX_HOME (0 pollution)",
+        desc: "Open Codex App with its saved Liftgate profile and conversations",
         action: CockpitAction::LaunchCodexApp,
     },
     CockpitItem {

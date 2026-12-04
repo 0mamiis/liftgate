@@ -23,6 +23,7 @@ members = [
     "crates/liftgate-agy-instances",
     "crates/liftgate-provider-quota",
     "crates/liftgate-harness",
+    "crates/liftgate-launcher-history",
     "crates/liftgate-auto-update",
     "crates/liftgate-auto-update-tui",
     "crates/liftgate-server",
@@ -61,6 +62,7 @@ liftgate-provider-http = { path = "crates/liftgate-provider-http", default-featu
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }
 liftgate-agy-instances = { path = "crates/liftgate-agy-instances", default-features = false }
 liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }
+liftgate-launcher-history = { path = "crates/liftgate-launcher-history" }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }
 liftgate-auto-update-tui = { path = "crates/liftgate-auto-update-tui", default-features = false }

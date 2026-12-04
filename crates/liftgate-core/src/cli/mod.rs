@@ -129,14 +129,14 @@ pub enum Commands {
     Claude(ClaudeArgs),
 
     /// Launch Claude Desktop GUI routed through Liftgate with crash-safe auto-restoring 3P session config.
-    #[command(visible_aliases = ["cd", "claude-app"])]
+    #[command(visible_aliases = ["cd", "ccd", "claude-app"])]
     ClaudeDesktop(ClaudeDesktopArgs),
 
     /// Launch Codex CLI in the current directory via Liftgate with zero project/global file side effects.
     #[command(visible_alias = "cx", alias = "x", after_help = CODEX_AFTER_HELP)]
     Codex(CodexArgs),
 
-    /// Launch Codex App GUI routed through Liftgate with an isolated ephemeral `CODEX_HOME` (zero pollution).
+    /// Launch Codex App GUI routed through Liftgate with a persistent, isolated `CODEX_HOME`.
     #[command(visible_aliases = ["cxa", "codex-desktop"])]
     CodexApp(CodexAppArgs),
 
@@ -227,6 +227,10 @@ pub struct DesktopWatchArgs {
     /// Path to the desktop session journal file.
     #[arg(long)]
     pub journal: PathBuf,
+
+    /// Launch that owns this journal. Omitted by older launchers.
+    #[arg(long)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
