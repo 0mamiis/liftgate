@@ -1,8 +1,8 @@
-import type { SchedulerReport } from "@/types/scheduler";
+import type { Address, SchedulerReport } from "@/types/scheduler";
 
 // Read-only simulated history. No real account or gateway operations.
 export function demoScheduler(start: number): SchedulerReport {
-  const now = 280000 + Math.floor(performance.now() - start);
+  const now = 3985000 + Math.floor(performance.now() - start);
   const defaults = {
     "auto-update": { enabled: true, period_secs: 1800, jitter_secs: 30 },
     quota: { enabled: true, period_secs: 300, jitter_secs: 30 },
@@ -21,6 +21,7 @@ export function demoScheduler(start: number): SchedulerReport {
         defaults,
         overrides: {},
       },
+      levels: 3,
       cursor: Math.floor(now / 1000),
       jobs: {},
       events: [],
@@ -65,18 +66,59 @@ export function demoScheduler(start: number): SchedulerReport {
       completed: round + (running ? 0 : 1),
       last: running && !round ? null : result,
     };
-    for (const kind of ["scheduled", "running", ...(running ? [] : [result])]) {
-      events.push({
-        seq: events.length,
-        id,
-        kind: details && kind === "scheduled" ? "retry" : kind,
-        details: kind === result ? details : undefined,
-        jitter,
-        due,
-        at: kind === result ? at + 3000 : at,
-      });
+    // Reconstruct the small demonstration timeline with stable event IDs.
+    // Live mode consumes addresses from the Rust wheel directly.
+    const address = (at: number, due: number): Address => {
+      let level = 1,
+        stride = 1;
+      while (
+        Math.floor(at / (stride * 64000)) !== Math.floor(due / (stride * 64000))
+      ) {
+        stride *= 64;
+        level++;
+      }
+      report.wheel.levels = Math.max(report.wheel.levels ?? 0, level);
+      return [level, Math.floor(due / (stride * 1000)) % 64];
+    };
+    jobs[id].bucket = address(now, due);
+    for (let cycle = Math.max(0, round - 20); cycle <= round; cycle++) {
+      const start = cycle * interval,
+        end = start + interval;
+      const push = (kind: string, at: number, from?: Address, to?: Address) => {
+        if (at > now) return;
+        events.push({
+          seq: 0,
+          id,
+          kind,
+          details: kind === result ? details : undefined,
+          jitter,
+          due: end,
+          at,
+          from,
+          to,
+        });
+      };
+      if (cycle) push("queued", start, address(start - 1, start));
+      let bin = address(start, end);
+      push(details ? "retry" : "scheduled", start, undefined, bin);
+      push("running", start);
+      push(result, start + 3000);
+      while (bin[0] > 1) {
+        const stride = 1000 * 64 ** (bin[0] - 1);
+        const step = Math.floor(end / stride) * stride;
+        if (step === end || step > now) break;
+        const to = address(step, end);
+        push("cascade", step, bin, to);
+        bin = to;
+      }
     }
   }
   events.sort((a, b) => a.at - b.at);
+  let previous = 0;
+  for (const e of events) {
+    e.seq = Math.max(previous + 1, e.at * 32);
+    previous = e.seq;
+  }
+  report.wheel.events = events.slice(-128);
   return report;
 }

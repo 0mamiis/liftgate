@@ -248,7 +248,7 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 The gateway registers a task ID, group and launch revision with the wheel.
 The scheduler maps readable names to dense 32-bit indices. Queues and
 timers use these indices. History and worker handles share immutable names.
-The dashboard shows the logical slot (absolute tick modulo first-ring size).
+The default dial shows the logical slot (absolute tick modulo first-ring size).
 Internally, the highest differing bits of cursor and deadline select the ring.
 Far deadlines move down only when their coarse bucket is crossed. Each ring
 is visited at most once per jump, and missed periods coalesce.
@@ -277,3 +277,12 @@ task policy has not changed during execution. Older scheduler files acquire
 the new group without losing their settings.
 
 See [timing wheel benchmarks](timing-wheel-benchmarks.md) for costs and limits.
+
+The optional 3D inspector reads physical addresses from the timer index.
+Linking returns the destination. Cascades notify the scheduler through a
+statically dispatched observer. The current placement and transition events
+carry two small integers. The node layout stays unchanged. The inspector
+groups jobs by placement, projects the rings using Canvas and animates new
+transitions from the bounded event log. It does not infer migrations after
+a skipped tick. The inspector uses the latest snapshot during replay. The
+renderer loads on demand and respects reduced-motion preferences.

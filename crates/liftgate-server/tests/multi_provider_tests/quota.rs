@@ -224,6 +224,14 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         );
         assert_eq!(job["details"]["reason"], "active session");
         assert!(report["wheel"]["jobs"]["quota/agy"]["due"].is_number());
+        assert!(report["wheel"]["levels"].as_u64().is_some_and(|n| n >= 2));
+        let placement = &report["wheel"]["jobs"]["quota/agy"]["bucket"];
+        assert!(placement.is_array());
+        assert!(report["wheel"]["events"].as_array().is_some_and(|events| {
+            events
+                .iter()
+                .any(|e| e["id"] == "quota/agy" && &e["to"] == placement)
+        }));
         assert!(!report.to_string().contains("fake-agy"));
         let post = |origin: &'static str, tick_ms: u32| {
             let router = router.clone();

@@ -184,6 +184,14 @@ Open **Scheduler** to inspect slots, upcoming runs, outcomes and the latest
 Overrides follow the task ID across restarts and re-registration. Pausing
 stops future runs and lets active work finish. Idle session cleanup and auto-update share this wheel.
 
+The simple dial remains the default. Switch to **3D layers** to orbit and
+tilt the physical rings. Select a bucket or task marker, or choose a level
+and bucket with the controls. L1 is the finest ring. Bucket indices start at
+zero. Gold pointers show cursors and numbered markers indicate shared slots.
+Filter by bucket and replay recorded insertions, cascades and expirations
+over the current snapshot. Playback never runs jobs. A resize starts a new
+window of replayable paths.
+
 Edit **Auto-update** to change its period (300–86400 seconds), maximum random
 delay or enabled state. It inherits the fleet interval (normally 30 minutes)
 and adds 0–30 seconds by default. Startup and busy retries default to 45 and

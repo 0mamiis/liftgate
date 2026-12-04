@@ -108,6 +108,7 @@ pub struct Job {
     deadline: Option<u64>,
     due: Option<NonZeroU64>,
     jitter: u32,
+    bucket: Option<Address>,
     queued: bool,
     running: Option<NonZeroU64>,
     last: Option<&'static str>,
@@ -116,6 +117,10 @@ pub struct Job {
 }
 #[derive(Serialize)]
 struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<Address>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<Address>,
     seq: u64,
     details: Option<Arc<Details>>,
     at: u64,
@@ -124,7 +129,11 @@ struct Event {
     due: Option<NonZeroU64>,
     jitter: u32,
 }
-use liftgate_timing_wheel::TimingWheel;
+use liftgate_timing_wheel::{Address, TimingWheel};
+
+fn levels<S: serde::Serializer>(wheel: &TimingWheel, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u8(wheel.levels())
+}
 
 /// Created only for an expired timer. Exclusive access lets Drop enqueue and
 /// renew synchronously without shared locks, channels or boxed callbacks.
@@ -197,7 +206,8 @@ pub struct Wheel {
     jobs: Jobs,
     events: VecDeque<Event>,
     seq: u64,
-    #[serde(skip)]
+    geometry_seq: u64,
+    #[serde(rename = "levels", serialize_with = "levels")]
     timers: TimingWheel,
     #[serde(skip)]
     fired: Vec<u32>,
@@ -217,6 +227,7 @@ impl Wheel {
             timers: TimingWheel::new(config.slots, 0)?,
             config,
             cursor: 0,
+            geometry_seq: 0,
             jobs: Jobs::default(),
             events: VecDeque::new(),
             seq: 0,
@@ -253,13 +264,31 @@ impl Wheel {
         c.valid().then_some(c)
     }
     fn record(&mut self, id: u32, kind: &'static str, at: u64) {
-        self.seq += 1;
-        if self.events.len() == 128 {
-            self.events.pop_front();
-        }
         let job = self.jobs.rows.get(id as usize);
-        self.events.push_back(Event {
-            seq: self.seq,
+        let bucket = job.and_then(|j| j.bucket);
+        let from = matches!(kind, "queued" | "skipped" | "removed" | "paused")
+            .then_some(bucket)
+            .flatten();
+        let to = (kind == "scheduled").then_some(bucket).flatten();
+        Self::event(&mut self.events, &mut self.seq, job, kind, at, from, to);
+    }
+    fn event(
+        events: &mut VecDeque<Event>,
+        seq: &mut u64,
+        job: Option<&Job>,
+        kind: &'static str,
+        at: u64,
+        from: Option<Address>,
+        to: Option<Address>,
+    ) {
+        *seq += 1;
+        if events.len() == 128 {
+            events.pop_front();
+        }
+        events.push_back(Event {
+            seq: *seq,
+            from,
+            to,
             details: None,
             at,
             id: job.map_or_else(|| Arc::from(""), |j| Arc::clone(&j.name)),
@@ -270,8 +299,9 @@ impl Wheel {
     }
     fn insert(&mut self, id: u32, deadline: u64, now: u64) {
         let tick = deadline.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-        self.timers.arm(id, tick);
+        let bucket = self.timers.arm_located(id, tick);
         if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+            j.bucket = bucket;
             j.deadline = Some(deadline);
             j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
         }
@@ -287,6 +317,9 @@ impl Wheel {
             j.due = None;
             j.jitter = 0;
             self.record(id, "paused", now);
+            if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+                j.bucket = None;
+            }
             return;
         }
         let secs = delay_override.unwrap_or(j.policy.period_secs);
@@ -317,6 +350,10 @@ impl Wheel {
             };
             timers.resize(self.jobs.rows.len() as u32);
             self.timers = timers;
+            self.geometry_seq = self.seq + 1;
+            for j in &mut self.jobs.rows {
+                j.bucket = None;
+            }
         }
         self.config = config;
         self.record(u32::MAX, "configured", now);
@@ -430,6 +467,7 @@ impl Wheel {
                 initial_secs: spec.initial_secs,
                 group: spec.group.into_boxed_str(),
                 policy,
+                bucket: None,
                 queued: false,
                 running: None,
                 last: None,
@@ -466,7 +504,20 @@ impl Wheel {
     /// Append dispatches to the caller's reusable buffer.
     pub fn advance_into(&mut self, now: u64, runs: &mut Vec<Run>) {
         self.timers
-            .advance_to(now / self.config.tick_ms, &mut self.fired);
+            .advance_observed(now / self.config.tick_ms, &mut self.fired, |id, address| {
+                if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+                    let from = j.bucket.replace(address);
+                    Self::event(
+                        &mut self.events,
+                        &mut self.seq,
+                        Some(j),
+                        "cascade",
+                        now,
+                        from,
+                        Some(address),
+                    );
+                }
+            });
         self.cursor = self.timers.cursor();
         for n in 0..self.fired.len() {
             if let Some(&id) = self.fired.get(n) {
@@ -662,6 +713,43 @@ mod tests {
             })
             .is_none()
         );
+    }
+    #[test]
+    fn physical_history_tracks_insert_cascade_expiry_and_resize() {
+        let mut w = wheel();
+        w.reconcile(
+            BTreeMap::from([(
+                "a".into(),
+                Spec {
+                    initial_secs: Some(4200),
+                    ..spec("2")
+                },
+            )]),
+            0,
+        );
+        assert_eq!(w.timers.levels(), 3);
+        assert_eq!(w.events.back().unwrap().to, Some([3, 1]));
+        assert!(w.advance(4096000).is_empty());
+        let middle = w.jobs.rows[0].bucket.unwrap();
+        assert_eq!(middle[0], 2);
+        let due = w.jobs.rows[0].due.unwrap().get();
+        let boundary = due / 64000 * 64000;
+        w.advance(boundary);
+        if due > boundary {
+            assert_eq!(w.events.back().unwrap().from, Some(middle));
+            assert_eq!(w.jobs.rows[0].bucket, Some([1, ((due / 1000) % 64) as u8]));
+            w.advance(due);
+        }
+        assert!(
+            w.events
+                .iter()
+                .any(|e| e.kind == "queued" && e.from.is_some())
+        );
+        let mut c = w.config().clone();
+        c.slots = 256;
+        w.configure(c, due);
+        assert!(w.geometry_seq > 0);
+        assert_eq!(w.events.back().unwrap().to, w.jobs.rows[0].bucket);
     }
     #[test]
     fn compaction_preserves_live_tokens_queue_order_and_deadlines() {

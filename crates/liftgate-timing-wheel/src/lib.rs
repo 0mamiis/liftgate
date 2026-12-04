@@ -5,6 +5,9 @@
 //! owner. There is at most one deadline per ID. No clock, locks or runtime.
 #![forbid(unsafe_code)]
 
+/// Physical address: one-based level, zero-based bucket within the level.
+pub type Address = [u8; 2];
+
 const END: u32 = u32::MAX;
 
 /// The deadline doubles as the occupancy flag (tick zero cannot be armed).
@@ -58,6 +61,14 @@ impl TimingWheel {
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
+    /// Number of materialized rings, including currently empty ones.
+    pub fn levels(&self) -> u8 {
+        if self.buckets.is_empty() {
+            0
+        } else {
+            1 + ((self.buckets.len() - (1usize << self.bits)) / 64) as u8
+        }
+    }
     fn location(&self, tick: u64) -> (usize, usize) {
         let base = 1usize << self.bits;
         let upper = (tick ^ self.cursor) >> self.bits;
@@ -96,21 +107,22 @@ impl TimingWheel {
     /// Insert or replace a future deadline. An invalid request leaves the timer intact.
     /// The first use of a higher ring grows the bucket table.
     pub fn arm(&mut self, id: u32, tick: u64) -> bool {
+        self.arm_located(id, tick).is_some()
+    }
+    /// Like arm, returning the address of the bucket receiving the timer.
+    pub fn arm_located(&mut self, id: u32, tick: u64) -> Option<Address> {
         if tick <= self.cursor || id as usize >= self.nodes.len() {
-            return false;
+            return None;
         }
         self.cancel(id);
-        self.link(id, tick);
-        true
+        self.link(id, tick)
     }
-    fn link(&mut self, id: u32, tick: u64) {
+    fn link(&mut self, id: u32, tick: u64) -> Option<Address> {
         let (index, needed) = self.location(tick);
         if needed > self.buckets.len() {
             self.buckets.resize(needed, Bucket::default());
         }
-        let Some(b) = self.buckets.get_mut(index) else {
-            return;
-        };
+        let b = self.buckets.get_mut(index)?;
         let prev = b.tail;
         if prev == END {
             b.head = id;
@@ -125,11 +137,30 @@ impl TimingWheel {
                 next: END,
             };
         }
+        let base = 1usize << self.bits;
+        Some(if needed == base {
+            [1, index as u8]
+        } else {
+            [
+                1 + ((needed - base) / 64) as u8,
+                ((index - base) % 64) as u8,
+            ]
+        })
     }
     /// Append expired IDs to a reusable buffer. Large jumps visit each
     /// crossed bucket at most once, without replaying elapsed ticks. Order
     /// across distinct missed deadlines is unspecified.
     pub fn advance_to(&mut self, tick: u64, out: &mut Vec<u32>) {
+        self.advance_observed(tick, out, |_, _| {});
+    }
+    /// Report actual cascades as nodes are linked. The synchronous observer
+    /// must not panic. Direct expiry after a long jump emits no cascade.
+    pub fn advance_observed(
+        &mut self,
+        tick: u64,
+        out: &mut Vec<u32>,
+        mut moved: impl FnMut(u32, Address),
+    ) {
         if tick <= self.cursor {
             return;
         }
@@ -161,8 +192,8 @@ impl TimingWheel {
                     if deadline <= tick {
                         node.tick = 0;
                         out.push(id);
-                    } else {
-                        self.link(id, deadline);
+                    } else if let Some(address) = self.link(id, deadline) {
+                        moved(id, address);
                     }
                     id = next;
                 }

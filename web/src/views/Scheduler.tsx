@@ -1,9 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Activity, Settings2, Timer, RotateCcw } from "lucide-react";
 import { useGateway } from "@/hooks/gateway";
 import { useI18n } from "@/lib/i18n";
 import { errorMessage } from "@/lib/api";
 import type { SchedulerReport, Edit, Policy, Details } from "@/types/scheduler";
+
+import { location, pathLabel } from "@/components/wheel/model";
+const Wheel3D = lazy(() =>
+  import("@/components/wheel/Wheel3D").then((m) => ({ default: m.Wheel3D })),
+);
 
 const terms: Record<string, [string, string]> = {
   "auto-update": ["自动升级", "Auto-update"],
@@ -21,6 +34,7 @@ const terms: Record<string, [string, string]> = {
   update_skipped: ["已跳过", "Skipped"],
   ledger_failed: ["结果写入失败", "Could not save result"],
   handoff_failed: ["重启交接失败", "Restart handoff failed"],
+  cascade: ["下移", "Cascade"],
   quota: ["额度刷新", "Quota refresh"],
   "session-cleanup": ["空闲会话清理", "Idle session cleanup"],
   added: ["注册", "Added"],
@@ -71,12 +85,22 @@ export function SchedulerView() {
     [locale],
   );
   const t = (zh: string, en: string) => (locale === "zh" ? zh : en);
-  const label = (key: string) => terms[key]?.[locale === "zh" ? 0 : 1] ?? key;
+  const label = useCallback(
+    (key: string) => terms[key]?.[locale === "zh" ? 0 : 1] ?? key,
+    [locale],
+  );
   const [sample, setSample] = useState<Sample | null>(null);
   const [error, setError] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const base = sample?.base ?? 0;
+  const timeOf = useCallback(
+    (ms: number) =>
+      Math.abs(base + ms) <= 8.64e15 ? formatter.format(base + ms) : "—",
+    [formatter, base],
+  );
+  const [three, setThree] = useState(false);
   const [focus, setFocus] = useState("");
   const [clock, setClock] = useState(0);
   const serial = useRef(0);
@@ -157,7 +181,6 @@ export function SchedulerView() {
   const rows = Object.entries(jobs).sort(
     (a, b) => (a[1].due ?? Infinity) - (b[1].due ?? Infinity),
   );
-  const timeOf = (ms: number) => formatter.format(sample.base + ms);
   const countdown = (ms: number) =>
     Math.max(0, Math.ceil((ms - time) / 1000)) + "s";
   const selected = jobs[focus] ?? rows[0]?.[1];
@@ -237,139 +260,192 @@ export function SchedulerView() {
         </p>
       )}
       {!warmup && <p>LIFTGATE_QUOTA_WARMUP=0</p>}
-      <div className="grid gap-4 lg:grid-cols-[minmax(280px,1fr)_minmax(0,2fr)]">
-        <section className={card}>
-          <div className="flex justify-between text-sm">
-            <strong>{t("时间轮", "Timing wheel")}</strong>
-            <span>
-              {slots} × {tick_ms} ms
-            </span>
-          </div>
-          <svg
-            viewBox="-155 -155 310 310"
-            role="img"
-            aria-label={t("时间轮槽位", "Timer slots")}
-            className="mx-auto w-full max-w-[340px]"
+      <div
+        role="group"
+        aria-label={t("时间轮视图", "Wheel view")}
+        className="inline-flex w-fit gap-1 rounded-xl border border-line bg-surface p-1"
+      >
+        {[false, true].map((mode) => (
+          <button
+            key={String(mode)}
+            aria-pressed={mode === three}
+            onClick={() => setThree(mode)}
+            className={
+              "rounded-lg px-4 py-1.5 text-sm " +
+              (mode === three ? "bg-line font-semibold" : "text-fg-3")
+            }
           >
-            <circle
-              r="116"
-              fill="none"
-              stroke="var(--lg-line)"
-              strokeWidth="16"
-            />
-            {Array.from({ length: slots }, (_, n) => {
-              const list = occupied.get(n);
-              const group =
-                list?.find(([id]) => id === focus)?.[1].group ??
-                list?.[0]?.[1].group;
-              return (
-                <g key={n} transform={"rotate(" + (360 * n) / slots + ")"}>
-                  <line
-                    x1="0"
-                    x2="0"
-                    y1="-124"
-                    y2={n % (slots / 8) === 0 ? -104 : -114}
-                    stroke="var(--lg-fg-4)"
-                  />
-                  {group && (
-                    <circle
-                      cy="-116"
-                      r={
-                        selected?.due != null && slot(selected.due) === n
-                          ? 7
-                          : 4
-                      }
-                      fill={slotColor(group)}
-                      stroke="var(--lg-surface)"
-                      strokeWidth="2"
-                    >
-                      <title>{list?.map(([id]) => id).join(", ")}</title>
-                    </circle>
-                  )}
-                </g>
-              );
-            })}
-            {selected?.due != null && (
-              <circle
-                r="91"
-                pathLength="100"
-                transform="rotate(-90)"
-                fill="none"
-                stroke={slotColor(selected.group)}
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeDasharray={
-                  Math.max(
-                    0,
-                    Math.min(
-                      100,
-                      (selected.due - time) /
-                        (Math.max(
-                          1,
-                          (selected.delay_secs ?? selected.policy.period_secs) +
-                            selected.jitter,
-                        ) *
-                          10),
-                    ),
-                  ) + " 100"
-                }
-              />
-            )}
-            <g
-              key={tick_ms + "-" + slots}
-              style={{
-                transform: "rotate(" + (tick * 360) / slots + "deg)",
-                transformOrigin: "0 0",
-                transformBox: "view-box",
-              }}
-              className="motion-safe:transition-transform motion-safe:duration-250 motion-safe:ease-linear"
-            >
-              <path d="M -6 -138 L 6 -138 L 0 -127 Z" fill="currentColor" />
-            </g>
-            <text textAnchor="middle" y="-29" fill="currentColor" fontSize="12">
-              {focus && jobs[focus]
-                ? label(jobs[focus].group)
-                : t("下次触发", "Next expiry")}
-            </text>
-            <text
-              textAnchor="middle"
-              y="10"
-              fill="currentColor"
-              fontSize="32"
-              className="font-semibold tabular-nums"
-            >
-              {selected?.due != null ? countdown(selected.due) : "—"}
-            </text>
-            <text
-              textAnchor="middle"
-              y="39"
-              fill="var(--lg-fg-3)"
-              fontSize="13"
-            >
-              {t("当前槽", "Cursor")} #{Math.floor(tick) % slots}
-            </text>
-          </svg>
-          <div className="text-center text-xs text-fg-3">
-            {t("每圈", "Revolution")} {(slots * tick_ms) / 1000}s ·{" "}
+            {mode ? t("3D 分层", "3D layers") : t("简单轮盘", "Simple dial")}
+          </button>
+        ))}
+      </div>
+      {three &&
+        (wheel.levels === undefined ? (
+          <p>
             {t(
-              "同一槽可容纳不同圈的任务",
-              "A slot may hold several revolutions",
+              "请升级网关以查看真实槽位。",
+              "Update the gateway for physical bucket data.",
             )}
-          </div>
-          <div className="mt-4 flex flex-wrap justify-around gap-2 border-t border-line pt-3 text-sm">
-            <span>
-              {label("running")}{" "}
-              {rows.filter(([, j]) => j.running !== null).length}/{concurrency}
-            </span>
-            <span>
-              {label("queued")} {rows.filter(([, j]) => j.queued).length}
-            </span>
-            <span>
-              {label("paused")}{" "}
-              {rows.filter(([, j]) => !j.policy.enabled).length}
-            </span>
-          </div>
-        </section>
+          </p>
+        ) : (
+          <Suspense fallback={<p>{t("正在加载视图…", "Loading view…")}</p>}>
+            <Wheel3D
+              key={wheel.geometry_seq ?? 0}
+              wheel={wheel}
+              focus={focus}
+              setFocus={setFocus}
+              name={label}
+              timeOf={timeOf}
+            />
+          </Suspense>
+        ))}
+      <div
+        className={
+          three
+            ? "grid gap-4"
+            : "grid gap-4 lg:grid-cols-[minmax(280px,1fr)_minmax(0,2fr)]"
+        }
+      >
+        {!three && (
+          <section className={card}>
+            <div className="flex justify-between text-sm">
+              <strong>{t("时间轮", "Timing wheel")}</strong>
+              <span>
+                {slots} × {tick_ms} ms
+              </span>
+            </div>
+            <svg
+              viewBox="-155 -155 310 310"
+              role="img"
+              aria-label={t("时间轮槽位", "Timer slots")}
+              className="mx-auto w-full max-w-[340px]"
+            >
+              <circle
+                r="116"
+                fill="none"
+                stroke="var(--lg-line)"
+                strokeWidth="16"
+              />
+              {Array.from({ length: slots }, (_, n) => {
+                const list = occupied.get(n);
+                const group =
+                  list?.find(([id]) => id === focus)?.[1].group ??
+                  list?.[0]?.[1].group;
+                return (
+                  <g key={n} transform={"rotate(" + (360 * n) / slots + ")"}>
+                    <line
+                      x1="0"
+                      x2="0"
+                      y1="-124"
+                      y2={n % (slots / 8) === 0 ? -104 : -114}
+                      stroke="var(--lg-fg-4)"
+                    />
+                    {group && (
+                      <circle
+                        cy="-116"
+                        r={
+                          selected?.due != null && slot(selected.due) === n
+                            ? 7
+                            : 4
+                        }
+                        fill={slotColor(group)}
+                        stroke="var(--lg-surface)"
+                        strokeWidth="2"
+                      >
+                        <title>{list?.map(([id]) => id).join(", ")}</title>
+                      </circle>
+                    )}
+                  </g>
+                );
+              })}
+              {selected?.due != null && (
+                <circle
+                  r="91"
+                  pathLength="100"
+                  transform="rotate(-90)"
+                  fill="none"
+                  stroke={slotColor(selected.group)}
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeDasharray={
+                    Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        (selected.due - time) /
+                          (Math.max(
+                            1,
+                            (selected.delay_secs ??
+                              selected.policy.period_secs) + selected.jitter,
+                          ) *
+                            10),
+                      ),
+                    ) + " 100"
+                  }
+                />
+              )}
+              <g
+                key={tick_ms + "-" + slots}
+                style={{
+                  transform: "rotate(" + (tick * 360) / slots + "deg)",
+                  transformOrigin: "0 0",
+                  transformBox: "view-box",
+                }}
+                className="motion-safe:transition-transform motion-safe:duration-250 motion-safe:ease-linear"
+              >
+                <path d="M -6 -138 L 6 -138 L 0 -127 Z" fill="currentColor" />
+              </g>
+              <text
+                textAnchor="middle"
+                y="-29"
+                fill="currentColor"
+                fontSize="12"
+              >
+                {focus && jobs[focus]
+                  ? label(jobs[focus].group)
+                  : t("下次触发", "Next expiry")}
+              </text>
+              <text
+                textAnchor="middle"
+                y="10"
+                fill="currentColor"
+                fontSize="32"
+                className="font-semibold tabular-nums"
+              >
+                {selected?.due != null ? countdown(selected.due) : "—"}
+              </text>
+              <text
+                textAnchor="middle"
+                y="39"
+                fill="var(--lg-fg-3)"
+                fontSize="13"
+              >
+                {t("当前槽", "Cursor")} #{Math.floor(tick) % slots}
+              </text>
+            </svg>
+            <div className="text-center text-xs text-fg-3">
+              {t("每圈", "Revolution")} {(slots * tick_ms) / 1000}s ·{" "}
+              {t(
+                "同一槽可容纳不同圈的任务",
+                "A slot may hold several revolutions",
+              )}
+            </div>
+            <div className="mt-4 flex flex-wrap justify-around gap-2 border-t border-line pt-3 text-sm">
+              <span>
+                {label("running")}{" "}
+                {rows.filter(([, j]) => j.running !== null).length}/
+                {concurrency}
+              </span>
+              <span>
+                {label("queued")} {rows.filter(([, j]) => j.queued).length}
+              </span>
+              <span>
+                {label("paused")}{" "}
+                {rows.filter(([, j]) => !j.policy.enabled).length}
+              </span>
+            </div>
+          </section>
+        )}
         <section className={card}>
           <h2 className="font-semibold">
             {t("任务", "Tasks")} · {rows.length}
@@ -428,7 +504,10 @@ export function SchedulerView() {
                   <div className="mt-1 text-sm tabular-nums">
                     {j.due !== null && (
                       <>
-                        #{slot(j.due)} · {timeOf(j.due)} · {countdown(j.due)} (+
+                        {three && j.bucket
+                          ? location(j.bucket)
+                          : "#" + slot(j.due)}{" "}
+                        · {timeOf(j.due)} · {countdown(j.due)} (+
                         {j.jitter}s)
                       </>
                     )}
@@ -547,6 +626,11 @@ export function SchedulerView() {
                 <span className={bad(e.kind) ? "text-err-fg" : ""}>
                   {label(e.kind)}
                 </span>
+                {(e.from || e.to) && (
+                  <span className="font-mono text-xs text-fg-3">
+                    {pathLabel(e)}
+                  </span>
+                )}
                 {details(e.details)}
                 {(e.kind === "scheduled" || e.kind === "retry") &&
                   e.due !== null && (

@@ -9,6 +9,7 @@ export type Edit =
   | { type: "task" | "group"; id: string; policy: Policy }
   | { type: "reset"; id: string };
 export type Details = { reason: string | null; targets: [string, string][] };
+export type Address = [level: number, bucket: number];
 export interface SchedulerReport {
   demo?: boolean;
   now: number;
@@ -16,6 +17,8 @@ export interface SchedulerReport {
   warmup: boolean;
   wheel: {
     cursor: number;
+    levels?: number;
+    geometry_seq?: number;
     config: Geometry & {
       defaults: Record<string, Policy>;
       overrides: Record<string, Policy>;
@@ -27,6 +30,7 @@ export interface SchedulerReport {
         policy: Policy;
         due: number | null;
         jitter: number;
+        bucket?: Address | null;
         queued: boolean;
         retry?: boolean;
         delay_secs?: number;
@@ -37,6 +41,8 @@ export interface SchedulerReport {
       }
     >;
     events: {
+      from?: Address;
+      to?: Address;
       seq: number;
       at: number;
       id: string;
