@@ -358,6 +358,14 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             get(handle_get_provider_templates::<B>),
         )
         .route(
+            "/api/telemetry/providers/instances",
+            post(handle_add_driver_instance::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/login",
+            post(handle_native_login::<B>),
+        )
+        .route(
             "/api/telemetry/providers/upsert",
             post(handle_upsert_provider::<B>),
         )
@@ -491,5 +499,8 @@ use inspection::*;
 mod dashboard;
 use dashboard::*;
 
+mod instances;
+pub use instances::DashboardLogin;
+use instances::{handle_add_driver_instance, handle_native_login};
 mod providers;
 use providers::*;

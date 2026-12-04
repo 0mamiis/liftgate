@@ -184,6 +184,8 @@ working directory.
 | `crates/liftgate-usage-ledger` | per-model quarter-hour token usage ledger (`usage-ledger.json`) and historical USD price book (`model-pricing.json`) |
 | `crates/liftgate-context-capture` | bounded full-context and failed-turn payload store (`context-captures/`) |
 | `crates/liftgate-media-retention` | outbound multimodal retention pass keeping the 10 most recent media parts without mutating stored/hashed history |
+| `crates/liftgate-provider-instances` | Shared instance defaults, managed state paths and official Antigravity argument policy. No registry, terminal, HTTP or async dependencies. |
+| `crates/liftgate-agy-instances` | Revisioned, cancel-safe lifecycle pool for AGY backends. |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |

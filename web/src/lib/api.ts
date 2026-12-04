@@ -118,6 +118,8 @@ export interface GatewayClient {
   setVisionOffload(enabled: boolean): Promise<void>;
   setMcpToolBridge(enabled: boolean): Promise<void>;
   /** Makes `providerId` the default for new sessions; running sessions keep their provider. */
+  addDriverInstance(driver: string): Promise<{ provider_id: string }>;
+  openInstanceLogin(providerId: string): Promise<{ opened: boolean }>;
   setActiveProvider(providerId: string): Promise<{ ok: boolean; active_provider: string }>;
   /** Applies a preset (`mode`) or a complete policy. */
   setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult>;
@@ -382,6 +384,13 @@ export class HttpGatewayClient implements GatewayClient {
 
   setModelPrice(key: string, price: ModelPrice | null): Promise<PricingResponse> {
     return this.request("/api/telemetry/pricing", { method: "POST", body: { key, price } });
+  }
+
+  addDriverInstance(driver: string): Promise<{ provider_id: string }> {
+    return this.request("/api/telemetry/providers/instances", { method: "POST", body: { driver } });
+  }
+  openInstanceLogin(providerId: string): Promise<{ opened: boolean }> {
+    return this.request("/api/telemetry/providers/login", { method: "POST", headers: { "X-Liftgate-Client": "dashboard" }, body: { provider_id: providerId } });
   }
 
   setActiveProvider(providerId: string): Promise<{ ok: boolean; active_provider: string }> {

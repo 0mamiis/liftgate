@@ -1,3 +1,4 @@
+use liftgate_provider_instances::{build_agy_extra_args, ensure_instance_dir};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use liftgate_executable_path::{canonicalize_clean, resolve_agy_binary};
 use liftgate_server::{
     acp_client::{LiveAcpClient, LiveAcpConfig},
-    agy_instances::{AgyBackendFactory, AgyBackendPool, build_agy_extra_args, ensure_instance_dir},
+    agy_instances::{AgyBackendFactory, AgyBackendPool},
     context_capture::ContextCaptureConfig,
     error::AcpError,
     job::install_panic_cleanup_hook as install_server_panic_hook,
@@ -372,6 +373,8 @@ async fn serve(
     };
 
     let backend: Arc<Option<Arc<LiveAcpClient>>> = Arc::new(live_client.clone());
+    let login_bin = maybe_binary_path.clone();
+    let login_cwd = isolated_session_cwd.clone();
     let factory_binary_fallback = maybe_binary_path;
     let factory_session_cwd = isolated_session_cwd.clone();
     let factory_spill_dir = spill_dir.clone();
@@ -452,6 +455,28 @@ async fn serve(
                 tracing::warn!(%error, "failed to inspect launcher data directories");
             })
             .ok()
+    });
+    let login_paths = state_paths.clone();
+    let router = liftgate_server::routes::DashboardLogin::install(router, move |dir, proxy| {
+        let Some(bin) = login_bin.clone() else {
+            return false;
+        };
+        let mut args = vec![std::ffi::OsString::from("acp"), "--login".into()];
+        if let Some(dir) = dir {
+            if liftgate_provider_instances::ensure_instance_dir(&dir).is_err() {
+                return false;
+            }
+            args.push("--gemini-dir".into());
+            args.push(dir.into_os_string());
+        }
+        let mut spec = crate::agy_manager::prepare_agy_terminal_spec_with_proxy(
+            bin,
+            &args,
+            proxy.as_ref(),
+            true,
+        );
+        spec.cwd = Some(login_cwd.clone());
+        crate::terminal::spawn_in_system_terminal(&login_paths, &spec).is_ok()
     });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks = JoinSet::new();

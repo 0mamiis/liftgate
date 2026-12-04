@@ -123,7 +123,7 @@ pub(super) async fn add_provider(
                 .get(&from_id)
                 .cloned()
                 .ok_or_else(|| unknown_provider(&from_id))?;
-            src.data_dir = None;
+            liftgate_provider_instances::detach_state_dir(&mut src);
             Some(src)
         }
         None => None,
@@ -171,9 +171,7 @@ pub(super) async fn add_provider(
             }
             None => {
                 let driver = driver_for(&id, args.driver.as_deref())?;
-                let mut profile = ProviderProfileConfig::builtin(id.clone(), driver);
-                profile.display_name = driver.default_instance_display_name(&id);
-                profile
+                liftgate_provider_instances::new_instance(id.clone(), driver)
             }
         },
     };
@@ -287,7 +285,7 @@ pub(super) async fn login_provider(
         let settings = state_paths.read_settings()?;
         let data_dir = reg.resolved_data_dir(&profile);
         if let Some(ref dir) = data_dir {
-            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+            liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
                 CliError::StateIo {
                     path: dir.clone(),
                     source,
@@ -301,7 +299,7 @@ pub(super) async fn login_provider(
             .or_else(|| resolve_effective_agy_bin(None, &settings))
             .ok_or(CliError::AgyBinaryNotFound)?;
         let extra_args =
-            liftgate_server::agy_instances::build_agy_extra_args(&profile, data_dir.as_deref());
+            liftgate_provider_instances::build_agy_extra_args(&profile, data_dir.as_deref());
         let mut argv = vec![
             std::ffi::OsString::from("acp"),
             std::ffi::OsString::from("--login"),
@@ -342,7 +340,7 @@ pub(super) async fn login_provider(
         }
         let data_dir = reg.resolved_data_dir(&profile);
         if let Some(ref dir) = data_dir {
-            liftgate_server::agy_instances::ensure_instance_dir(dir).map_err(|source| {
+            liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
                 CliError::StateIo {
                     path: dir.clone(),
                     source,

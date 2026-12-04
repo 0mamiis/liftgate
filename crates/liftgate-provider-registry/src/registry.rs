@@ -165,6 +165,8 @@ pub struct ProviderSnapshot {
 /// Thread-safe provider registry with owner-only credential vault and cross-turn state stores.
 pub struct ProviderRegistry {
     inner: RwLock<RegistryInner>,
+    /// Orders snapshot persistence and reload across writers without blocking read-only routing.
+    file_mutation: Mutex<()>,
     /// Model lists discovered live from HTTP providers' model endpoints (not persisted).
     discovered: RwLock<HashMap<ProviderId, Vec<ProviderModelEntry>>>,
     continuations: Mutex<ResponseContinuationStore>,
@@ -195,6 +197,7 @@ impl ProviderRegistry {
     #[must_use]
     pub fn in_memory(config: ProviderRegistryConfig, default_proxy: Option<ProxyUrl>) -> Self {
         Self {
+            file_mutation: Mutex::default(),
             inner: RwLock::new(RegistryInner {
                 config: config.normalized(),
                 credentials: StoredCredentialsFile::default(),
@@ -241,6 +244,7 @@ impl ProviderRegistry {
         let credentials =
             read_json_strict::<StoredCredentialsFile>(&credentials_path)?.unwrap_or_default();
         Ok(Self {
+            file_mutation: Mutex::default(),
             inner: RwLock::new(RegistryInner {
                 config,
                 credentials,
@@ -276,6 +280,10 @@ impl ProviderRegistry {
     /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
     /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
     pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (prov_path, cred_path) = {
             let guard = self.read_guard();
             let Some(prov_path) = guard.providers_path.clone() else {
@@ -357,6 +365,10 @@ impl ProviderRegistry {
 
     /// Makes `id` the default for requests without an explicit route or session pin.
     pub fn set_active_provider(&self, id: &ProviderId) -> Result<(), ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to_write = {
             let mut guard = self.write_guard();
             let profile = guard.config.get(id).ok_or_else(|| unknown_provider(id))?;
@@ -376,6 +388,10 @@ impl ProviderRegistry {
         &self,
         policy: OptimizationPolicy,
     ) -> Result<(), ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to_write = {
             let mut guard = self.write_guard();
             guard.config.optimization = policy;
@@ -390,6 +406,10 @@ impl ProviderRegistry {
         id: &ProviderId,
         enabled: bool,
     ) -> Result<(), ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to_write = {
             let mut guard = self.write_guard();
             let is_active = &guard.config.active_provider == id;
@@ -408,6 +428,69 @@ impl ProviderRegistry {
         persist(to_write)
     }
 
+    /// Creates a fresh profile without adopting a removed instance's on-disk login.
+    pub fn add_driver_instance(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.read_guard();
+        let root = guard.state_root();
+        let taken: std::collections::HashSet<_> = guard
+            .config
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .chain(guard.credentials.keys.keys().map(String::as_str))
+            .collect();
+        let reserved: std::collections::HashSet<_> = guard
+            .config
+            .providers
+            .iter()
+            .filter_map(|p| guard.resolved_data_dir(p))
+            .collect();
+        let prefix = driver.default_instance_id_prefix();
+        for n in 2..=65_535 {
+            let Ok(id) = ProviderId::try_new(format!("{prefix}-{n}")) else {
+                break;
+            };
+            if taken.contains(id.as_str()) {
+                continue;
+            }
+            if let Some(root) = &root {
+                let path = provider_instance_dir(root, &id);
+                if reserved.contains(&path) {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(ProviderRegistryError::ReadStateFile { path, source });
+                    }
+                }
+            }
+            let mut config = guard.config.clone();
+            config.upsert(liftgate_provider_instances::new_instance(
+                id.clone(),
+                driver,
+            ));
+            persist(
+                guard
+                    .providers_path
+                    .clone()
+                    .map(|path| (path, config.clone())),
+            )?;
+            drop(guard);
+            self.write_guard().config = config;
+            return Ok(id);
+        }
+        Err(ProviderRegistryError::InstanceLimit)
+    }
+
     /// Inserts or replaces `profile`. `secret`: `None` keeps the vault, `Some("")` removes the
     /// stored key, anything else stores it (trimmed) in `credentials.json`.
     pub fn upsert_provider(
@@ -415,6 +498,10 @@ impl ProviderRegistry {
         mut profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<(), ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (prov_write, cred_write) = {
             let mut guard = self.write_guard();
             if let Some(explicit) = profile.explicit_data_dir() {
@@ -443,6 +530,10 @@ impl ProviderRegistry {
     /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
     /// stored secret. Returns `false` when there was nothing to remove.
     pub fn remove_provider(&self, id: &ProviderId) -> Result<bool, ProviderRegistryError> {
+        let _mutation = self
+            .file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (prov_write, cred_write) = {
             let mut guard = self.write_guard();
             let had_cred = guard.credentials.keys.remove(id.as_str()).is_some();
@@ -896,11 +987,7 @@ pub fn resolve_data_dir_against(base: &Path, dir: &Path) -> PathBuf {
     clean_lexical_path(&joined)
 }
 
-/// Returns the isolated per-instance state directory under `state_root` for `id`.
-#[must_use]
-pub fn provider_instance_dir(state_root: &Path, id: &ProviderId) -> PathBuf {
-    state_root.join("providers").join(id.as_str())
-}
+pub use liftgate_provider_instances::provider_instance_dir;
 
 /// Random process-local key for opaque provider revisions and signature scopes.
 static PROCESS_HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
@@ -1199,6 +1286,37 @@ mod tests {
         assert_eq!(reg.resolved_data_dir(&overridden), Some(override_dir));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_driver_instances_skip_retained_state_and_survive_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("lg-instance-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("providers").join("agy-2"))?;
+        let reg = ProviderRegistry::load_from_dir(&root, &ModelId::fallback_primary(), None)?;
+        let driver = ProviderDriverKind::AgyAcp;
+        let mut claimed =
+            liftgate_provider_instances::new_instance(ProviderId::try_new("other")?, driver);
+        claimed.data_dir = Some(root.join("providers/agy-3"));
+        reg.upsert_provider(claimed, None)?;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let reg = &reg;
+                scope.spawn(move || assert!(reg.add_driver_instance(driver).is_ok()));
+            }
+        });
+        let reloaded = ProviderRegistry::load_from_dir(&root, &ModelId::fallback_primary(), None)?;
+        for n in 4..8 {
+            let id = ProviderId::try_new(format!("agy-{n}"))?;
+            assert!(
+                reloaded
+                    .profile(&id)
+                    .is_some_and(|p| p.uses_default_isolated_dir())
+            );
+        }
+        assert_eq!(reloaded.active_provider(), ProviderId::agy());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

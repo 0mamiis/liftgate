@@ -1,6 +1,13 @@
 import type * as React from "react";
 
 const zh = {
+  cliAuth: "登录状态由 CLI 管理",
+  map: "实例流向", drivers: "驱动", gateway: "网关", idle: "空闲",
+  instancesCount: (n: number) => n + " 个实例", liveCount: (n: number) => n + " 个请求",
+  mapHint: "选择驱动可查看它的实例。连线上移动的圆点表示正在处理请求。",
+  login: "打开登录终端", opened: "已请求打开登录终端。完成官方登录后，点击测试验证连接。",
+  loginHelp: "也可在运行网关的机器上执行此命令。", quotaAction: "查看实例额度",
+  noQuota: "此实例当前没有可显示的套餐额度。",
   routingTitle: "路由规则",
   routingSub: "每个请求按以下顺序选择上游 Provider，先命中者生效。",
   routingSteps: [
@@ -193,6 +200,13 @@ const zh = {
 export type ProvidersMessages = typeof zh;
 
 const en: ProvidersMessages = {
+  cliAuth: "CLI-managed login",
+  map: "Instance flow", drivers: "Drivers", gateway: "Gateway", idle: "Idle",
+  instancesCount: n => n + (n === 1 ? " instance" : " instances"), liveCount: n => n + (n === 1 ? " request" : " requests"),
+  mapHint: "Select a driver to explore its instances. Moving dots mark requests in progress.",
+  login: "Open login terminal", opened: "Login terminal requested. Finish signing in there, then test the connection.",
+  loginHelp: "You can also run this command on the gateway host.", quotaAction: "View instance quota",
+  noQuota: "No plan quota is available for this instance.",
   routingTitle: "Routing",
   routingSub: "Each request picks its upstream provider in this order; the first match wins.",
   routingSteps: [

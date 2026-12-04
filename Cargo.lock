@@ -906,6 +906,7 @@ dependencies = [
 name = "liftgate-agy-instances"
 version = "0.3.18"
 dependencies = [
+ "liftgate-provider-instances",
  "liftgate-provider-registry",
  "liftgate-types",
  "thiserror",
@@ -983,6 +984,7 @@ dependencies = [
  "liftgate-executable-path",
  "liftgate-harness",
  "liftgate-launcher-history",
+ "liftgate-provider-instances",
  "liftgate-proxy-env",
  "liftgate-server",
  "liftgate-transfer-progress",
@@ -1106,6 +1108,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-provider-instances"
+version = "0.3.18"
+dependencies = [
+ "liftgate-types",
+]
+
+[[package]]
 name = "liftgate-provider-quota"
 version = "0.3.18"
 dependencies = [
@@ -1123,6 +1132,7 @@ dependencies = [
 name = "liftgate-provider-registry"
 version = "0.3.18"
 dependencies = [
+ "liftgate-provider-instances",
  "liftgate-types",
  "serde",
  "serde_json",
@@ -1166,6 +1176,7 @@ dependencies = [
  "liftgate-launcher-history",
  "liftgate-media-retention",
  "liftgate-provider-http",
+ "liftgate-provider-instances",
  "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",

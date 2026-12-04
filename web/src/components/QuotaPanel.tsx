@@ -791,3 +791,18 @@ export function QuotaPanel({ quota }: { quota: QuotaState }): React.JSX.Element 
     </Card>
   );
 }
+
+/** Explicit lookup for a selected instance. Includes official "unsupported" answers. */
+export function InstanceQuota({ provider }: { provider: ProviderTelemetrySummary }): React.JSX.Element {
+  const { snapshot } = useGateway();
+  const { m } = useI18n();
+  const account = accountOf(provider);
+  const targets = useMemo(() => provider.enabled && !usesApiKey(provider)
+    ? [{id: provider.id, account, revision: provider.launch_revision ?? ""}] : [],
+    [provider.enabled, provider.id, provider.launch_revision, account, provider.auth_source]);
+  const { rows, unsupported } = useProviderQuotas(targets, snapshot?.gateway_version ?? "");
+  const now = useMinuteClock();
+  const row = rows[provider.id];
+  return unsupported || !targets.length || row?.absent ? <p className="lg-hint">{m.providers.noQuota}</p>
+    : <div className="@container"><ProviderRow id={provider.id} row={row?.account === account ? row : undefined} now={now} t={m.usage.quota}/></div>;
+}

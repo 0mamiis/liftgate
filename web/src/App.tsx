@@ -317,7 +317,7 @@ export function App(): React.JSX.Element {
           {view === "launchers" && <LaunchersView />}
           {view === "routing" && <RoutingView />}
           {view === "optimization" && <OptimizationView />}
-          {view === "providers" && <ProvidersView />}
+          {view === "providers" && <ProvidersView selectedId={arg} select={id => navigate("providers", id)} />}
           {view === "diagnostics" && <DiagnosticsView onOpenProviders={() => navigate("providers")} />}
         </main>
       </div>

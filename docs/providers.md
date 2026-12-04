@@ -26,6 +26,14 @@ interactively: add, edit, enable/disable, delete or reset providers, store keys
 the default or the optimization policy. `lg top` shows the default provider and
 optimization mode in its header.
 
+## Add a second Antigravity login
+
+1. Open **Providers**, select **Antigravity ACP** and click **Add instance**. The gateway assigns an ID such as `agy-2` and selects it. The default provider stays unchanged.
+2. On a same-origin loopback dashboard, choose **Open login terminal** and complete Google's sign-in in the official CLI. On a remote or headless gateway, run the displayed `lg provider login agy-2` on the gateway host. Profiles with a custom command, arguments, proxy or state path also use the CLI.
+3. Click **Test** to inspect backend connectivity. The CLI owns the login. The gateway does not inspect tokens or identify the Google account from a connectivity check.
+4. Route a client with `lg cx -P agy-2`, or select **Make default** for new unpinned requests. Reopen the inspector directly at `#/providers/agy-2`. A moving connection indicates a request currently attributed to that instance.
+5. **View instance quota** queries just the selected instance. The official AGY print-mode quota command currently has no isolated profile selector. An isolated AGY instance therefore reports unsupported. Its inspector never substitutes the default account's quota.
+
 ## Built-in providers
 
 | Id | Kind | Talks to | Credentials |

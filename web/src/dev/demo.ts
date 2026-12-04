@@ -814,6 +814,7 @@ function buildTasks(): TaskSnapshot[] {
       const cachedRead = miss ? (turn === 1 ? 0 : between(2000, 9000)) : Math.round(prompt * (0.9 + rand() * 0.08));
       const pending = calls.some((c) => c.status === "pending");
       const task: TaskSnapshot = {
+        provider_id: "agy",
         task_id: taskId,
         protocol: session.harness === "claude-code" ? "anthropic_messages" : "openai_responses",
         stream: true,
@@ -2310,6 +2311,17 @@ export function createDemoClient(): GatewayClient {
         })),
       });
     },
+    addDriverInstance(driver) {
+      const source = DEMO_PROVIDERS.find(p => p.driver === driver);
+      if (!source) return Promise.reject(new Error("Unknown driver"));
+      let n = 2;
+      while (DEMO_PROVIDERS.some(p => p.id === source.id + "-" + n)) n++;
+      const id = source.id + "-" + n;
+      DEMO_PROVIDERS.push({ ...source, id, display_name: id, active: false, is_builtin: false, builtin: false,
+        isolated_state: ["agy_acp", "codex_app_server"].includes(driver), enabled: true });
+      return wait({ provider_id: id });
+    },
+    openInstanceLogin() { return Promise.reject(new Error("Demo mode")); },
     upsertProvider(profile) {
       const existing = DEMO_PROVIDERS.findIndex((x) => x.id === profile.id);
       const next: ProviderTelemetrySummary = {
