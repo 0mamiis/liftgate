@@ -248,7 +248,8 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 
 The ownership model comes from [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h)
 and its [bucket rotation](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.cc).
-`ReferenceWheel<T>` accepts an arbitrary `Arc<T>`. Each placement holds
+`ReferenceWheel<T>` accepts an arbitrary `Arc<T>` via `insert(delay, &entry)` for both
+initial placement and renewal. Each placement holds
 one reference. Multiple placements can extend the lifetime of the same
 object. The last release runs its ordinary destructor.
 
@@ -259,7 +260,9 @@ Each ring is visited at most once per jump. The default dial shows the
 absolute tick modulo the first ring size.
 
 `TimingWheel::after(delay, closure)` wraps a one-shot action and returns
-a weak handle. Holding an upgraded reference past expiry defers execution.
+a weak handle. `renew(delay, &handle)` clones the same reference into
+another bucket, preserving existing placements. `cancel(&handle)` releases
+the closure immediately. Its inert placements drain at their original ticks. Holding an upgraded reference past expiry defers execution.
 The callback runs on the last releasing thread. Cancellation and shutdown
 disarm pending actions. Raw reference wheels simply release their objects.
 To re-enter shared state, collect expired references under the lock and
@@ -267,7 +270,12 @@ drop them after unlocking.
 
 `Scheduler` supplies a recurring callback that weakly references its owner.
 On release it queues one occurrence, coalesces missed periods and schedules
-a fresh timer with jitter. Each weak handle tracks only one occurrence.
+a new placement of the same task with jitter. The job holds a stable
+`Arc<Recurring>`. `ReferenceWheel::renew_at` clones it into a bucket.
+The per-placement destructor receives this reference at expiry and runs
+outside the agenda lock. The task itself survives the transition.
+`watch_task` observes the same allocation across renewals. Only an explicit
+`watch` promotes a single placement to a separately shared lease.
 A geometry change transfers existing references and rounds deadlines to
 the new tick. A policy or revision change invalidates superseded callbacks.
 Group names, bounded history, admission and retries belong to the scheduler.

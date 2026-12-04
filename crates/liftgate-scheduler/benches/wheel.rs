@@ -222,12 +222,31 @@ fn reused(n: usize, retry: bool) {
     measure(label, n, || {
         let calls = stats().0;
         sweep(6 * hop);
-        if cfg!(feature = "bench-alloc") {
-            assert_eq!(stats().0 - calls, n * if retry { 4 } else { 2 });
-        }
+        assert_eq!(stats().0, calls);
     });
 }
 
+fn shared(n: usize) {
+    use liftgate_timing_wheel::ReferenceWheel;
+    use std::sync::Arc;
+    let mut wheel = ReferenceWheel::new(64, 0).unwrap();
+    let entry = Arc::new(());
+    let mut released = Vec::with_capacity(n);
+    let mut sweep = |tick| {
+        for _ in 0..n {
+            assert!(wheel.insert(1, &entry));
+        }
+        wheel.collect_elapsed(tick, &mut released, |_, _| {});
+        assert_eq!(released.len(), n);
+        released.clear();
+    };
+    sweep(1);
+    measure("clone_reinsert_release", n, || {
+        let calls = stats().0;
+        sweep(2);
+        assert_eq!(stats().0, calls);
+    });
+}
 fn callbacks(n: usize) {
     println!("callbacks={n}");
     let mut w = liftgate_timing_wheel::TimingWheel::new(64, 0).unwrap();
@@ -245,6 +264,7 @@ fn main() {
     for _ in 0..if cfg!(feature = "bench-alloc") { 1 } else { 7 } {
         indexed(65536);
         callbacks(8192);
+        shared(8192);
         for n in [8, 1024, 8192] {
             suite(n);
             reused(n, false);

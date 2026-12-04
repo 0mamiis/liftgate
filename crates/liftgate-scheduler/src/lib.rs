@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     num::NonZeroU64,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +94,11 @@ pub struct Spec {
 #[derive(Serialize)]
 pub struct Job {
     #[serde(skip)]
-    ticket: Option<Ticket>,
+    ticket: Option<Ticket<Recurring>>,
+    #[serde(skip)]
+    callback: Arc<Recurring>,
+    #[serde(skip)]
+    observed: Option<Weak<Occurrence>>,
     #[serde(skip)]
     occurrence: u64,
     #[serde(skip)]
@@ -137,9 +141,61 @@ struct Event {
     due: Option<NonZeroU64>,
     jitter: u32,
 }
-use liftgate_timing_wheel::{Address, Ticket, Timer, TimingWheel};
+use liftgate_timing_wheel::{Address, ReferenceWheel, Ticket};
 
-fn levels<S: serde::Serializer>(wheel: &TimingWheel<Arc<str>>, s: S) -> Result<S::Ok, S::Error> {
+/// One stable callback per registration. Each placement clones its Arc.
+struct Recurring {
+    name: Arc<str>,
+    owner: Weak<Mutex<Agenda>>,
+}
+
+/// A placement owns its release action from insertion onward. Only a
+/// deadline transfers the bucket's reference here. Removal leaves it empty.
+#[derive(Default)]
+struct Occurrence {
+    token: u64,
+    due: OnceLock<Arc<Recurring>>,
+}
+impl Drop for Occurrence {
+    fn drop(&mut self) {
+        if let Some(callback) = self.due.take()
+            && let Some(owner) = callback.owner.upgrade()
+        {
+            owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_period(&callback.name, self.token);
+        }
+    }
+}
+/// No separate allocation unless someone requests a per-occurrence lease.
+enum Placement {
+    Inline(Occurrence),
+    Shared(Arc<Occurrence>),
+}
+impl Placement {
+    fn observe(&mut self) -> Weak<Occurrence> {
+        match self {
+            Self::Shared(p) => Arc::downgrade(p),
+            Self::Inline(p) => {
+                let shared = Arc::new(std::mem::take(p));
+                let weak = Arc::downgrade(&shared);
+                *self = Self::Shared(shared);
+                weak
+            }
+        }
+    }
+    fn expire(&self, callback: Arc<Recurring>) {
+        let occurrence = match self {
+            Self::Inline(p) => p,
+            Self::Shared(p) => p.as_ref(),
+        };
+        let _ = occurrence.due.set(callback);
+    }
+}
+type Clock = ReferenceWheel<Recurring, Placement>;
+
+fn levels<S: serde::Serializer>(wheel: &Clock, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_u8(wheel.levels())
 }
 
@@ -198,7 +254,7 @@ struct Agenda {
     seq: u64,
     geometry_seq: u64,
     #[serde(rename = "levels", serialize_with = "levels")]
-    timers: TimingWheel<Arc<str>>,
+    timers: Clock,
     #[serde(skip)]
     queue: VecDeque<u32>,
     #[serde(skip)]
@@ -215,7 +271,7 @@ enum Delay {
 pub struct Scheduler {
     config: Arc<Config>,
     agenda: Arc<Mutex<Agenda>>,
-    elapsed: Vec<Arc<Timer>>,
+    elapsed: Vec<Placement>,
 }
 /// Compatibility name for the dashboard scheduler.
 pub type Wheel = Scheduler;
@@ -229,7 +285,7 @@ impl Scheduler {
         if !config.valid() {
             return None;
         }
-        let timers = TimingWheel::new(config.slots, 0)?;
+        let timers = Clock::new(config.slots, 0)?;
         let config = Arc::new(config);
         let agenda = Arc::new_cyclic(|owner| {
             Mutex::new(Agenda {
@@ -256,12 +312,25 @@ impl Scheduler {
     fn state(&self) -> std::sync::MutexGuard<'_, Agenda> {
         self.agenda.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Observe one occurrence. An upgraded strong reference defers its
-    /// delivery and renewal until released. It never pins the scheduler.
-    pub fn watch(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
+    /// Observe the registered callback across renewals. No allocation.
+    pub fn watch_task(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
         let state = self.state();
         let id = *state.jobs.names.get(name)?;
-        Some(state.jobs.rows.get(id as usize)?.ticket.as_ref()?.watch())
+        Some(Arc::downgrade(&state.jobs.rows.get(id as usize)?.callback))
+    }
+    /// Observe a single occurrence. The first observer allocates its shared
+    /// lease. Holding it past expiry defers both delivery and renewal.
+    pub fn watch(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
+        let mut state = self.state();
+        let Agenda { jobs, timers, .. } = &mut *state;
+        let id = *jobs.names.get(name)?;
+        let job = jobs.rows.get_mut(id as usize)?;
+        if let Some(weak) = &job.observed {
+            return Some(weak.clone());
+        }
+        let weak = timers.tag_mut(job.ticket.as_ref()?)?.observe();
+        job.observed = Some(weak.clone());
+        Some(weak)
     }
     pub fn config(&self) -> &Config {
         &self.config
@@ -377,17 +446,11 @@ impl Agenda {
             return;
         };
         let occurrence = self.seq + 1;
-        let name = job.name.clone();
-        let tag = name.clone();
-        let owner = self.owner.clone();
-        // Each occurrence owns a genuine FnOnce, installed at registration.
-        let timer = Timer::new(move || {
-            if let Some(state) = owner.upgrade() {
-                let mut agenda = state.lock().unwrap_or_else(|e| e.into_inner());
-                agenda.on_period(&name, occurrence);
-            }
+        let placement = Placement::Inline(Occurrence {
+            token: occurrence,
+            due: OnceLock::new(),
         });
-        let Some((ticket, bucket)) = self.timers.schedule_at(tick, tag, timer) else {
+        let Some((ticket, bucket)) = self.timers.renew_at(tick, placement, &job.callback) else {
             return;
         };
         if let Some(j) = self.jobs.rows.get_mut(id as usize) {
@@ -403,13 +466,9 @@ impl Agenda {
         if let Some(j) = self.jobs.rows.get_mut(id as usize) {
             j.occurrence = 0;
             j.released_from = None;
+            j.observed = None;
             if let Some(ticket) = j.ticket.take() {
-                // A lease could still be held after expiry. Disarm even then.
-                if !self.timers.cancel(&ticket)
-                    && let Some(t) = ticket.watch().upgrade()
-                {
-                    t.cancel();
-                }
+                self.timers.remove(&ticket);
             }
         }
     }
@@ -478,7 +537,7 @@ impl Agenda {
         let mut previous = None;
         if resize {
             self.cursor = now / config.tick_ms;
-            let Some(timers) = TimingWheel::new(config.slots, self.cursor) else {
+            let Some(timers) = Clock::new(config.slots, self.cursor) else {
                 return;
             };
 
@@ -511,11 +570,10 @@ impl Agenda {
                 self.renew(id, now, first.map(Delay::Initial));
             } else if let Some(old) = previous.as_mut()
                 && let Some(d) = j.deadline
-                && let Some(timer) = j.ticket.as_ref().and_then(|t| old.detach(t))
+                && let Some((placement, timer)) = j.ticket.as_ref().and_then(|t| old.remove(t))
             {
                 let tick = d.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-                if let Some((ticket, bucket)) = self.timers.schedule_at(tick, j.name.clone(), timer)
-                {
+                if let Some((ticket, bucket)) = self.timers.schedule_at(tick, placement, timer) {
                     j.ticket = Some(ticket);
                     j.bucket = Some(bucket);
                     j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
@@ -535,7 +593,7 @@ impl Agenda {
         if names.is_empty() {
             rows.clear();
             self.queue.clear();
-            if let Some(empty) = TimingWheel::new(self.config.slots, self.cursor) {
+            if let Some(empty) = Clock::new(self.config.slots, self.cursor) {
                 self.timers = empty;
             }
             return;
@@ -598,6 +656,11 @@ impl Agenda {
             self.jobs.names.insert(Arc::clone(&name), id);
             self.jobs.rows.push(Job {
                 ticket: None,
+                callback: Arc::new(Recurring {
+                    name: name.clone(),
+                    owner: self.owner.clone(),
+                }),
+                observed: None,
                 occurrence: 0,
                 name,
                 revision: spec.revision.into(),
@@ -633,11 +696,12 @@ impl Agenda {
         }
     }
 
-    fn tick(&mut self, now: u64, elapsed: &mut Vec<Arc<Timer>>) {
+    fn tick(&mut self, now: u64, elapsed: &mut Vec<Placement>) {
         self.now = self.now.max(now);
-        self.timers
-            .collect_elapsed(now / self.config.tick_ms, elapsed, |tag, address| {
-                let Some(&id) = self.jobs.names.get(tag) else {
+        self.timers.advance_with(
+            now / self.config.tick_ms,
+            |_, callback, address| {
+                let Some(&id) = self.jobs.names.get(&callback.name) else {
                     return;
                 };
                 if let Some(j) = self.jobs.rows.get_mut(id as usize) {
@@ -658,7 +722,12 @@ impl Agenda {
                         Some(address),
                     );
                 }
-            });
+            },
+            |placement, callback| {
+                placement.expire(callback);
+                elapsed.push(placement);
+            },
+        );
         self.cursor = self.timers.cursor();
     }
     fn dispatch(&mut self, now: u64, runs: &mut Vec<Run>) {
@@ -753,6 +822,7 @@ mod tests {
     #[test]
     fn lease_survives_resize_and_renews_only_on_last_release() {
         let mut w = wheel();
+        let task = w.watch_task("a").unwrap();
         let first = w.watch("a").unwrap();
         let lease = first.upgrade().unwrap();
         let mut c = w.config().clone();
@@ -763,6 +833,7 @@ mod tests {
         assert!(w.state().jobs.rows[0].bucket.is_none());
         std::thread::spawn(move || drop(lease)).join().unwrap();
         assert!(first.upgrade().is_none());
+        assert!(task.ptr_eq(&w.watch_task("a").unwrap()));
         assert!(w.watch("a").unwrap().upgrade().is_some());
         assert!(w.state().jobs.rows[0].queued);
     }
