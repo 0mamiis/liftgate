@@ -2,16 +2,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
+use liftgate_executable_path::{canonicalize_clean, resolve_agy_binary};
 use liftgate_server::{
     acp_client::{LiveAcpClient, LiveAcpConfig},
     agy_instances::{AgyBackendFactory, AgyBackendPool, build_agy_extra_args, ensure_instance_dir},
     context_capture::ContextCaptureConfig,
     error::AcpError,
     job::install_panic_cleanup_hook as install_server_panic_hook,
-    platform::{
-        canonicalize_clean, prepare_isolated_session_cwd, resolve_agy_binary,
-        wait_for_shutdown_signal,
-    },
+    platform::{prepare_isolated_session_cwd, wait_for_shutdown_signal},
     provider_runtime::ProviderRuntimeRegistry,
     routes::{
         AdminShutdownHandle, AppState, EmbeddedUiAsset, build_router_with_launchers, serve_router,

@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use clap::CommandFactory as _;
-use liftgate_server::platform::{canonicalize_clean, split_expanded_path_var};
+use liftgate_executable_path::{canonicalize_clean, split_expanded_path_var};
 use liftgate_types::config::{
     AcpModeId, GatewayEndpoint, GatewayLimits, GatewayTargetMode, ModelId, ProxyUrl,
     is_endpoint_local_keyword,
@@ -21,7 +20,7 @@ use crate::agy_manager::{
     AgyAuthStatus, probe_agy_auth, probe_agy_version, quick_local_agy_summary,
 };
 use crate::cli::{
-    AliasArgs, Cli, DoctorArgs, ModelsArgs, RemoteArgs, RestartArgs, ServeArgs, StatusArgs, UiArgs,
+    AliasArgs, DoctorArgs, ModelsArgs, RemoteArgs, RestartArgs, ServeArgs, StatusArgs, UiArgs,
     normalize_optional_api_key,
 };
 use crate::client::{DiscoveredModel, GatewayClient, percent_encode_query_component};
@@ -613,6 +612,7 @@ mod doctor;
 pub use doctor::*;
 
 mod aliases;
+pub use crate::cli::render_completions;
 pub use aliases::*;
 
 mod platform;

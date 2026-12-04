@@ -799,3 +799,44 @@ fn multi_instance_provider_and_agy_login_flags_parse() {
         })) if l.provider.as_deref() == Some("agy-2")
     ));
 }
+
+#[test]
+fn context_capture_flags_before_launcher_preserve_child_arguments() {
+    let cli = parse_strs(&[
+        "lg",
+        "--capture-full-context",
+        "true",
+        "--max-context-captures",
+        "12",
+        "--max-context-capture-mib",
+        "8",
+        "cx",
+        "-p",
+        "dev",
+        "exec",
+        "hello",
+    ]);
+    assert!(
+        matches!(cli.command, Some(Commands::Codex(c)) if c.passthrough_args == ["-p", "dev", "exec", "hello"])
+    );
+}
+
+#[test]
+fn completions_report_output_errors() {
+    use std::io::{self, Write};
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    assert_eq!(
+        write_completions(Shell::Fish, "lg", &mut Closed)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}

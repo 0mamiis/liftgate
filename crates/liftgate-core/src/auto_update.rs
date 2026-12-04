@@ -15,10 +15,10 @@ use liftgate_auto_update::{
     TargetSelectionError, build_target_telemetry_rows, persist_target_result_file,
     probe_all_targets_concurrently, run_harness_target_pass, run_idle_fleet_scheduler,
 };
+use liftgate_executable_path::canonicalize_clean;
 use liftgate_server::{
     acp_client::LiveAcpClient,
     job::{ProcessGroupGuard, configure_command_group},
-    platform::canonicalize_clean,
     session_pool::SessionPool,
     telemetry::TelemetryHub,
 };

@@ -8,7 +8,7 @@ pub use liftgate_auto_update::{
     AutoUpdateLedger, FleetSwitchSnapshot, HarnessAutoUpdateSettings, TargetAutoUpdateRecord,
 };
 use liftgate_auto_update::{LedgerError, read_ledger_file, write_ledger_file_atomic};
-use liftgate_server::platform::{canonicalize_clean, is_executable_file, resolve_agy_binary};
+use liftgate_executable_path::{canonicalize_clean, is_executable_file, resolve_agy_binary};
 use liftgate_types::config::{
     AutoUpdateIntervalMins, AutoUpdateTarget, CacheHitThresholdBps, ContextCaptureDiskMib,
     ContextCaptureRecordLimit, DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_BODY_BYTES,
