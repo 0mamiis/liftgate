@@ -165,6 +165,7 @@ struct MockBackend {
     settings_path: PathBuf,
     ledger_path: PathBuf,
     busy: AtomicBool,
+    interrupt: AtomicBool,
     lg_checks: AtomicUsize,
     agy_checks: AtomicUsize,
     handoffs: AtomicUsize,
@@ -241,6 +242,9 @@ impl FleetUpdateBackend for MockBackend {
 
     async fn run_idle_agy_pass(&self, _opts: &FleetAutoUpdateOptions) -> SingleTargetRunResult {
         self.agy_checks.fetch_add(1, Ordering::SeqCst);
+        if self.interrupt.swap(false, Ordering::SeqCst) {
+            self.busy.store(true, Ordering::SeqCst);
+        }
         SingleTargetRunResult {
             target: AutoUpdateTarget::Agy,
             status: AutoUpdateLastOutcome::UpToDate,
@@ -269,6 +273,7 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
         settings_path: tmp.path().join("settings.json"),
         ledger_path: tmp.path().join("auto-update-state.json"),
         busy: AtomicBool::new(true),
+        interrupt: AtomicBool::new(true),
         lg_checks: AtomicUsize::new(0),
         agy_checks: AtomicUsize::new(0),
         handoffs: AtomicUsize::new(0),
@@ -284,28 +289,51 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
     };
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    let sched = run_idle_fleet_scheduler(
-        &backend,
-        AutoUpdateCliOverrides::default(),
-        stop_tx,
-        stop_rx,
-        opts,
-    );
-    tokio::pin!(sched);
-
-    // Advance past initial_delay while session is active: zero checks may run!
-    let _ = tokio::time::timeout(Duration::from_secs(12), &mut sched).await;
+    let mut fleet = Fleet::default();
+    let busy = fleet
+        .sweep(
+            &backend,
+            AutoUpdateCliOverrides::default(),
+            stop_tx.clone(),
+            stop_rx.clone(),
+            opts.clone(),
+        )
+        .await;
+    assert_eq!(busy.status, "deferred_busy");
+    assert!(busy.reason.is_some());
+    assert!(!fleet.initialized);
     assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.handoffs.load(Ordering::SeqCst), 0);
 
-    // Clear active session and advance past defer_retry: agy checks, then lg updates & hands off.
+    // A new session after AGY prevents the LG upgrade and handoff.
     backend.busy.store(false, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(20), &mut sched)
-        .await
-        .expect("scheduler exits cleanly after self-upgrade handoff");
-
-    assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 1);
+    let partial = fleet
+        .sweep(
+            &backend,
+            AutoUpdateCliOverrides::default(),
+            stop_tx.clone(),
+            stop_rx.clone(),
+            opts.clone(),
+        )
+        .await;
+    assert_eq!(partial.status, "deferred_busy");
+    assert_eq!(partial.targets, vec![("agy", "up_to_date")]);
+    assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.handoffs.load(Ordering::SeqCst), 0);
+    backend.busy.store(false, Ordering::SeqCst);
+    let result = fleet
+        .sweep(
+            &backend,
+            AutoUpdateCliOverrides::default(),
+            stop_tx,
+            stop_rx,
+            opts,
+        )
+        .await;
+    assert_eq!(result.status, "updated");
+    assert_eq!(result.targets.len(), 2);
+    assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 2);
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 1);
     assert_eq!(backend.handoffs.load(Ordering::SeqCst), 1);
 

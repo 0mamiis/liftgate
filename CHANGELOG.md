@@ -8,7 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - The gateway refreshes eligible CLI plan quotas in memory at startup and then every five minutes plus a random 0–30 seconds, even with no dashboard open. Visible quota panels read the shared cache every 30 seconds. Set `LIFTGATE_QUOTA_WARMUP=0` to disable background probes.
 
-- The new Scheduler dashboard shows the live timing wheel, jobs and recent events. Wheel settings, group defaults and individual overrides persist across restarts. Idle session cleanup shares the wheel.
+- The new Scheduler dashboard shows the live timing wheel, jobs and recent events. Wheel settings, group defaults and individual overrides persist across restarts. Idle session cleanup and automatic upgrades share the wheel. Upgrade events show individual target results and reasons for deferral. Upgrades still require zero active sessions.
 
 ### Fixed
 

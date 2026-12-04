@@ -192,7 +192,7 @@ working directory.
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
-| `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
+| `crates/liftgate-auto-update` | zero-session-gated update sweeps, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
 | `crates/liftgate-config-defaults` | gateway defaults and bounds shared by CLI flags and configuration validation |
@@ -259,6 +259,15 @@ an old run's result.
 The server reconciles eligible profiles every five seconds and rechecks the
 launch revision before dispatch. A single gateway-owned worker set serves
 all listeners. The quota cache owns the underlying CLI probe and deduplicates
-concurrent dashboard and scheduler requests. The scheduler stores only task
-IDs and outcome codes in its event history. Settings edits are serialized and
+concurrent dashboard and scheduler requests. The scheduler stores task IDs, outcome codes and bounded idle-gate reasons
+in its event history. Settings edits are serialized and
 atomically persisted before the new policy becomes visible.
+
+The live gateway supplies an upgrade callback to the server. The updater
+owns target switches, idle checks, supervised update commands, ledger writes
+and restart handoff. It has no periodic loop. Local settings changes are
+reconciled alongside provider changes. The wheel inherits the fleet interval
+(including environment overrides) unless the task has an explicit policy.
+Busy completions replace the next timer with a jittered retry only if the
+task policy has not changed during execution. Older scheduler files acquire
+the new group without losing their settings.

@@ -8,6 +8,7 @@ export type Edit =
   | ({ type: "wheel" } & Geometry)
   | { type: "task" | "group"; id: string; policy: Policy }
   | { type: "reset"; id: string };
+export type Details = { reason: string | null; targets: [string, string][] };
 export interface SchedulerReport {
   demo?: boolean;
   now: number;
@@ -27,9 +28,12 @@ export interface SchedulerReport {
         due: number | null;
         jitter: number;
         queued: boolean;
+        retry?: boolean;
+        delay_secs?: number;
         running: number | null;
         last: string | null;
         completed: number;
+        details?: Details | null;
       }
     >;
     events: {
@@ -37,6 +41,7 @@ export interface SchedulerReport {
       at: number;
       id: string;
       kind: string;
+      details?: Details | null;
       due: number | null;
       jitter: number;
     }[];

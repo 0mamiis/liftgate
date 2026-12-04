@@ -3,9 +3,24 @@ import { Activity, Settings2, Timer, RotateCcw } from "lucide-react";
 import { useGateway } from "@/hooks/gateway";
 import { useI18n } from "@/lib/i18n";
 import { errorMessage } from "@/lib/api";
-import type { SchedulerReport, Edit, Policy } from "@/types/scheduler";
+import type { SchedulerReport, Edit, Policy, Details } from "@/types/scheduler";
 
 const terms: Record<string, [string, string]> = {
+  "auto-update": ["自动升级", "Auto-update"],
+  retry: ["重试入轮", "Retry scheduled"],
+  disabled: ["跳过 · 未启用任何升级目标", "Skipped · no enabled targets"],
+  deferred_busy: ["暂缓 · 未满足空闲条件", "Deferred · idle gate closed"],
+  updated: ["已升级", "Updated"],
+  up_to_date: ["已是最新版", "Up to date"],
+  available: ["发现新版本", "Update available"],
+  installer_required: [
+    "跳过 · 需用安装程序升级",
+    "Skipped · installer required",
+  ],
+  unsupported_platform: ["跳过 · 平台不支持", "Skipped · unsupported platform"],
+  update_skipped: ["已跳过", "Skipped"],
+  ledger_failed: ["结果写入失败", "Could not save result"],
+  handoff_failed: ["重启交接失败", "Restart handoff failed"],
   quota: ["额度刷新", "Quota refresh"],
   "session-cleanup": ["空闲会话清理", "Idle session cleanup"],
   added: ["注册", "Added"],
@@ -26,12 +41,19 @@ const terms: Record<string, [string, string]> = {
   failed: ["失败", "Failed"],
 };
 const accent = "#0891b2";
-const slotColor = (group: string) => (group === "quota" ? accent : "#a78bfa");
+const slotColor = (group: string) =>
+  group === "quota" ? accent : group === "auto-update" ? "#d97706" : "#a78bfa";
 const bad = (status: string | null) =>
   !!status &&
-  ["missing", "timeout", "signed_out", "unsupported", "failed"].includes(
-    status,
-  );
+  [
+    "ledger_failed",
+    "handoff_failed",
+    "missing",
+    "timeout",
+    "signed_out",
+    "unsupported",
+    "failed",
+  ].includes(status);
 const card = "rounded-2xl border border-line bg-surface p-4 min-w-0";
 const button =
   "inline-flex items-center justify-center gap-2 rounded-lg border border-line-strong px-3 py-1.5 text-sm hover:bg-line disabled:opacity-50";
@@ -141,6 +163,27 @@ export function SchedulerView() {
   const selected = jobs[focus] ?? rows[0]?.[1];
   const timing = (p: Policy) => p.period_secs + "s + 0–" + p.jitter_secs + "s";
   const update = snapshot?.auto_update;
+  const reason = (raw: string) => {
+    if (locale !== "zh") return raw;
+    return raw
+      .replace("active HTTP turn(s) in flight", "个 HTTP 请求正在执行")
+      .replace("active ACP session stream", "ACP 会话正在传输")
+      .replace("active / ", "个活跃会话 / ")
+      .replace("suspended session(s)", "个挂起会话")
+      .replace("session quiet cooldown (", "静默冷却还剩 ")
+      .replace("s left)", " 秒")
+      .replace("open CLI session", "CLI 会话未关闭")
+      .replace("open desktop GUI session", "桌面会话未关闭");
+  };
+  const details = (d?: Details | null) =>
+    d && (d.reason || d.targets.length > 0) ? (
+      <span className="block basis-full break-words text-xs text-fg-3">
+        {[
+          ...(d.reason ? [reason(d.reason)] : []),
+          ...d.targets.map(([name, code]) => name + " · " + label(code)),
+        ].join(" / ")}
+      </span>
+    ) : null;
   const occupied = new Map<number, typeof rows>();
   for (const row of rows) {
     const due = row[1].due;
@@ -188,8 +231,8 @@ export function SchedulerView() {
       {invalid && (
         <p role="alert">
           {t(
-            "请修复 scheduler.json 并重启网关。额度预热和设置已停用。",
-            "Repair scheduler.json and restart. Warming and edits are disabled.",
+            "请修复 scheduler.json 并重启网关。自动升级、额度预热和设置已停用。",
+            "Repair scheduler.json and restart. Upgrades, warming and edits are disabled.",
           )}
         </p>
       )}
@@ -261,7 +304,12 @@ export function SchedulerView() {
                     Math.min(
                       100,
                       (selected.due - time) /
-                        ((selected.policy.period_secs + selected.jitter) * 10),
+                        (Math.max(
+                          1,
+                          (selected.delay_secs ?? selected.policy.period_secs) +
+                            selected.jitter,
+                        ) *
+                          10),
                     ),
                   ) + " 100"
                 }
@@ -327,17 +375,19 @@ export function SchedulerView() {
             {t("任务", "Tasks")} · {rows.length}
           </h2>
           <div className="my-3 flex flex-wrap gap-2">
-            {Object.entries(config.defaults).map(([id, policy]) => (
-              <button
-                key={id}
-                disabled={invalid || sample.report.demo}
-                className={button}
-                onClick={() => open({ type: "group", id, policy })}
-              >
-                {label(id)} · {t("默认", "Default")}{" "}
-                {policy.enabled ? timing(policy) : label("paused")}
-              </button>
-            ))}
+            {Object.entries(config.defaults)
+              .filter(([id]) => id !== "auto-update")
+              .map(([id, policy]) => (
+                <button
+                  key={id}
+                  disabled={invalid || sample.report.demo}
+                  className={button}
+                  onClick={() => open({ type: "group", id, policy })}
+                >
+                  {label(id)} · {t("默认", "Default")}{" "}
+                  {policy.enabled ? timing(policy) : label("paused")}
+                </button>
+              ))}
           </div>
           <div className="max-h-[360px] overflow-auto">
             {rows.map(([id, j]) => (
@@ -358,7 +408,9 @@ export function SchedulerView() {
                       className="size-2 rounded-full"
                       style={{ background: slotColor(j.group) }}
                     />
-                    <strong className="break-all">{id}</strong>
+                    <strong className="break-all">
+                      {id === "auto-update" ? label(id) : id}
+                    </strong>
                     <span className="text-xs text-fg-3">
                       {label(
                         j.running !== null
@@ -367,7 +419,9 @@ export function SchedulerView() {
                             ? "queued"
                             : j.due === null
                               ? "paused"
-                              : "scheduled",
+                              : j.retry
+                                ? "retry"
+                                : "scheduled",
                       )}
                     </span>
                   </div>
@@ -382,7 +436,11 @@ export function SchedulerView() {
                   <div className="mt-1 text-xs text-fg-3">
                     {config.overrides[id]
                       ? timing(j.policy)
-                      : t("继承默认", "Inherited")}{" "}
+                      : id === "auto-update"
+                        ? t("继承升级周期", "Inherited interval") +
+                          " · " +
+                          timing(j.policy)
+                        : t("继承默认", "Inherited")}{" "}
                     · {t("完成", "Completed")} {j.completed}{" "}
                     {j.last && (
                       <span className={bad(j.last) ? "text-err-fg" : ""}>
@@ -390,6 +448,7 @@ export function SchedulerView() {
                       </span>
                     )}
                   </div>
+                  {details(j.details)}
                 </button>
                 <button
                   className={button}
@@ -408,16 +467,55 @@ export function SchedulerView() {
               "Select a task to filter events. Warming requires a supported, default CLI login.",
             )}
           </p>
-          {update && (
+          {jobs["auto-update"] && (
             <p className="mt-2 text-xs text-fg-3">
-              {t("自动升级单独调度", "Auto-update runs separately")} ·{" "}
-              {update.interval_mins} min ·{" "}
-              {update.sweep_in_progress
-                ? label("running")
-                : update.idle_ready
-                  ? t("空闲", "Idle")
-                  : t("等待空闲", "Waiting for idle")}
+              {t(
+                "自动升级只在零活跃会话且冷却结束后运行。忙碌时将重新入轮重试。",
+                "Updates require zero active sessions and a completed cooldown. Busy runs retry on this wheel.",
+              )}
+              {update?.active_target &&
+                " · " + label("running") + " " + update.active_target}
             </p>
+          )}
+          {!invalid && !jobs["auto-update"] && (
+            <p className="mt-2 text-xs text-fg-3">
+              {t(
+                "此网关未注册自动升级任务。",
+                "Auto-update is not registered on this gateway.",
+              )}
+            </p>
+          )}
+          {update && jobs["auto-update"] && (
+            <details className="mt-2 text-xs text-fg-3">
+              <summary className="cursor-pointer">
+                {t(
+                  "各升级目标最近结果（重启后保留）",
+                  "Latest saved result by target",
+                )}
+              </summary>
+              {update.targets.map((row) => (
+                <p className="mt-1" key={row.target}>
+                  {row.target} ·{" "}
+                  {row.enabled
+                    ? t("已启用", "Enabled")
+                    : t("已关闭", "Disabled")}{" "}
+                  ·{" "}
+                  {row.last_check_unix_ms
+                    ? new Date(row.last_check_unix_ms).toLocaleString(locale) +
+                      " · " +
+                      label(
+                        (
+                          {
+                            skipped: "update_skipped",
+                            not_installed: "missing",
+                            update_available: "available",
+                          } as Record<string, string>
+                        )[row.last_status] ?? row.last_status,
+                      )
+                    : t("尚未检查", "Never checked")}
+                </p>
+              ))}
+            </details>
           )}
         </section>
       </div>
@@ -449,11 +547,13 @@ export function SchedulerView() {
                 <span className={bad(e.kind) ? "text-err-fg" : ""}>
                   {label(e.kind)}
                 </span>
-                {e.kind === "scheduled" && e.due !== null && (
-                  <span className="text-fg-3">
-                    → {timeOf(e.due)} (+{e.jitter}s)
-                  </span>
-                )}
+                {details(e.details)}
+                {(e.kind === "scheduled" || e.kind === "retry") &&
+                  e.due !== null && (
+                    <span className="text-fg-3">
+                      → {timeOf(e.due)} (+{e.jitter}s)
+                    </span>
+                  )}
               </li>
             ))}
         </ol>
@@ -539,7 +639,12 @@ export function SchedulerView() {
                         "适用于当前及未来继承默认值的任务。",
                         "Applies to current and future tasks without overrides.",
                       )
-                    : t("仅覆盖此任务。", "Override this task only.")}{" "}
+                    : draft.id === "auto-update"
+                      ? t(
+                          "覆盖原升级周期（至少 300 秒）。恢复继承后跟随升级设置。目标开关和零会话限制保持不变。",
+                          "Override the update interval (minimum 300 s). Reset to follow update settings. Target switches and idle checks still apply.",
+                        )
+                      : t("仅覆盖此任务。", "Override this task only.")}{" "}
                   {t("已开始的任务会继续完成。", "Active work will finish.")}
                 </p>
                 <label className="flex gap-2">
@@ -561,7 +666,7 @@ export function SchedulerView() {
                     className={input}
                     type="number"
                     required
-                    min={15}
+                    min={draft.id === "auto-update" ? 300 : 15}
                     max={86400}
                     defaultValue={draft.policy.period_secs}
                     onChange={(e) =>

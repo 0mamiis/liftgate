@@ -14,10 +14,21 @@ use tokio::{
     time::Instant,
 };
 
+pub use liftgate_scheduler::{Completion, Details};
+use std::sync::Arc;
+
+/// The control plane supplies upgrade actions. No updater has its own clock.
+pub trait UpdateJob: Send + Sync {
+    fn initial_secs(&self) -> u32;
+    fn refresh_period(&self) -> Option<u32>;
+    fn sweep(&self) -> std::pin::Pin<Box<dyn Future<Output = Completion> + Send + '_>>;
+}
+const UPDATE: &str = "auto-update";
 const CLEAN: &str = "session-cleanup";
 fn defaults() -> Config {
     Config::new(BTreeMap::from([
         ("quota".into(), Policy::every(300, 30)),
+        (UPDATE.into(), Policy::every(1800, 30)),
         (CLEAN.into(), Policy::every(60, 5)),
     ]))
 }
@@ -43,7 +54,19 @@ fn load(path: &std::path::Path) -> Option<Config> {
     if bytes.len() > 1_048_576 {
         return None;
     }
-    let config: Config = serde_json::from_slice(&bytes).ok()?;
+    let mut config: Config = serde_json::from_slice(&bytes).ok()?;
+    // Older wheels only had quota and cleanup defaults. The host supplies this group.
+    config
+        .defaults
+        .entry(UPDATE.into())
+        .or_insert(Policy::every(1800, 30));
+    if config
+        .overrides
+        .get(UPDATE)
+        .is_some_and(|p| p.period_secs < 300)
+    {
+        return None;
+    }
     (config.valid() && config.defaults.keys().eq(defaults().defaults.keys())).then_some(config)
 }
 impl Service {
@@ -72,6 +95,11 @@ impl Service {
         if self.invalid {
             return Err(StatusCode::CONFLICT);
         }
+        if matches!(&edit,Edit::Group{id,..} if id==UPDATE)
+            || matches!(&edit,Edit::Task{id,policy} if id==UPDATE && policy.period_secs<300)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let candidate = self
             .wheel()
             .candidate(edit)
@@ -94,7 +122,7 @@ fn specs<B: AcpBackend>(
         Spec {
             group: CLEAN.into(),
             revision: String::new(),
-            immediate: false,
+            initial_secs: None,
         },
     )]);
     if warm {
@@ -110,7 +138,7 @@ fn specs<B: AcpBackend>(
                     Spec {
                         group: "quota".into(),
                         revision: launch_revision(&p, proxy.as_ref()),
-                        immediate: true,
+                        initial_secs: Some(0),
                     },
                 );
             }
@@ -168,7 +196,11 @@ async fn execute<B: AcpBackend>(state: AppState<B>, id: String, revision: String
     }
 }
 /// Start once per gateway. Workers are owned by the join set and cancelled on shutdown.
-pub async fn run<B: AcpBackend>(state: AppState<B>, mut stop: watch::Receiver<bool>) {
+pub async fn run<B: AcpBackend>(
+    state: AppState<B>,
+    mut stop: watch::Receiver<bool>,
+    updater: Option<Arc<dyn UpdateJob>>,
+) {
     let path = state
         .config
         .settings_path
@@ -184,7 +216,7 @@ pub async fn run<B: AcpBackend>(state: AppState<B>, mut stop: watch::Receiver<bo
     };
     let invalid = loaded.is_none();
     if invalid {
-        tracing::error!("invalid scheduler.json: quota warming and edits disabled");
+        tracing::error!("invalid scheduler.json: upgrades, warming and edits disabled");
     }
     let Some(wheel) = Wheel::new(loaded.unwrap_or_else(defaults)) else {
         return;
@@ -216,7 +248,30 @@ pub async fn run<B: AcpBackend>(state: AppState<B>, mut stop: watch::Receiver<bo
             break;
         }
         if service.now() >= reconcile {
-            let list = specs(&state, &ctx, *WARMUP && !invalid);
+            let mut list = specs(&state, &ctx, *WARMUP && !invalid);
+            if let Some(updater) = updater.as_ref().filter(|_| !invalid) {
+                let host = Arc::clone(updater);
+                if let Ok(Some(period)) =
+                    tokio::task::spawn_blocking(move || host.refresh_period()).await
+                    && let Ok(_edit) = service.edits.try_lock()
+                {
+                    let mut wheel = service.wheel();
+                    let inherited = Policy::every(period.clamp(15, 86400), 30.min(period));
+                    if wheel.config().defaults.get(UPDATE) != Some(&inherited) {
+                        let mut c = wheel.config().clone();
+                        c.defaults.insert(UPDATE.into(), inherited);
+                        wheel.configure(c, service.now());
+                    }
+                }
+                list.insert(
+                    UPDATE.into(),
+                    Spec {
+                        group: UPDATE.into(),
+                        revision: String::new(),
+                        initial_secs: Some(updater.initial_secs()),
+                    },
+                );
+            }
             service.wheel().reconcile(list, service.now());
             reconcile = service.now() + 5000;
         }
@@ -224,8 +279,19 @@ pub async fn run<B: AcpBackend>(state: AppState<B>, mut stop: watch::Receiver<bo
             let mut wheel = service.wheel();
             let now = service.now();
             for run in wheel.advance(now) {
-                let task =
-                    workers.spawn(execute(state.clone(), run.id.clone(), run.revision.clone()));
+                let host = updater.clone();
+                let state = state.clone();
+                let id = run.id.clone();
+                let revision = run.revision.clone();
+                let task = workers.spawn(async move {
+                    if id == UPDATE
+                        && let Some(host) = host
+                    {
+                        host.sweep().await
+                    } else {
+                        execute(state, id, revision).await.into()
+                    }
+                });
                 runs.insert(task.id(), run);
             }
             let tick = wheel.config().tick_ms;
@@ -235,7 +301,7 @@ pub async fn run<B: AcpBackend>(state: AppState<B>, mut stop: watch::Receiver<bo
             biased;
             _=stop.wait_for(|s|*s)=>break,
             Some(done)=workers.join_next_with_id(),if !workers.is_empty()=>{
-                let (id,result)=done.unwrap_or_else(|err|(err.id(),"failed"));
+                let (id,result)=done.unwrap_or_else(|err|(err.id(),"failed".into()));
                 if let Some(run)=runs.remove(&id){service.wheel().finish(run,result,service.now());}
             }
             _=service.wake.notified()=>{},

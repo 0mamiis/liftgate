@@ -182,8 +182,16 @@ API-key profiles and isolated AGY instances cannot supply plan quota.
 Open **Scheduler** to inspect slots, upcoming runs, outcomes and the latest
 128 events. Change the quota group default or override an individual task.
 Overrides follow the task ID across restarts and re-registration. Pausing
-stops future runs and lets active work finish. Idle session cleanup shares
-this wheel. Auto-update retains its independent idle checks.
+stops future runs and lets active work finish. Idle session cleanup and auto-update share this wheel.
+
+Edit **Auto-update** to change its period (300–86400 seconds), maximum random
+delay or enabled state. It inherits the fleet interval (normally 30 minutes)
+and adds 0–30 seconds by default. Startup and busy retries default to 45 and
+60 seconds respectively, each plus jitter capped at that base delay. Resetting
+the task restores inheritance. No wheel setting enables a disabled target.
+Active requests, sessions, clients and the quiet cooldown prevent upgrades.
+Events show skip reasons, target outcomes and retry times. Expand the saved
+results to inspect each target's last recorded outcome after a gateway restart.
 
 Visible quota panels check the shared cache every 30 seconds and when the tab
 becomes visible. These checks never start a CLI. Manual refresh remains

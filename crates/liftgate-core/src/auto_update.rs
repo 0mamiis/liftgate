@@ -11,9 +11,9 @@ pub use liftgate_auto_update::{
     IdleGateEvaluation, SingleTargetRunResult, extract_clean_version_token,
 };
 use liftgate_auto_update::{
-    ChildGroupSupervisor, FleetSwitchSnapshot, FleetUpdateBackend, ProbedTargetInfo,
+    ChildGroupSupervisor, Fleet, FleetSwitchSnapshot, FleetUpdateBackend, ProbedTargetInfo,
     TargetSelectionError, build_target_telemetry_rows, persist_target_result_file,
-    probe_all_targets_concurrently, run_harness_target_pass, run_idle_fleet_scheduler,
+    probe_all_targets_concurrently, run_harness_target_pass,
 };
 use liftgate_executable_path::canonicalize_clean;
 use liftgate_server::{
@@ -317,44 +317,62 @@ pub async fn run_manual_single_target(
     res
 }
 
-/// Runs the unified background idle auto-update coordinator inside `liftgate serve`.
-pub async fn run_idle_fleet_auto_updater(
-    state_paths: StatePaths,
-    live_client: Arc<LiveAcpClient>,
-    pool: Arc<SessionPool>,
-    telemetry: Arc<TelemetryHub>,
-    cli_overrides: AutoUpdateCliOverrides,
-    stop_tx: watch::Sender<bool>,
-    stop_rx: watch::Receiver<bool>,
-) {
-    run_idle_fleet_auto_updater_with_options(
-        state_paths,
-        live_client,
-        pool,
-        telemetry,
-        cli_overrides,
-        stop_tx,
-        stop_rx,
-        FleetAutoUpdateOptions::from_env(),
-    )
-    .await;
+use liftgate_server::scheduler::{Completion, Details, UpdateJob};
+
+struct ScheduledFleet {
+    backend: CoreFleetUpdateBackend,
+    fleet: tokio::sync::Mutex<Fleet>,
+    overrides: AutoUpdateCliOverrides,
+    opts: FleetAutoUpdateOptions,
+    stop: watch::Sender<bool>,
+}
+impl UpdateJob for ScheduledFleet {
+    fn initial_secs(&self) -> u32 {
+        self.opts.initial_delay.as_secs().min(86400) as u32
+    }
+    fn refresh_period(&self) -> Option<u32> {
+        let mut fleet = self.fleet.try_lock().ok()?;
+        Some(
+            fleet
+                .refresh(&self.backend, self.overrides, &self.opts)
+                .clamp(15, 86400) as u32,
+        )
+    }
+    fn sweep(&self) -> std::pin::Pin<Box<dyn Future<Output = Completion> + Send + '_>> {
+        Box::pin(async move {
+            let report = self
+                .fleet
+                .lock()
+                .await
+                .sweep(
+                    &self.backend,
+                    self.overrides,
+                    self.stop.clone(),
+                    self.stop.subscribe(),
+                    self.opts.clone(),
+                )
+                .await;
+            Completion {
+                status: report.status,
+                retry_secs: (report.status == "deferred_busy")
+                    .then_some(self.opts.defer_retry.as_secs().clamp(1, 86400) as u32),
+                details: Some(Details {
+                    targets: report.targets,
+                    reason: report.reason,
+                }),
+            }
+        })
+    }
 }
 
-/// Runs the unified background idle auto-update coordinator with explicit timing options.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "daemon background coordinator wires shared gateway handles and explicit test options"
-)]
-pub async fn run_idle_fleet_auto_updater_with_options(
+pub(crate) fn scheduled_fleet(
     state_paths: StatePaths,
     live_client: Arc<LiveAcpClient>,
     pool: Arc<SessionPool>,
     telemetry: Arc<TelemetryHub>,
-    cli_overrides: AutoUpdateCliOverrides,
-    stop_tx: watch::Sender<bool>,
-    stop_rx: watch::Receiver<bool>,
-    opts: FleetAutoUpdateOptions,
-) {
+    overrides: AutoUpdateCliOverrides,
+    stop: watch::Sender<bool>,
+) -> Arc<dyn UpdateJob> {
     let backend = CoreFleetUpdateBackend {
         settings_file: state_paths.settings_file(),
         ledger_file: state_paths.auto_update_state_file(),
@@ -364,7 +382,13 @@ pub async fn run_idle_fleet_auto_updater_with_options(
         telemetry,
         supervisor: ServerProcessGroupSupervisor,
     };
-    run_idle_fleet_scheduler(&backend, cli_overrides, stop_tx, stop_rx, opts).await;
+    Arc::new(ScheduledFleet {
+        backend,
+        fleet: Default::default(),
+        overrides,
+        stop,
+        opts: FleetAutoUpdateOptions::from_env(),
+    })
 }
 
 /// Waits for the retiring managed daemon (`args.old_pid`) to close its sockets, cleans up stale

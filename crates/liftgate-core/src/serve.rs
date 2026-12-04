@@ -480,11 +480,6 @@ async fn serve(
     });
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut bg_tasks = JoinSet::new();
-    bg_tasks.spawn(liftgate_server::scheduler::run(
-        app_state.clone(),
-        stop_rx.clone(),
-    ));
-
     let shutdown_telemetry = Arc::clone(&telemetry);
     let shutdown_stop_tx = stop_tx.clone();
     bg_tasks.spawn(async move {
@@ -499,13 +494,7 @@ async fn serve(
         let _ = shutdown_stop_tx.send_replace(true);
     });
 
-    if let Some(ref updater_client) = live_client {
-        let updater_paths = state_paths.clone();
-        let updater_client = Arc::clone(updater_client);
-        let updater_pool = Arc::clone(&pool);
-        let updater_telemetry = Arc::clone(&telemetry);
-        let updater_stop_tx = stop_tx.clone();
-        let updater_stop_rx = stop_rx.clone();
+    let updater = live_client.as_ref().map(|client| {
         let cli_overrides = crate::auto_update::AutoUpdateCliOverrides {
             lg: if args.no_lg_auto_update {
                 Some(false)
@@ -518,19 +507,20 @@ async fn serve(
                 args.agy_auto_update
             },
         };
-        bg_tasks.spawn(async move {
-            crate::auto_update::run_idle_fleet_auto_updater(
-                updater_paths,
-                updater_client,
-                updater_pool,
-                updater_telemetry,
-                cli_overrides,
-                updater_stop_tx,
-                updater_stop_rx,
-            )
-            .await;
-        });
-    }
+        crate::auto_update::scheduled_fleet(
+            state_paths.clone(),
+            Arc::clone(client),
+            Arc::clone(&pool),
+            Arc::clone(&telemetry),
+            cli_overrides,
+            stop_tx.clone(),
+        )
+    });
+    bg_tasks.spawn(liftgate_server::scheduler::run(
+        app_state.clone(),
+        stop_rx.clone(),
+        updater,
+    ));
 
     if let Some((launch, ready)) = managed {
         launch.publish(state_paths, DaemonPhase::Ready)?;

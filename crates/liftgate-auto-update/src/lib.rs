@@ -37,13 +37,11 @@ use liftgate_types::{
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 const DEFAULT_INITIAL_DELAY_SECS: u64 = 45;
 const DEFAULT_DEFER_RETRY_SECS: u64 = 60;
 const DEFAULT_EMPTY_POOL_COOLDOWN_MS: u64 = 15_000;
 const DEFAULT_WARM_POOL_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
-const SETTINGS_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Optional command-line overrides supplied to `liftgate serve` (`None` = track `settings.json` live).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,7 +77,7 @@ impl AutoUpdateCliOverrides {
     }
 }
 
-/// Timing and mirror overrides for [`run_idle_fleet_scheduler`].
+/// Timing and mirror overrides for [`Fleet::sweep`].
 #[derive(Clone, Debug)]
 pub struct FleetAutoUpdateOptions {
     pub initial_delay: Duration,
@@ -365,7 +363,7 @@ where
     ]
 }
 
-/// Host integration boundary implemented by `liftgate-core` so [`run_idle_fleet_scheduler`] stays
+/// Host integration boundary implemented by `liftgate-core` so [`Fleet::sweep`] stays
 /// decoupled from HTTP server, ACP session pool, and self-upgrade archive internals.
 pub trait FleetUpdateBackend: Send + Sync {
     /// Path to `settings.json` watched for live toggle and interval edits.
@@ -419,138 +417,108 @@ pub trait FleetUpdateBackend: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// Runs the periodic idle auto-update coordinator loop until `stop_rx` signals shutdown or a
-/// managed `lg` self-upgrade hands off to `__daemon-respawn`.
-pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
-    backend: &B,
-    cli_overrides: AutoUpdateCliOverrides,
-    stop_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
-    opts: FleetAutoUpdateOptions,
-) {
-    let mut switches = backend.read_switches();
-    let mut cached_ledger = read_ledger_file(backend.ledger_file()).unwrap_or_default();
-    let (lg_info, agy_info) = backend.probe_lg_and_agy(switches).await;
-    let mut probed =
-        probe_all_targets_concurrently(lg_info, async { agy_info }, backend.child_supervisor())
-            .await;
-    let mut last_settings_mtime = file_mtime(backend.settings_file());
-    let mut last_ledger_mtime = file_mtime(backend.ledger_file());
+/// One gated sweep at a time. The host owns all deadlines and retries.
+#[derive(Default)]
+pub struct Fleet {
+    probed: [ProbedTargetInfo; AutoUpdateTarget::ALL.len()],
+    initialized: bool,
+    stamp: Option<(Option<SystemTime>, Option<SystemTime>)>,
+    period: u64,
+}
 
-    backend.sync_agy_auto_update_flag(
-        cli_overrides.effective_enabled(AutoUpdateTarget::Agy, switches),
-    );
-    publish_backend_summary(
-        backend,
-        switches,
-        &cached_ledger,
-        &probed,
-        cli_overrides,
-        &opts,
-        false,
-        None,
-    );
+#[derive(Default)]
+pub struct SweepReport {
+    pub status: &'static str,
+    pub targets: Vec<(&'static str, &'static str)>,
+    pub reason: Option<String>,
+}
+impl SweepReport {
+    fn busy(&mut self, gate: IdleGateEvaluation) {
+        self.status = "deferred_busy";
+        self.reason = gate
+            .busy_reason()
+            .map(|reason| reason.chars().take(160).collect());
+    }
+}
 
-    let mut next_sweep_at = Instant::now() + opts.initial_delay;
-    let mut watch_tick = tokio::time::interval(SETTINGS_WATCH_POLL_INTERVAL);
-    watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let _ = watch_tick.tick().await;
-
-    loop {
-        tokio::select! {
-            biased;
-            Ok(_) = stop_rx.wait_for(|&stop| stop) => {
-                return;
-            }
-            () = tokio::time::sleep_until(next_sweep_at) => {}
-            _ = watch_tick.tick() => {
-                let cur_settings_mtime = file_mtime(backend.settings_file());
-                let cur_ledger_mtime = file_mtime(backend.ledger_file());
-                if cur_settings_mtime != last_settings_mtime || cur_ledger_mtime != last_ledger_mtime {
-                    last_settings_mtime = cur_settings_mtime;
-                    last_ledger_mtime = cur_ledger_mtime;
-                    let prev_interval = switches.interval_mins;
-                    switches = backend.read_switches();
-                    cached_ledger = read_ledger_file(backend.ledger_file()).unwrap_or_default();
-                    backend.sync_agy_auto_update_flag(
-                        cli_overrides.effective_enabled(AutoUpdateTarget::Agy, switches),
-                    );
-                    if opts.interval_override.is_none() && switches.interval_mins != prev_interval {
-                        next_sweep_at =
-                            Instant::now() + Duration::from_secs(switches.interval_mins.as_secs());
-                    }
-                    publish_backend_summary(
-                        backend,
-                        switches,
-                        &cached_ledger,
-                        &probed,
-                        cli_overrides,
-                        &opts,
-                        false,
-                        None,
-                    );
-                }
-                continue;
-            }
-        }
-
-        if *stop_rx.borrow() {
-            return;
-        }
-
-        switches = backend.read_switches();
-        cached_ledger = read_ledger_file(backend.ledger_file()).unwrap_or_default();
-        backend.sync_agy_auto_update_flag(
-            cli_overrides.effective_enabled(AutoUpdateTarget::Agy, switches),
+impl Fleet {
+    /// Reconcile local switch and ledger edits without probing any executable.
+    pub fn refresh<B: FleetUpdateBackend>(
+        &mut self,
+        backend: &B,
+        overrides: AutoUpdateCliOverrides,
+        opts: &FleetAutoUpdateOptions,
+    ) -> u64 {
+        let stamp = (
+            file_mtime(backend.settings_file()),
+            file_mtime(backend.ledger_file()),
         );
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            let switches = backend.read_switches();
+            self.period = opts
+                .interval_override
+                .map_or(switches.interval_mins.as_secs(), |v| v.as_secs());
+            backend.sync_agy_auto_update_flag(
+                overrides.effective_enabled(AutoUpdateTarget::Agy, switches),
+            );
+            publish_backend_summary(
+                backend,
+                switches,
+                &read_ledger_file(backend.ledger_file()).unwrap_or_default(),
+                &self.probed,
+                overrides,
+                opts,
+                false,
+                None,
+            );
+        }
+        self.period
+    }
 
-        let any_enabled = AutoUpdateTarget::ALL
+    pub async fn sweep<B: FleetUpdateBackend>(
+        &mut self,
+        backend: &B,
+        cli_overrides: AutoUpdateCliOverrides,
+        stop_tx: watch::Sender<bool>,
+        stop_rx: watch::Receiver<bool>,
+        opts: FleetAutoUpdateOptions,
+    ) -> SweepReport {
+        let mut report = SweepReport {
+            status: "disabled",
+            ..Default::default()
+        };
+        self.stamp = None;
+        self.refresh(backend, cli_overrides, &opts);
+        let mut switches = backend.read_switches();
+        let mut cached_ledger = read_ledger_file(backend.ledger_file()).unwrap_or_default();
+        if *stop_rx.borrow() {
+            report.status = "cancelled";
+            return report;
+        }
+        if !AutoUpdateTarget::ALL
             .into_iter()
-            .any(|t| cli_overrides.effective_enabled(t, switches));
-        let configured_interval = opts
-            .interval_override
-            .unwrap_or_else(|| Duration::from_secs(switches.interval_mins.as_secs()));
-
-        if !any_enabled {
-            publish_backend_summary(
-                backend,
-                switches,
-                &cached_ledger,
-                &probed,
-                cli_overrides,
-                &opts,
-                false,
-                None,
-            );
-            next_sweep_at = Instant::now() + configured_interval;
-            continue;
+            .any(|t| cli_overrides.effective_enabled(t, switches))
+        {
+            return report;
         }
-
-        // Gate ALL periodic detection and updates on zero active sessions.
         let gate = backend.evaluate_idle_gate(&opts);
-        if let IdleGateEvaluation::Busy(reason) = gate {
-            tracing::debug!(
-                reason = %reason,
-                "deferring periodic auto-update check because a session is active"
-            );
-            publish_backend_summary(
-                backend,
-                switches,
-                &cached_ledger,
-                &probed,
-                cli_overrides,
-                &opts,
-                false,
-                None,
-            );
-            next_sweep_at = Instant::now() + opts.defer_retry;
-            continue;
+        if !gate.is_idle() {
+            report.busy(gate);
+            return report;
         }
+        if !self.initialized {
+            let (lg, agy) = backend.probe_lg_and_agy(switches).await;
+            self.probed =
+                probe_all_targets_concurrently(lg, async { agy }, backend.child_supervisor()).await;
+            self.initialized = true;
+        }
+        let probed = &mut self.probed;
 
-        let mut deferred_during_sweep = false;
         for target in AutoUpdateTarget::SWEEP_ORDER {
             if *stop_rx.borrow() {
-                return;
+                report.status = "cancelled";
+                break;
             }
             switches = backend.read_switches();
             if !cli_overrides.effective_enabled(target, switches) {
@@ -559,7 +527,7 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
 
             let pre_gate = backend.evaluate_idle_gate(&opts);
             if !pre_gate.is_idle() {
-                deferred_during_sweep = true;
+                report.busy(pre_gate);
                 break;
             }
 
@@ -567,7 +535,7 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
                 backend,
                 switches,
                 &cached_ledger,
-                &probed,
+                probed,
                 cli_overrides,
                 &opts,
                 true,
@@ -584,8 +552,14 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
                 | AutoUpdateTarget::Omp
                 | AutoUpdateTarget::Pi
                 | AutoUpdateTarget::Dsh => (
-                    run_harness_target_pass(target, false, backend.child_supervisor(), &stop_rx)
-                        .await,
+                    harness_runner::gated_pass(
+                        target,
+                        false,
+                        backend.child_supervisor(),
+                        &stop_rx,
+                        || backend.evaluate_idle_gate(&opts).is_idle(),
+                    )
+                    .await,
                     None,
                 ),
             };
@@ -593,16 +567,40 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
             if result.status == AutoUpdateLastOutcome::Updated
                 && let Some(new_ver) = &result.current_version
             {
-                update_probed_version(&mut probed, target, new_ver.clone());
+                update_probed_version(probed, target, new_ver.clone());
             }
             if let Ok(updated_ledger) =
                 persist_target_result_file(backend.ledger_file(), &result, now_ms)
             {
                 cached_ledger = updated_ledger;
-                last_ledger_mtime = file_mtime(backend.ledger_file());
+            } else {
+                report.targets.push((target.slug(), "ledger_failed"));
+                report.status = "failed";
             }
-            if result.status == AutoUpdateLastOutcome::DeferredBusy {
-                deferred_during_sweep = true;
+            let code = match result.status {
+                AutoUpdateLastOutcome::Updated => "updated",
+                AutoUpdateLastOutcome::UpToDate => "up_to_date",
+                AutoUpdateLastOutcome::NotInstalled => "missing",
+                AutoUpdateLastOutcome::Skipped => match target {
+                    AutoUpdateTarget::Liftgate => "installer_required",
+                    AutoUpdateTarget::Agy => "unsupported_platform",
+                    _ => "update_skipped",
+                },
+                AutoUpdateLastOutcome::DeferredBusy => "deferred_busy",
+                AutoUpdateLastOutcome::UpdateAvailable => "available",
+                _ => "failed",
+            };
+            report.targets.push((target.slug(), code));
+            if code == "deferred_busy" {
+                report.busy(backend.evaluate_idle_gate(&opts));
+                break;
+            }
+            if code == "failed"
+                || report.status == "disabled"
+                || (report.status == "up_to_date" && code != "up_to_date")
+                || (code == "updated" && report.status != "failed")
+            {
+                report.status = code;
             }
 
             if let Some(new_liftgate_exe) = respawn_exe {
@@ -610,15 +608,16 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
                     backend,
                     switches,
                     &cached_ledger,
-                    &probed,
+                    probed,
                     cli_overrides,
                     &opts,
                     false,
                     None,
                 );
                 match backend.handoff_self_upgrade(&new_liftgate_exe, &stop_tx) {
-                    Ok(()) => return,
+                    Ok(()) => return report,
                     Err(err) => {
+                        report.status = "handoff_failed";
                         tracing::warn!(
                             error = %err,
                             "failed to spawn detached daemon respawn helper after self-upgrade"
@@ -632,18 +631,13 @@ pub async fn run_idle_fleet_scheduler<B: FleetUpdateBackend>(
             backend,
             switches,
             &cached_ledger,
-            &probed,
+            probed,
             cli_overrides,
             &opts,
             false,
             None,
         );
-        next_sweep_at = Instant::now()
-            + if deferred_during_sweep {
-                opts.defer_retry
-            } else {
-                configured_interval
-            };
+        report
     }
 }
 
