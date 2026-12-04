@@ -129,10 +129,110 @@ fn suite(n: usize) {
         println!("removed_live={}", stats().2 - start);
     }
 }
+/// Isolate the primitive from name registration, history and worker dispatch.
+fn indexed(n: u32) {
+    use liftgate_timing_wheel::TimingWheel;
+    println!("indexed={n}");
+    let start = stats().2;
+    let mut w = TimingWheel::new(64, 0).unwrap();
+    w.resize(n);
+    let tick = |id: u32| 1 + (u64::from(id) * 7919) % 86400;
+    // Materialize all rings needed by this workload before measuring.
+    w.arm(0, 86400);
+    w.cancel(0);
+    if cfg!(feature = "bench-alloc") {
+        println!("indexed_live={}", stats().2 - start);
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    let calls = stats().0;
+    measure("arm", n as usize, || {
+        for id in 0..n {
+            assert!(w.arm(id, tick(id)));
+        }
+    });
+    measure("replace", n as usize, || {
+        for id in 0..n {
+            assert!(w.arm(id, 86401 - tick(id)));
+        }
+    });
+    measure("cancel", n as usize / 2, || {
+        for id in (0..n).step_by(2) {
+            assert!(w.cancel(id));
+        }
+    });
+    measure("expire", n as usize / 2, || {
+        w.advance_to(86400, black_box(&mut out))
+    });
+    assert_eq!(out.len(), n as usize / 2);
+    assert_eq!(stats().0, calls);
+}
+
+fn reused(n: usize, retry: bool) {
+    println!("reused={n}");
+    let (label, p, hop) = if retry {
+        ("jitter_retry", Policy::every(300, 30), 330_000)
+    } else {
+        ("repeat_into", Policy::every(86400, 0), 86_400_000)
+    };
+    let mut config = Config::new(BTreeMap::from([("quota".into(), p)]));
+    config.concurrency = 8;
+    let mut w = Wheel::new(config).unwrap();
+    w.reconcile(
+        (0..n)
+            .map(|i| {
+                (
+                    format!("quota/codex-instance-{i:08}"),
+                    Spec {
+                        group: "quota".into(),
+                        revision: "12345678abcdef".into(),
+                        initial_secs: None,
+                    },
+                )
+            })
+            .collect(),
+        0,
+    );
+    let mut runs = Vec::new();
+    let mut sweep = |now| {
+        let mut count = 0;
+        loop {
+            w.advance_into(now, &mut runs);
+            if runs.is_empty() {
+                break;
+            }
+            for run in runs.drain(..) {
+                count += 1;
+                let result = if retry {
+                    liftgate_scheduler::Completion {
+                        status: "busy",
+                        details: None,
+                        retry_secs: Some(60),
+                    }
+                } else {
+                    "ok".into()
+                };
+                w.finish(black_box(run), result, now);
+            }
+        }
+        assert_eq!(count, n);
+    };
+    for day in 1..=5 {
+        sweep(day * hop);
+    }
+    measure(label, n, || {
+        let calls = stats().0;
+        sweep(6 * hop);
+        assert_eq!(stats().0, calls);
+    });
+}
+
 fn main() {
     for _ in 0..if cfg!(feature = "bench-alloc") { 1 } else { 7 } {
+        indexed(65536);
         for n in [8, 1024, 8192] {
-            suite(n)
+            suite(n);
+            reused(n, false);
+            reused(n, true);
         }
     }
 }

@@ -24,6 +24,7 @@ members = [
     "crates/liftgate-agy-instances",
     "crates/liftgate-provider-quota",
     "crates/liftgate-scheduler",
+    "crates/liftgate-timing-wheel",
     "crates/liftgate-harness",
     "crates/liftgate-launcher-history",
     "crates/liftgate-auto-update",
@@ -73,6 +74,7 @@ liftgate-provider-instances = { path = "crates/liftgate-provider-instances" }
 liftgate-agy-instances = { path = "crates/liftgate-agy-instances", default-features = false }
 liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }
 liftgate-scheduler = { path = "crates/liftgate-scheduler", default-features = false }
+liftgate-timing-wheel = { path = "crates/liftgate-timing-wheel", default-features = false }
 liftgate-launcher-history = { path = "crates/liftgate-launcher-history" }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }

@@ -1,10 +1,11 @@
-//! Monotonic hashed timing wheel. Only expiration arms a timer's Drop action.
+//! Recurring scheduler over a hierarchical timing wheel. Only expiration arms a timer's Drop action.
 //! Executors own the work and report completion using the returned run token.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
-    sync::{Arc, Mutex},
+    num::NonZeroU64,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,41 +94,59 @@ pub struct Spec {
 #[derive(Serialize)]
 pub struct Job {
     #[serde(skip)]
-    spec: Spec,
-    group: String,
+    name: Arc<str>,
+    #[serde(skip)]
+    revision: Arc<str>,
+    #[serde(skip)]
+    initial_secs: Option<u32>,
+    group: Box<str>,
     policy: Policy,
     #[serde(skip)]
     epoch: u64,
     delay_secs: u32,
     retry: bool,
     deadline: Option<u64>,
-    due: Option<u64>,
+    due: Option<NonZeroU64>,
     jitter: u32,
     queued: bool,
-    running: Option<u64>,
+    running: Option<NonZeroU64>,
     last: Option<&'static str>,
     completed: u64,
-    details: Option<Details>,
+    details: Option<Arc<Details>>,
 }
 #[derive(Serialize)]
 struct Event {
     seq: u64,
-    details: Option<Details>,
+    details: Option<Arc<Details>>,
     at: u64,
-    id: String,
+    id: Arc<str>,
     kind: &'static str,
-    due: Option<u64>,
+    due: Option<NonZeroU64>,
     jitter: u32,
 }
-struct Timer {
-    tick: u64,
-    expiry: Option<(String, Arc<Mutex<Vec<String>>>)>,
+use liftgate_timing_wheel::TimingWheel;
+
+/// Created only for an expired timer. Exclusive access lets Drop enqueue and
+/// renew synchronously without shared locks, channels or boxed callbacks.
+struct Expiry<'a> {
+    owner: &'a mut Wheel,
+    id: u32,
+    now: u64,
 }
-impl Drop for Timer {
+impl Drop for Expiry<'_> {
     fn drop(&mut self) {
-        if let Some((id, sink)) = self.expiry.take() {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        let w = &mut self.owner;
+        let Some(j) = w.jobs.rows.get_mut(self.id as usize) else {
+            return;
+        };
+        if j.running.is_none() && !j.queued {
+            j.queued = true;
+            w.queue.push_back(self.id);
+            w.record(self.id, "queued", self.now);
+        } else {
+            w.record(self.id, "skipped", self.now);
         }
+        w.renew(self.id, self.now, None);
     }
 }
 #[derive(Clone, Serialize, Default)]
@@ -150,41 +169,61 @@ impl From<&'static str> for Completion {
     }
 }
 pub struct Run {
+    pub id: Arc<str>,
+    pub revision: Arc<str>,
     epoch: u64,
-    pub id: String,
-    pub revision: String,
     token: u64,
 }
 
+#[derive(Default)]
+struct Jobs {
+    rows: Vec<Job>,
+    names: HashMap<Arc<str>, u32>,
+}
+impl Serialize for Jobs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.rows.iter().map(|j| (&j.name, j)))
+    }
+}
+struct Active {
+    token: u64,
+    key: Option<u32>,
+    name: Arc<str>,
+}
 #[derive(Serialize)]
 pub struct Wheel {
     config: Config,
     cursor: u64,
-    jobs: BTreeMap<String, Job>,
+    jobs: Jobs,
     events: VecDeque<Event>,
     seq: u64,
     #[serde(skip)]
-    buckets: BTreeMap<u64, BTreeMap<String, Timer>>,
+    timers: TimingWheel,
     #[serde(skip)]
-    expired: Arc<Mutex<Vec<String>>>,
+    fired: Vec<u32>,
     #[serde(skip)]
-    queue: VecDeque<String>,
+    queue: VecDeque<u32>,
     #[serde(skip)]
-    active: BTreeMap<String, u64>,
+    active: Vec<Active>,
+    #[serde(skip)]
+    random: RandomState,
 }
-
 impl Wheel {
     pub fn new(config: Config) -> Option<Self> {
-        config.valid().then(|| Self {
+        if !config.valid() {
+            return None;
+        }
+        Some(Self {
+            timers: TimingWheel::new(config.slots, 0)?,
             config,
             cursor: 0,
-            jobs: BTreeMap::new(),
+            jobs: Jobs::default(),
             events: VecDeque::new(),
             seq: 0,
-            buckets: BTreeMap::new(),
-            expired: Default::default(),
+            fired: Vec::new(),
             queue: VecDeque::new(),
-            active: BTreeMap::new(),
+            active: Vec::new(),
+            random: RandomState::new(),
         })
     }
     pub fn config(&self) -> &Config {
@@ -204,7 +243,7 @@ impl Wheel {
             }
             Edit::Group { id, policy } => *c.defaults.get_mut(&id)? = policy,
             Edit::Task { id, policy } => {
-                self.jobs.get(&id)?;
+                self.jobs.names.get(id.as_str())?;
                 c.overrides.insert(id, policy);
             }
             Edit::Reset { id } => {
@@ -213,36 +252,33 @@ impl Wheel {
         }
         c.valid().then_some(c)
     }
-    fn record(&mut self, id: &str, kind: &'static str, at: u64) {
+    fn record(&mut self, id: u32, kind: &'static str, at: u64) {
         self.seq += 1;
         if self.events.len() == 128 {
             self.events.pop_front();
         }
-        let job = self.jobs.get(id);
+        let job = self.jobs.rows.get(id as usize);
         self.events.push_back(Event {
             seq: self.seq,
             details: None,
             at,
-            id: id.into(),
+            id: job.map_or_else(|| Arc::from(""), |j| Arc::clone(&j.name)),
             kind,
             due: job.and_then(|j| j.due),
             jitter: job.map_or(0, |j| j.jitter),
         });
     }
-    fn insert(&mut self, id: &str, deadline: u64, now: u64) {
+    fn insert(&mut self, id: u32, deadline: u64, now: u64) {
         let tick = deadline.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-        self.buckets
-            .entry(tick % self.config.slots)
-            .or_default()
-            .insert(id.into(), Timer { tick, expiry: None });
-        if let Some(j) = self.jobs.get_mut(id) {
+        self.timers.arm(id, tick);
+        if let Some(j) = self.jobs.rows.get_mut(id as usize) {
             j.deadline = Some(deadline);
-            j.due = Some(tick * self.config.tick_ms);
+            j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
         }
         self.record(id, "scheduled", now);
     }
-    fn renew(&mut self, id: &str, now: u64, delay_override: Option<u32>) {
-        let Some(j) = self.jobs.get_mut(id) else {
+    fn renew(&mut self, id: u32, now: u64, delay_override: Option<u32>) {
+        let Some(j) = self.jobs.rows.get_mut(id as usize) else {
             return;
         };
         j.retry = false;
@@ -256,11 +292,15 @@ impl Wheel {
         let secs = delay_override.unwrap_or(j.policy.period_secs);
         j.delay_secs = secs;
         let max = j.policy.jitter_secs.min(secs);
-        j.jitter = (RandomState::new().hash_one((id, self.seq)) % u64::from(max + 1)) as u32;
+        j.jitter = if max == 0 {
+            0
+        } else {
+            (self.random.hash_one((id, self.seq)) % u64::from(max + 1)) as u32
+        };
         let delay = 1000 * (u64::from(secs) + u64::from(j.jitter));
         self.insert(
             id,
-            now / self.config.tick_ms * self.config.tick_ms + delay,
+            (now / self.config.tick_ms * self.config.tick_ms).saturating_add(delay),
             now,
         );
     }
@@ -271,115 +311,175 @@ impl Wheel {
         }
         let resize = config.slots != self.config.slots || config.tick_ms != self.config.tick_ms;
         if resize {
-            self.buckets.clear();
             self.cursor = now / config.tick_ms;
+            let Some(mut timers) = TimingWheel::new(config.slots, self.cursor) else {
+                return;
+            };
+            timers.resize(self.jobs.rows.len() as u32);
+            self.timers = timers;
         }
         self.config = config;
-        self.record("", "configured", now);
-        for id in self.jobs.keys().cloned().collect::<Vec<_>>() {
-            let Some(j) = self.jobs.get_mut(&id) else {
+        self.record(u32::MAX, "configured", now);
+        for id in 0..self.jobs.rows.len() as u32 {
+            let Some(j) = self.jobs.rows.get_mut(id as usize) else {
                 continue;
             };
-            let Some(policy) = self.config.policy(&id, &j.group) else {
+            let Some(policy) = self.config.policy(&j.name, &j.group) else {
                 continue;
             };
             if policy != j.policy {
-                let immediate = if j.policy.enabled {
+                let first = if j.policy.enabled {
                     None
                 } else {
-                    j.spec.initial_secs
+                    j.initial_secs
                 };
                 j.epoch += 1;
                 j.policy = policy;
                 j.queued = false;
-                self.cancel(&id);
-                self.renew(&id, now, immediate);
+                self.timers.cancel(id);
+                self.renew(id, now, first);
             } else if resize && let Some(d) = j.deadline {
-                self.insert(&id, d, now);
+                self.insert(id, d, now);
             }
         }
+        self.queue
+            .retain(|id| self.jobs.rows.get(*id as usize).is_some_and(|j| j.queued));
     }
-    fn cancel(&mut self, id: &str) {
-        for bucket in self.buckets.values_mut() {
-            bucket.remove(id);
+
+    /// Compact dense indices in order. Queue references are translated once,
+    /// and active tokens are rebound by name after registration.
+    fn compact(&mut self) {
+        let rows = &mut self.jobs.rows;
+        let names = &mut self.jobs.names;
+        if names.is_empty() {
+            rows.clear();
+            self.queue.clear();
+            if let Some(empty) = TimingWheel::new(self.config.slots, self.cursor) {
+                self.timers = empty;
+            }
+            return;
         }
-        self.queue.retain(|k| k != id);
+        let mut next = 0;
+        // Left compaction only re-arms moved nodes. The destination has
+        // already been vacated; unaffected timers keep their bucket links.
+        for (old, j) in rows.iter().enumerate() {
+            let old = old as u32;
+            if let Some(key) = names.get_mut(&j.name) {
+                if old != next
+                    && let Some(due) = j.due
+                {
+                    self.timers.cancel(old);
+                    self.timers
+                        .arm(next, due.get().div_ceil(self.config.tick_ms));
+                }
+                *key = next;
+                next += 1;
+            } else {
+                self.timers.cancel(old);
+            }
+        }
+        self.queue.retain_mut(|id| {
+            let key = rows.get(*id as usize).and_then(|j| names.get(&j.name));
+            if let Some(key) = key {
+                *id = *key;
+                true
+            } else {
+                false
+            }
+        });
+        rows.retain(|j| names.contains_key(&j.name));
     }
     pub fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
-        let removed: Vec<_> = self
-            .jobs
-            .iter()
-            .filter(|(id, j)| specs.get(*id) != Some(&j.spec))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in removed {
-            self.cancel(&id);
-            self.jobs.remove(&id);
-            self.record(&id, "removed", now);
-        }
-        for (id, spec) in specs {
-            if self.jobs.contains_key(&id) {
-                continue;
-            }
-            let Some(policy) = self.config.policy(&id, &spec.group) else {
+        let Ok(capacity) = u32::try_from(specs.len()) else {
+            return;
+        };
+        for id in 0..self.jobs.rows.len() as u32 {
+            let Some(j) = self.jobs.rows.get(id as usize) else {
                 continue;
             };
-            let immediate = spec.initial_secs;
-            self.jobs.insert(
-                id.clone(),
-                Job {
-                    group: spec.group.clone(),
-                    spec,
-                    policy,
-                    queued: false,
-                    running: None,
-                    last: None,
-                    completed: 0,
-                    details: None,
-                    epoch: 0,
-                    delay_secs: 0,
-                    retry: false,
-                    deadline: None,
-                    due: None,
-                    jitter: 0,
-                },
-            );
-            self.record(&id, "added", now);
-            self.renew(&id, now, immediate);
+            if specs.get(j.name.as_ref()).is_some_and(|s| {
+                s.group == j.group.as_ref()
+                    && s.revision == j.revision.as_ref()
+                    && s.initial_secs == j.initial_secs
+            }) {
+                continue;
+            }
+            self.jobs.names.remove(&j.name);
+            self.record(id, "removed", now);
+        }
+        if self.jobs.names.len() != self.jobs.rows.len() {
+            self.compact();
+        }
+        let extra = specs.len().saturating_sub(self.jobs.rows.len());
+        self.jobs.rows.reserve(extra);
+        self.jobs.names.reserve(extra);
+        self.timers.resize(capacity);
+        for (name, spec) in specs {
+            if self.jobs.names.contains_key(name.as_str()) {
+                continue;
+            }
+            let Some(policy) = self.config.policy(&name, &spec.group) else {
+                continue;
+            };
+            let id = self.jobs.rows.len() as u32;
+            let name: Arc<str> = name.into();
+            self.jobs.names.insert(Arc::clone(&name), id);
+            self.jobs.rows.push(Job {
+                name,
+                revision: spec.revision.into(),
+                initial_secs: spec.initial_secs,
+                group: spec.group.into_boxed_str(),
+                policy,
+                queued: false,
+                running: None,
+                last: None,
+                completed: 0,
+                details: None,
+                epoch: 0,
+                delay_secs: 0,
+                retry: false,
+                deadline: None,
+                due: None,
+                jitter: 0,
+            });
+            self.record(id, "added", now);
+            self.renew(id, now, spec.initial_secs);
+        }
+        for a in &mut self.active {
+            a.key = self.jobs.names.get(&a.name).copied();
+        }
+        let len = self.jobs.rows.len();
+        if len < self.jobs.rows.capacity() / 4 {
+            self.jobs.rows.shrink_to_fit();
+            self.jobs.names.shrink_to_fit();
+            self.queue.shrink_to(len);
+            self.fired.shrink_to(len);
         }
     }
-    /// Sweep at most one revolution after suspension. Missed periods coalesce.
+
+    /// Convenience wrapper. Repeated callers can reuse storage with advance_into.
     pub fn advance(&mut self, now: u64) -> Vec<Run> {
-        let tick = now / self.config.tick_ms;
-        for n in 1..=tick.saturating_sub(self.cursor).min(self.config.slots) {
-            if let Some(bucket) = self
-                .buckets
-                .get_mut(&((self.cursor + n) % self.config.slots))
-            {
-                bucket.retain(|id, timer| {
-                    if timer.tick > tick {
-                        return true;
-                    }
-                    timer.expiry = Some((id.clone(), Arc::clone(&self.expired)));
-                    false
+        let mut runs = Vec::new();
+        self.advance_into(now, &mut runs);
+        runs
+    }
+    /// Append dispatches to the caller's reusable buffer.
+    pub fn advance_into(&mut self, now: u64, runs: &mut Vec<Run>) {
+        self.timers
+            .advance_to(now / self.config.tick_ms, &mut self.fired);
+        self.cursor = self.timers.cursor();
+        for n in 0..self.fired.len() {
+            if let Some(&id) = self.fired.get(n) {
+                drop(Expiry {
+                    owner: self,
+                    id,
+                    now,
                 });
             }
         }
-        self.cursor = tick.max(self.cursor);
-        let fired = std::mem::take(&mut *self.expired.lock().unwrap_or_else(|e| e.into_inner()));
-        for id in fired {
-            if let Some(j) = self.jobs.get_mut(&id) {
-                if j.running.is_none() && !j.queued {
-                    j.queued = true;
-                    self.queue.push_back(id.clone());
-                    self.record(&id, "queued", now);
-                } else {
-                    self.record(&id, "skipped", now);
-                }
-                self.renew(&id, now, None);
-            }
-        }
-        let mut runs = Vec::new();
+        self.fired.clear();
+        let available = self.config.concurrency.saturating_sub(self.active.len());
+        runs.reserve(available.min(self.queue.len()));
         for _ in 0..self.queue.len() {
             if self.active.len() >= self.config.concurrency {
                 break;
@@ -387,49 +487,59 @@ impl Wheel {
             let Some(id) = self.queue.pop_front() else {
                 break;
             };
-            if self.active.contains_key(&id) {
+            if self.active.iter().any(|a| a.key == Some(id)) {
                 self.queue.push_back(id);
                 continue;
             }
-            self.record(&id, "running", now);
-            if let Some(j) = self.jobs.get_mut(&id) {
+            self.record(id, "running", now);
+            if let Some(j) = self.jobs.rows.get_mut(id as usize) {
                 j.queued = false;
-                j.running = Some(self.seq);
-                self.active.insert(id.clone(), self.seq);
+                j.running = NonZeroU64::new(self.seq);
+                self.active.push(Active {
+                    key: Some(id),
+                    token: self.seq,
+                    name: Arc::clone(&j.name),
+                });
                 runs.push(Run {
-                    id,
+                    id: Arc::clone(&j.name),
                     token: self.seq,
                     epoch: j.epoch,
-                    revision: j.spec.revision.clone(),
+                    revision: Arc::clone(&j.revision),
                 });
             }
         }
-        runs
     }
     pub fn finish(&mut self, run: Run, result: impl Into<Completion>, now: u64) {
-        if self.active.get(&run.id) != Some(&run.token) {
+        let Some(pos) = self
+            .active
+            .iter()
+            .position(|a| a.token == run.token && Arc::ptr_eq(&a.name, &run.id))
+        else {
             return;
-        }
-        self.active.remove(&run.id);
-        if let Some(j) = self.jobs.get_mut(&run.id)
-            && j.running == Some(run.token)
+        };
+        let Some(id) = self.active.swap_remove(pos).key else {
+            return;
+        };
+        if let Some(j) = self.jobs.rows.get_mut(id as usize)
+            && j.running == NonZeroU64::new(run.token)
         {
             j.running = None;
             let result = result.into();
             j.last = Some(result.status);
-            j.details = result.details.clone();
+            let details = result.details.map(Arc::new);
+            j.details = details.clone();
             let retry = result
                 .retry_secs
                 .filter(|_| j.policy.enabled && j.epoch == run.epoch);
             j.completed += 1;
-            self.record(&run.id, result.status, now);
+            self.record(id, result.status, now);
             if let Some(event) = self.events.back_mut() {
-                event.details = result.details;
+                event.details = details;
             }
             if let Some(delay) = retry {
-                self.cancel(&run.id);
-                self.renew(&run.id, now, Some(delay));
-                if let Some(j) = self.jobs.get_mut(&run.id) {
+                self.timers.cancel(id);
+                self.renew(id, now, Some(delay));
+                if let Some(j) = self.jobs.rows.get_mut(id as usize) {
                     j.retry = true;
                 }
                 if let Some(event) = self.events.back_mut() {
@@ -461,7 +571,10 @@ mod tests {
     fn drop_renews_across_revolutions_and_coalesces_after_sleep() {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
-        let due = w.jobs["a"].due.unwrap();
+        let due = w.jobs.rows[w.jobs.names["a"] as usize]
+            .due
+            .map(NonZeroU64::get)
+            .unwrap();
         assert!((301000..=331000).contains(&due));
         assert!(w.advance(due - 1).is_empty());
         assert!(w.advance(due).is_empty());
@@ -485,9 +598,12 @@ mod tests {
         };
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, retry(), 1000);
-        let due = w.jobs["a"].due.unwrap();
+        let due = w.jobs.rows[w.jobs.names["a"] as usize]
+            .due
+            .map(NonZeroU64::get)
+            .unwrap();
         assert!((61000..=91000).contains(&due));
-        assert_eq!(w.buckets.values().map(BTreeMap::len).sum::<usize>(), 1);
+        assert!(w.jobs.rows[0].retry);
         let run = w.advance(due).pop().unwrap();
         let c = w
             .candidate(Edit::Task {
@@ -497,7 +613,12 @@ mod tests {
             .unwrap();
         w.configure(c, due);
         w.finish(run, retry(), due);
-        assert_eq!(w.jobs["a"].due, Some(due + 900000));
+        assert_eq!(
+            w.jobs.rows[w.jobs.names["a"] as usize]
+                .due
+                .map(NonZeroU64::get),
+            Some(due + 900000)
+        );
         assert!(w.advance(due + 899999).is_empty());
     }
     #[test]
@@ -505,12 +626,20 @@ mod tests {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, "ok", 1000);
-        let due = w.jobs["a"].due.unwrap();
+        let due = w.jobs.rows[w.jobs.names["a"] as usize]
+            .due
+            .map(NonZeroU64::get)
+            .unwrap();
         let mut c = w.config().clone();
         c.tick_ms = 250;
         c.slots = 32;
         w.configure(c.clone(), 1111);
-        assert_eq!(w.jobs["a"].due, Some(due));
+        assert_eq!(
+            w.jobs.rows[w.jobs.names["a"] as usize]
+                .due
+                .map(NonZeroU64::get),
+            Some(due)
+        );
         let policy = Policy {
             enabled: false,
             ..Policy::every(300, 0)
@@ -535,6 +664,39 @@ mod tests {
         );
     }
     #[test]
+    fn compaction_preserves_live_tokens_queue_order_and_deadlines() {
+        let mut w = wheel();
+        let mut specs: BTreeMap<_, _> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| (id.to_owned(), spec("1")))
+            .collect();
+        w.reconcile(specs.clone(), 0);
+        let a = w.advance(1000).pop().unwrap();
+        w.finish(a, "ok", 1000);
+        let b = w.advance(1000).pop().unwrap();
+        let due = w.jobs.rows[1].due;
+        specs.remove("a");
+        specs.remove("c");
+        specs.insert("e".into(), spec("2"));
+        w.reconcile(specs, 1000);
+        w.finish(b, "ok", 1000);
+        assert_eq!(w.jobs.rows[0].name.as_ref(), "b");
+        assert_eq!(w.jobs.rows[0].last, Some("ok"));
+        assert_eq!(w.jobs.rows[0].due, due);
+        for name in ["d", "e"] {
+            let run = w.advance(2000).pop().unwrap();
+            assert_eq!(run.id.as_ref(), name);
+            w.finish(run, "ok", 2000);
+        }
+        let mut seen = Vec::new();
+        while let Some(run) = w.advance(400000).pop() {
+            seen.push(run.id.to_string());
+            w.finish(run, "ok", 400000);
+        }
+        seen.sort();
+        assert_eq!(seen, ["b", "d", "e"]);
+    }
+    #[test]
     fn revision_fences_inflight_completion_and_queue_is_fifo() {
         let mut w = wheel();
         w.reconcile(
@@ -548,10 +710,10 @@ mod tests {
         );
         assert!(w.advance(2000).is_empty());
         w.finish(first, "failed", 2000);
-        assert_eq!(w.jobs["a"].last, None);
+        assert_eq!(w.jobs.rows[w.jobs.names["a"] as usize].last, None);
         let second = w.advance(2000).pop().unwrap();
-        assert_eq!(second.id, "b");
+        assert_eq!(second.id.as_ref(), "b");
         w.finish(second, "ok", 2000);
-        assert_eq!(w.advance(2000).pop().unwrap().revision, "2");
+        assert_eq!(w.advance(2000).pop().unwrap().revision.as_ref(), "2");
     }
 }

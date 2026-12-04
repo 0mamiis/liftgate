@@ -146,7 +146,7 @@ fn specs<B: AcpBackend>(
     }
     list
 }
-async fn execute<B: AcpBackend>(state: AppState<B>, id: String, revision: String) -> &'static str {
+async fn execute<B: AcpBackend>(state: AppState<B>, id: &str, revision: &str) -> &'static str {
     if id == CLEAN {
         if state.pool.reap_expired_idle_sessions_with_pool(
             crate::telemetry::unix_timestamp_ms(),
@@ -242,6 +242,7 @@ pub async fn run<B: AcpBackend>(
     let ctx = QuotaContext::for_gateway(&state);
     let mut workers = JoinSet::new();
     let mut runs = std::collections::HashMap::new();
+    let mut dispatch = Vec::new();
     let mut reconcile = 0;
     loop {
         if *stop.borrow() {
@@ -278,18 +279,19 @@ pub async fn run<B: AcpBackend>(
         let next = {
             let mut wheel = service.wheel();
             let now = service.now();
-            for run in wheel.advance(now) {
+            wheel.advance_into(now, &mut dispatch);
+            for run in dispatch.drain(..) {
                 let host = updater.clone();
                 let state = state.clone();
                 let id = run.id.clone();
                 let revision = run.revision.clone();
                 let task = workers.spawn(async move {
-                    if id == UPDATE
+                    if id.as_ref() == UPDATE
                         && let Some(host) = host
                     {
                         host.sweep().await
                     } else {
-                        execute(state, id, revision).await.into()
+                        execute(state, &id, &revision).await.into()
                     }
                 });
                 runs.insert(task.id(), run);

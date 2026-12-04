@@ -17,6 +17,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- The gateway scheduler uses a dependency-free hierarchical timer index and reuses dispatch buffers. Dashboard task names and saved scheduling settings are unchanged.
+
 - The Providers dashboard groups instances by driver and shows live requests on their connections. Select an instance to inspect its configuration, check plan quota or test connectivity. Add a sibling with one click. A local same-origin dashboard can request an official Antigravity login terminal for standard profiles.
 - Fresh dashboard instances start with driver defaults and skip retained state directories. Explicit CLI clones no longer inherit Antigravity state-directory flags.
 

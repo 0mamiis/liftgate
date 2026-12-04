@@ -1163,6 +1163,7 @@ version = "0.3.18"
 name = "liftgate-scheduler"
 version = "0.3.18"
 dependencies = [
+ "liftgate-timing-wheel",
  "serde",
 ]
 
@@ -1208,6 +1209,10 @@ dependencies = [
 
 [[package]]
 name = "liftgate-session-aliases"
+version = "0.3.18"
+
+[[package]]
+name = "liftgate-timing-wheel"
 version = "0.3.18"
 
 [[package]]

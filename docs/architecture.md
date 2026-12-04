@@ -188,7 +188,8 @@ working directory.
 | `crates/liftgate-agy-instances` | Revisioned, cancel-safe lifecycle pool for AGY backends. |
 | `crates/liftgate-provider-registry` | `providers.json`, the `0600` credential vault, request routing, session pins and continuation / thinking-signature stores, with typed errors and atomic writes: no async runtime or HTTP |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
-| `crates/liftgate-scheduler` | Monotonic hashed timing wheel, recurring policies, FIFO dispatch, run tokens and bounded history. Depends only on Serde. |
+| `crates/liftgate-timing-wheel` | Dependency-free hierarchical timer index with dense 32-bit IDs and 16-byte nodes. |
+| `crates/liftgate-scheduler` | Recurring policies, FIFO dispatch, run tokens and bounded history over the timer index. |
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy -p /usage`, `codex app-server` `account/rateLimits/read`, `grok` `_x.ai/billing`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
@@ -245,13 +246,16 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 ## Recurring gateway work
 
 The gateway registers a task ID, group and launch revision with the wheel.
-Each timer carries an absolute tick. Its bucket is the tick modulo the slot
-count. Future revolutions stay in the bucket. After a long suspension the
-wheel scans at most one revolution and coalesces missed executions.
+The scheduler maps readable names to dense 32-bit indices. Queues and
+timers use these indices. History and worker handles share immutable names.
+The dashboard shows the logical slot (absolute tick modulo first-ring size).
+Internally, the highest differing bits of cursor and deadline select the ring.
+Far deadlines move down only when their coarse bucket is crossed. Each ring
+is visited at most once per jump, and missed periods coalesce.
 
-Only due timers arm their destructor. Dropping them collects the expired IDs.
-The same advance queues each ID once, samples the next delay and inserts the
-successor. Cancellation, resize and shutdown drop unarmed timers. Resizing
+Expiry creates a short-lived guard with exclusive access to the scheduler.
+Dropping it queues the task once, samples the next delay and arms the successor.
+Cancellation, resize and shutdown never create expiry guards. Resizing
 preserves deadlines and rounds them to the new tick. Running tasks retain a
 concurrency permit until completion. A removed or replaced job cannot inherit
 an old run's result.
@@ -271,3 +275,5 @@ reconciled alongside provider changes. The wheel inherits the fleet interval
 Busy completions replace the next timer with a jittered retry only if the
 task policy has not changed during execution. Older scheduler files acquire
 the new group without losing their settings.
+
+See [timing wheel benchmarks](timing-wheel-benchmarks.md) for costs and limits.

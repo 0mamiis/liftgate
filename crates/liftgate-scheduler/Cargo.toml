@@ -13,6 +13,7 @@ bench-alloc = []
 
 [dependencies]
 serde.workspace = true
+liftgate-timing-wheel.workspace = true
 
 [[bench]]
 name = "wheel"
