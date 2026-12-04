@@ -7,7 +7,7 @@
 
 pub mod agy_manager;
 pub mod auto_update;
-pub mod cli;
+pub use liftgate_cli_args as cli;
 pub mod client;
 pub mod config_sync;
 pub mod daemon;

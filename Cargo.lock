@@ -938,6 +938,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-cli-args"
+version = "0.3.17"
+dependencies = [
+ "clap",
+ "clap_complete",
+ "liftgate-harness",
+ "liftgate-types",
+ "uuid",
+]
+
+[[package]]
 name = "liftgate-codemode-js"
 version = "0.3.17"
 
@@ -957,12 +968,11 @@ dependencies = [
 name = "liftgate-core"
 version = "0.3.17"
 dependencies = [
- "clap",
- "clap_complete",
  "dunce",
  "flate2",
  "libc",
  "liftgate-auto-update",
+ "liftgate-cli-args",
  "liftgate-desktop-catalog",
  "liftgate-harness",
  "liftgate-launcher-history",
@@ -1188,7 +1198,6 @@ name = "liftgate-tui"
 version = "0.3.17"
 dependencies = [
  "clap",
- "clap_complete",
  "comfy-table",
  "crossterm",
  "liftgate-auto-update",

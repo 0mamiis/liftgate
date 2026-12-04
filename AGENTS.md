@@ -23,7 +23,8 @@ Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100
 - `liftgate` → `liftgate-tui`: the thin `[[bin]]` entrypoints `liftgate` and `lg`.
 - `liftgate-tui` → `liftgate-core`, `liftgate-auto-update-tui`: the shared CLI command dispatcher, interactive Ratatui cockpit, and live `lg top` view (compiled once as an `rlib` instead of duplicated across both binaries).
 - `liftgate-auto-update-tui` → `liftgate-auto-update`: the standalone Ratatui Auto-Update Manager UI.
-- `liftgate-core` → `liftgate-server`, `liftgate-harness`, `liftgate-auto-update`: the shared control plane (daemon lifecycle, embedded UI, `lg provider` engine, config sync, terminal/desktop harness launchers, `agy`/proxy management, doctor, self-upgrade).
+- `liftgate-cli-args` → `liftgate-harness`, `liftgate-types` for the shared CLI grammar, native harness argument forwarding, help and shell completions.
+- `liftgate-core` → `liftgate-cli-args`, `liftgate-server`, `liftgate-harness`, `liftgate-auto-update`: the shared control plane (daemon lifecycle, embedded UI, `lg provider` engine, config sync, terminal/desktop harness launchers, `agy`/proxy management, doctor, self-upgrade).
 - `liftgate-auto-update` → `liftgate-harness`: the zero-session-gated idle fleet scheduler, the `auto-update-state.json` ledger and supervised harness updaters. No HTTP, server or TUI dependencies.
 - `liftgate-harness`: synchronous per-harness adapters (`claude/`, `codex/`, `opencode/`, `omp/`, `pi/`, `dsh/`), structure-preserving YAML/TOML/JSON editors, displaced-config ledgers and executable/shim discovery. No async runtime, HTTP or server dependencies.
 - `liftgate-server` → the provider, catalog and telemetry crates below: HTTP/SSE ingress, provider-aware turn runners (`provider_runtime.rs`: stateless HTTP 0-RTT loop and stateful dialect dispatch), ACP transport, the session pool, provider-hosted web activity (no local URL fetch/search) and telemetry.

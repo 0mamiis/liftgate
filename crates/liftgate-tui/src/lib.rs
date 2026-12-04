@@ -18,6 +18,7 @@ use liftgate_core::{
         ClaudeArgs, ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs,
         DoctorArgs, DshArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs,
         StartArgs, TopArgs, UiArgs, UpgradeArgs, invoked_bin_name, normalize_harness_args,
+        write_completions,
     },
     daemon, desktop,
     error::CliError,
@@ -213,9 +214,11 @@ async fn dispatch(
             Ok(0)
         }
         Some(Commands::Completions(args)) => {
-            let target_bin = args.bin.unwrap_or_else(|| bin_name.to_owned());
-            let mut cmd = Cli::command();
-            clap_complete::generate(args.shell, &mut cmd, target_bin, &mut stdout());
+            write_completions(
+                args.shell,
+                args.bin.as_deref().unwrap_or(bin_name),
+                &mut stdout(),
+            );
             Ok(0)
         }
     }

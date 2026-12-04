@@ -1,3 +1,5 @@
+//! Command-line parsing, native harness argument forwarding, and shell completions for `lg` and `liftgate`.
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -27,12 +29,16 @@ pub fn clap_styles() -> Styles {
         .invalid(styling::AnsiColor::Yellow.on_default().bold())
 }
 
+/// Writes a completion script for the executable name the caller invoked.
+pub fn write_completions(shell: Shell, bin_name: &str, output: &mut dyn std::io::Write) {
+    clap_complete::generate(shell, &mut Cli::command(), bin_name, output);
+}
+
 /// Generates shell completion script text for `shell` and executable `bin_name`.
 #[must_use]
 pub fn render_completions(shell: Shell, bin_name: &str) -> String {
-    let mut cmd = Cli::command();
     let mut buf = Vec::with_capacity(4096);
-    clap_complete::generate(shell, &mut cmd, bin_name, &mut buf);
+    write_completions(shell, bin_name, &mut buf);
     String::from_utf8_lossy(&buf).into_owned()
 }
 

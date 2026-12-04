@@ -27,6 +27,7 @@ members = [
     "crates/liftgate-auto-update",
     "crates/liftgate-auto-update-tui",
     "crates/liftgate-server",
+    "crates/liftgate-cli-args",
     "crates/liftgate-core",
     "crates/liftgate-tui",
     "crates/liftgate",
@@ -67,6 +68,7 @@ liftgate-harness = { path = "crates/liftgate-harness", default-features = false 
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }
 liftgate-auto-update-tui = { path = "crates/liftgate-auto-update-tui", default-features = false }
 liftgate-server = { path = "crates/liftgate-server", default-features = false }
+liftgate-cli-args = { path = "crates/liftgate-cli-args" }
 liftgate-core = { path = "crates/liftgate-core", default-features = false }
 liftgate-tui = { path = "crates/liftgate-tui", default-features = false }
 

@@ -192,6 +192,7 @@ working directory.
 | `crates/liftgate-auto-update` | zero-session-gated idle update scheduler, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
+| `crates/liftgate-cli-args` | command-line grammar for `lg` and `liftgate`, harness argument forwarding, help and shell completions |
 | `crates/liftgate-core` | shared control plane: daemon lifecycle, embedded `web/dist`, gateway client, `lg provider`, `agy` & proxy manager, zero-side-effect CLI/GUI launchers, terminal spawner, non-destructive `config` sync, verified self-upgrade |
 | `crates/liftgate-tui` | shared CLI command dispatcher, interactive `ratatui` cockpit TUI, and live `lg top` view |
 | `crates/liftgate` | thin `[[bin]]` entrypoints `liftgate` and `lg` delegating to `liftgate-tui` |
@@ -203,7 +204,8 @@ Dependencies point one way:
 ```text
 liftgate                   -> liftgate-tui -> liftgate-core, liftgate-auto-update-tui
 liftgate-auto-update-tui   -> liftgate-auto-update
-liftgate-core              -> liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-core              -> liftgate-cli-args, liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-cli-args          -> liftgate-harness, liftgate-types
 liftgate-auto-update       -> liftgate-harness
 liftgate-server            -> liftgate-provider-registry, liftgate-provider-http,
                               liftgate-provider-quota, liftgate-provider-stateful,
