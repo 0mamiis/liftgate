@@ -29,7 +29,15 @@ impl Gateway {
 
     fn command(&self, action: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lg"));
-        cmd.arg("--state-dir")
+        cmd.env_clear();
+        for name in ["PATH", "SystemRoot", "WINDIR", "TMPDIR", "TMP", "TEMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.env("HOME", &self.dir)
+            .env("USERPROFILE", &self.dir)
+            .arg("--state-dir")
             .arg(&self.dir)
             .arg(action)
             .env("AGY_GATEWAY_LISTEN", self.addr.to_string())
@@ -38,8 +46,6 @@ impl Gateway {
             .env("AGY_PROXY", "off")
             .env("AGY_AUTO_UPDATE", "false")
             .env("LG_AUTO_UPDATE", "false")
-            .env_remove("AGY_GATEWAY_API_KEY")
-            .env_remove("LIFTGATE_ENDPOINT")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

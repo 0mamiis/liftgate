@@ -2,6 +2,8 @@ use super::*;
 
 // Keep the lock files at stable paths. Removing one while a process still has it open
 // would let a second process lock a different file at the same path.
+pub(crate) const INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(120);
+
 const CONTROL: &str = "daemon-control.lock";
 const OWNER: &str = "daemon-owner.lock";
 
@@ -55,9 +57,13 @@ pub(super) fn active_or_launching(
     paths: &StatePaths,
     state: &DaemonState,
 ) -> Result<bool, CliError> {
-    if state.phase == DaemonPhase::Launching {
-        // A reserved child may still be waiting for the command lock.
-        return Ok(is_pid_alive(state.pid) && is_liftgate_process(state.pid));
+    // A newly reserved child may not have reached claim() yet. An abandoned
+    // reservation must not keep a subsequently recycled PID in STARTING forever.
+    let pending = state.phase == DaemonPhase::Launching
+        && Duration::from_millis(now_unix_ms().saturating_sub(state.started_at_unix_ms))
+            < INITIALIZATION_TIMEOUT;
+    if pending {
+        return Ok(is_pid_alive(state.pid));
     }
     owns_process(paths, state)
 }

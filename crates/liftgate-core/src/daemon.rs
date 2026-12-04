@@ -172,7 +172,7 @@ pub(crate) async fn start_locked(
     };
     if !force_restart && let Some(existing) = live {
         let existing_client = GatewayClient::new(existing.listen, existing.api_key.clone());
-        if existing.phase.is_starting()
+        if existing.phase != DaemonPhase::Legacy
             || existing_client
                 .check_health(Duration::from_millis(800))
                 .await
@@ -202,16 +202,7 @@ pub(crate) async fn start_locked(
                 && existing.max_stored_responses == serve.max_stored_responses
                 && existing.turn_timeout_secs == serve.turn_timeout_secs;
             drop(control);
-            if existing.phase.is_starting() {
-                return wait_for_daemon(state_paths, existing, None, config_matches).await;
-            }
-            let live_model_count = existing_client.fetch_models().await.map_or(0, |m| m.len());
-            return Ok(DaemonStartOutcome {
-                daemon: existing.clone(),
-                already_running: true,
-                config_matches,
-                live_model_count,
-            });
+            return wait_for_daemon(state_paths, existing, None, config_matches).await;
         }
     }
 
@@ -246,8 +237,8 @@ pub(crate) async fn start_locked(
             })?;
         }
     }
-    if existing_daemon.is_some() {
-        stop_locked(state_paths).await?;
+    if let Some(existing) = existing_daemon {
+        stop_instance(state_paths, &existing).await?;
     }
 
     let log_out = state_paths.prepare_log_file_for_spawn()?;
@@ -271,14 +262,16 @@ pub(crate) async fn start_locked(
         cmd.env(ENV_ALLOW_NO_AGY, "1");
     }
     if let Some(value) = serve
-        .agy_auto_update
-        .or(serve.no_agy_auto_update.then_some(false))
+        .no_agy_auto_update
+        .then_some(false)
+        .or(serve.agy_auto_update)
     {
         cmd.env("AGY_AUTO_UPDATE", value.to_string());
     }
     if let Some(value) = serve
-        .lg_auto_update
-        .or(serve.no_lg_auto_update.then_some(false))
+        .no_lg_auto_update
+        .then_some(false)
+        .or(serve.lg_auto_update)
     {
         cmd.env("LG_AUTO_UPDATE", value.to_string());
     }
@@ -361,9 +354,13 @@ async fn wait_for_daemon(
             .read_daemon()?
             .filter(|d| d.pid == expected.pid && d.shutdown_token == expected.shutdown_token)
             .ok_or(CliError::DaemonLaunchCancelled)?;
-        if current.phase == DaemonPhase::Ready
-            && client.check_health(Duration::from_millis(500)).await
-        {
+        let ready = match current.phase {
+            // Legacy reuse already verified health before releasing the control lock.
+            DaemonPhase::Legacy => true,
+            DaemonPhase::Ready => client.check_health(Duration::from_millis(500)).await,
+            DaemonPhase::Launching | DaemonPhase::Starting => false,
+        };
+        if ready {
             return Ok(DaemonStartOutcome {
                 live_model_count: client.fetch_models().await.map_or(0, |m| m.len()),
                 daemon: current,
@@ -383,70 +380,70 @@ async fn wait_for_daemon(
 }
 
 pub async fn stop_daemon(state_paths: &StatePaths) -> Result<StopOutcome, CliError> {
-    let _control = registration::control_lock(state_paths).await?;
-    stop_locked(state_paths).await
+    Ok(StopOutcome {
+        stopped_pid: stop_registered_daemon(state_paths).await?.map(|d| d.pid),
+    })
 }
 
-async fn stop_locked(state_paths: &StatePaths) -> Result<StopOutcome, CliError> {
+/// Return the configuration of the instance actually stopped, so an upgrade restores
+/// that instance even when another controller was active before we acquired the lock.
+pub(crate) async fn stop_registered_daemon(
+    state_paths: &StatePaths,
+) -> Result<Option<DaemonState>, CliError> {
+    let _control = registration::control_lock(state_paths).await?;
     let Some(daemon) = state_paths.read_daemon()? else {
-        return Ok(StopOutcome { stopped_pid: None });
+        return Ok(None);
     };
+    let active = registration::active_or_launching(state_paths, &daemon)?;
+    stop_instance(state_paths, &daemon).await?;
+    Ok(active.then_some(daemon))
+}
 
+async fn stop_instance(state_paths: &StatePaths, daemon: &DaemonState) -> Result<(), CliError> {
     let pid = daemon.pid;
-    if registration::owns_process(state_paths, &daemon)? {
+    if registration::owns_process(state_paths, daemon)? {
         let client = GatewayClient::new(daemon.listen, daemon.api_key.clone());
-        let mut graceful_sent = false;
-        if !daemon.phase.is_starting()
+        let graceful = !daemon.phase.is_starting()
             && !daemon.shutdown_token.is_empty()
             && client
                 .request_shutdown(&daemon.shutdown_token)
                 .await
-                .is_ok()
-        {
-            graceful_sent = true;
+                .is_ok();
+        if graceful {
+            wait_for_exit(state_paths, daemon, Duration::from_secs(5)).await?;
         }
-
-        if graceful_sent {
-            for _ in 0..50 {
-                if !registration::owns_process(state_paths, &daemon)? {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-
-        if registration::owns_process(state_paths, &daemon)?
+        if registration::owns_process(state_paths, daemon)?
             && (daemon.phase != DaemonPhase::Legacy || is_liftgate_process(pid))
         {
             terminate_pid_fallback(pid)?;
-            for _ in 0..20 {
-                if !registration::owns_process(state_paths, &daemon)? {
-                    break;
+            if !wait_for_exit(state_paths, daemon, Duration::from_secs(2)).await? {
+                force_kill_pid_if_needed(pid)?;
+                if !wait_for_exit(state_paths, daemon, Duration::from_secs(1)).await? {
+                    return Err(CliError::DaemonStopFailed {
+                        pid,
+                        source: DaemonStopError::StillAliveAfterSignal,
+                    });
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if registration::owns_process(state_paths, &daemon)? {
-                let _ = force_kill_pid_if_needed(pid);
-                for _ in 0..10 {
-                    if !registration::owns_process(state_paths, &daemon)? {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-            if registration::owns_process(state_paths, &daemon)? {
-                return Err(CliError::DaemonStopFailed {
-                    pid,
-                    source: DaemonStopError::StillAliveAfterSignal,
-                });
             }
         }
     }
 
-    state_paths.remove_daemon()?;
-    Ok(StopOutcome {
-        stopped_pid: Some(pid),
-    })
+    state_paths.remove_daemon()
+}
+
+async fn wait_for_exit(
+    paths: &StatePaths,
+    daemon: &DaemonState,
+    grace: Duration,
+) -> Result<bool, CliError> {
+    let deadline = tokio::time::Instant::now() + grace;
+    while registration::owns_process(paths, daemon)? {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(true)
 }
 
 pub fn serve_args_from_daemon_state(old: &DaemonState) -> ServeArgs {

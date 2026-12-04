@@ -24,7 +24,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::cli::{ServeArgs, normalize_optional_api_key};
-use crate::daemon::{registration::ManagedLaunch, serve_args_from_daemon_state};
+use crate::daemon::{
+    registration::{INITIALIZATION_TIMEOUT, ManagedLaunch},
+    serve_args_from_daemon_state,
+};
 use crate::error::CliError;
 use crate::state::{
     DaemonPhase, StatePaths, format_connect_url, resolve_effective_agy_auto_update,
@@ -158,7 +161,7 @@ pub async fn run_managed_serve(paths: &StatePaths) -> Result<(), CliError> {
         biased;
         () = wait_for_shutdown_signal() => Ok(()),
         result = &mut server => result,
-        initialized = tokio::time::timeout(Duration::from_secs(120), initialized) => {
+        initialized = tokio::time::timeout(INITIALIZATION_TIMEOUT, initialized) => {
             let _ = initialized.map_err(|_| CliError::DaemonInitTimeout)?;
             server.await
         }
