@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use liftgate_server::platform::{canonicalize_clean, split_expanded_path_var};
+use liftgate_executable_path::{canonicalize_clean, split_expanded_path_var};
 use liftgate_types::config::{
     AcpModeId, GatewayEndpoint, GatewayLimits, GatewayTargetMode, ModelId, ProxyUrl,
     is_endpoint_local_keyword,

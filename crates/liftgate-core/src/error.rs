@@ -255,6 +255,9 @@ pub enum DesktopLaunchError {
 
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[error("failed to write shell completions")]
+    CompletionOutput(#[source] std::io::Error),
+
     #[error("invalid gateway configuration")]
     Validation {
         #[from]

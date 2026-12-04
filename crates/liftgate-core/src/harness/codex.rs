@@ -9,7 +9,7 @@ use liftgate_harness::codex::{
     classify_codex_invocation, has_explicit_codex_config_key,
     has_explicit_codex_update_plan_config, toml_inline_string,
 };
-use liftgate_harness::merge_endpoint_no_proxy;
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 
 use crate::cli::{CodexArgs, PLACEHOLDER_API_KEY, normalize_optional_api_key};
 use crate::config_sync::build_offline_codex_catalog_bytes_with_mode;

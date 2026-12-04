@@ -7,20 +7,18 @@ pub(crate) mod tui;
 pub(crate) mod ui;
 
 use std::ffi::OsString;
-use std::io::{IsTerminal as _, stdin, stdout};
+use std::io::{IsTerminal as _, Write as _, stdin, stdout};
 use std::process::ExitCode;
 
 use clap::{CommandFactory as _, FromArgMatches as _};
+use liftgate_cli_args::{
+    AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AutoUpdateArgs, ClaudeArgs,
+    ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs, DoctorArgs, DshArgs,
+    ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs, StartArgs, TopArgs, UiArgs,
+    UpgradeArgs, invoked_bin_name, normalize_harness_args, write_completions,
+};
 use liftgate_core::{
-    agy_manager, auto_update,
-    cli::{
-        AgyArgs, AgyCommand, AgyInstallArgs, AgyLoginArgs, AgyStatusArgs, AutoUpdateArgs,
-        ClaudeArgs, ClaudeDesktopArgs, Cli, CodexAppArgs, CodexArgs, Commands, ConfigArgs,
-        DoctorArgs, DshArgs, ModelsArgs, OmpArgs, OpencodeArgs, PiArgs, RestartArgs, ServeArgs,
-        StartArgs, TopArgs, UiArgs, UpgradeArgs, invoked_bin_name, normalize_harness_args,
-        write_completions,
-    },
-    daemon, desktop,
+    agy_manager, auto_update, daemon, desktop,
     error::CliError,
     serve::{self, ServeReadyInfo},
     state::{StatePaths, resolve_effective_agy_bin},
@@ -214,12 +212,18 @@ async fn dispatch(
             Ok(0)
         }
         Some(Commands::Completions(args)) => {
-            write_completions(
+            let mut output = stdout().lock();
+            match write_completions(
                 args.shell,
                 args.bin.as_deref().unwrap_or(bin_name),
-                &mut stdout(),
-            );
-            Ok(0)
+                &mut output,
+            )
+            .and_then(|()| output.flush())
+            {
+                Ok(()) => Ok(0),
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+                Err(err) => Err(CliError::CompletionOutput(err)),
+            }
         }
     }
 }

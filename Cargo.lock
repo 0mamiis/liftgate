@@ -932,6 +932,7 @@ version = "0.3.17"
 dependencies = [
  "crossterm",
  "liftgate-auto-update",
+ "liftgate-display-format",
  "liftgate-types",
  "ratatui",
  "tokio",
@@ -943,13 +944,17 @@ version = "0.3.17"
 dependencies = [
  "clap",
  "clap_complete",
- "liftgate-harness",
- "liftgate-types",
+ "liftgate-config-defaults",
+ "liftgate-session-aliases",
  "uuid",
 ]
 
 [[package]]
 name = "liftgate-codemode-js"
+version = "0.3.17"
+
+[[package]]
+name = "liftgate-config-defaults"
 version = "0.3.17"
 
 [[package]]
@@ -974,9 +979,13 @@ dependencies = [
  "liftgate-auto-update",
  "liftgate-cli-args",
  "liftgate-desktop-catalog",
+ "liftgate-display-format",
+ "liftgate-executable-path",
  "liftgate-harness",
  "liftgate-launcher-history",
+ "liftgate-proxy-env",
  "liftgate-server",
+ "liftgate-transfer-progress",
  "liftgate-types",
  "serde",
  "serde_json",
@@ -1000,6 +1009,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-display-format"
+version = "0.3.17"
+
+[[package]]
+name = "liftgate-executable-path"
+version = "0.3.17"
+dependencies = [
+ "dunce",
+]
+
+[[package]]
 name = "liftgate-grounding-redirect"
 version = "0.3.17"
 dependencies = [
@@ -1015,7 +1035,9 @@ dependencies = [
 name = "liftgate-harness"
 version = "0.3.17"
 dependencies = [
- "dunce",
+ "liftgate-executable-path",
+ "liftgate-proxy-env",
+ "liftgate-session-aliases",
  "liftgate-types",
  "serde",
  "serde_json",
@@ -1029,6 +1051,7 @@ version = "0.3.17"
 dependencies = [
  "bytes",
  "liftgate-process-group",
+ "liftgate-proxy-env",
  "liftgate-types",
  "serde_json",
  "thiserror",
@@ -1123,18 +1146,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-proxy-env"
+version = "0.3.17"
+
+[[package]]
 name = "liftgate-server"
 version = "0.3.17"
 dependencies = [
  "axum",
  "bytes",
- "dunce",
  "http-body-util",
  "libc",
  "liftgate-acp-banners",
  "liftgate-agy-instances",
  "liftgate-context-capture",
  "liftgate-desktop-catalog",
+ "liftgate-executable-path",
  "liftgate-grounding-redirect",
  "liftgate-launcher-history",
  "liftgate-media-retention",
@@ -1142,6 +1169,7 @@ dependencies = [
  "liftgate-provider-quota",
  "liftgate-provider-registry",
  "liftgate-provider-stateful",
+ "liftgate-proxy-env",
  "liftgate-tool-failures",
  "liftgate-tool-virtualizer",
  "liftgate-types",
@@ -1158,6 +1186,10 @@ dependencies = [
  "uuid",
  "windows-sys",
 ]
+
+[[package]]
+name = "liftgate-session-aliases"
+version = "0.3.17"
 
 [[package]]
 name = "liftgate-tool-failures"
@@ -1190,6 +1222,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-transfer-progress"
+version = "0.3.17"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "liftgate-ts-sdk-compact"
 version = "0.3.17"
 
@@ -1202,8 +1241,11 @@ dependencies = [
  "crossterm",
  "liftgate-auto-update",
  "liftgate-auto-update-tui",
+ "liftgate-cli-args",
  "liftgate-core",
+ "liftgate-display-format",
  "liftgate-server",
+ "liftgate-transfer-progress",
  "liftgate-types",
  "owo-colors",
  "ratatui",
@@ -1219,6 +1261,7 @@ name = "liftgate-types"
 version = "0.3.17"
 dependencies = [
  "liftgate-codemode-js",
+ "liftgate-config-defaults",
  "liftgate-prompt-compact",
  "liftgate-tool-parser",
  "serde",

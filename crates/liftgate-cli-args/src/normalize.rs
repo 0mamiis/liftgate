@@ -2,10 +2,11 @@
 
 use std::ffi::OsString;
 
-use liftgate_harness::{
-    claude::rewrite_claude_session_aliases, codex::rewrite_codex_session_aliases,
-    omp::rewrite_omp_session_aliases, opencode::rewrite_opencode_session_aliases,
-    pi::rewrite_pi_session_aliases,
+use clap::CommandFactory as _;
+
+use liftgate_session_aliases::{
+    rewrite_claude_session_aliases, rewrite_codex_session_aliases, rewrite_omp_session_aliases,
+    rewrite_opencode_session_aliases, rewrite_pi_session_aliases,
 };
 
 /// Normalizes `liftgate claude ...` and `liftgate codex ...` argv sequences so callers can pass
@@ -562,32 +563,9 @@ fn all_tokens_are_liftgate_flags(
 }
 
 fn find_subcommand_index(args: &[OsString]) -> Option<usize> {
-    const TOP_VALUE_FLAGS: &[&str] = &[
-        "--state-dir",
-        "--listen",
-        "--ui-listen",
-        "--agy-bin",
-        "--default-model",
-        "--acp-mode",
-        "--acp-cwd",
-        "--api-key",
-        "--ui-dir",
-        "--agy-proxy",
-        "--agy-auto-update",
-        "--lg-auto-update",
-        "--vision-offload",
-        "--mcp-tool-bridge",
-        "--low-cache-capture-payload",
-        "--max-low-cache-records",
-        "--low-cache-threshold-pct",
-        "--max-line-bytes",
-        "--max-body-bytes",
-        "--channel-capacity",
-        "--max-idle-sessions",
-        "--max-stored-responses",
-        "--turn-timeout-secs",
-    ];
-
+    // Most invocations start directly with a subcommand. Consult the actual root
+    // grammar only when an option before it might consume the following token.
+    let grammar = std::cell::OnceCell::new();
     let mut idx = 1usize;
     while let Some(tok) = args.get(idx) {
         let s = tok.to_str()?;
@@ -597,7 +575,13 @@ fn find_subcommand_index(args: &[OsString]) -> Option<usize> {
         if !s.starts_with('-') {
             return Some(idx);
         }
-        if TOP_VALUE_FLAGS.contains(&s) {
+        if let Some(long) = s.strip_prefix("--")
+            && !long.contains('=')
+            && grammar
+                .get_or_init(super::Cli::command)
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(long) && arg.get_action().takes_values())
+        {
             idx += 2;
             continue;
         }

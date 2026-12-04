@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+liftgate-cli-args.workspace = true
+liftgate-transfer-progress.workspace = true
+liftgate-display-format.workspace = true
 liftgate-auto-update = { workspace = true }
 liftgate-auto-update-tui = { workspace = true }
 liftgate-core = { workspace = true }

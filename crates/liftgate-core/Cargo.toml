@@ -11,6 +11,10 @@ repository.workspace = true
 default = []
 
 [dependencies]
+liftgate-transfer-progress.workspace = true
+liftgate-proxy-env.workspace = true
+liftgate-display-format.workspace = true
+liftgate-executable-path.workspace = true
 liftgate-cli-args.workspace = true
 liftgate-launcher-history.workspace = true
 liftgate-desktop-catalog.workspace = true

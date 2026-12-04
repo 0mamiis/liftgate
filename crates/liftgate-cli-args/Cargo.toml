@@ -10,6 +10,6 @@ repository.workspace = true
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
-liftgate-harness.workspace = true
-liftgate-types.workspace = true
+liftgate-session-aliases.workspace = true
+liftgate-config-defaults.workspace = true
 uuid.workspace = true

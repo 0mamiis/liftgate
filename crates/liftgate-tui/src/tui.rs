@@ -37,7 +37,7 @@ use tokio::task::JoinSet;
 use crate::ui::{
     format_duration_secs, format_latency_ms, format_relative_ms, format_tokens, format_utc_hms,
 };
-use liftgate_core::cli::{RestartArgs, ServeArgs, TopArgs};
+use liftgate_cli_args::{RestartArgs, ServeArgs, TopArgs};
 use liftgate_core::client::{DiscoveredModel, GatewayClient};
 use liftgate_core::config_sync::resolve_fast_model;
 use liftgate_core::daemon::{

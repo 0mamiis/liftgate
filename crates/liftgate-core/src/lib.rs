@@ -13,7 +13,7 @@ pub mod config_sync;
 pub mod daemon;
 pub mod desktop;
 pub mod error;
-pub mod format;
+pub use liftgate_display_format as format;
 pub mod harness;
 pub mod provider_cmd;
 pub mod serve;

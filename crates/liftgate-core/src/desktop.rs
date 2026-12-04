@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use liftgate_harness::merge_endpoint_no_proxy;
-use liftgate_server::platform::{canonicalize_clean, is_executable_file, split_expanded_path_var};
+use liftgate_executable_path::{canonicalize_clean, is_executable_file, split_expanded_path_var};
+use liftgate_proxy_env::merge_endpoint_no_proxy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;

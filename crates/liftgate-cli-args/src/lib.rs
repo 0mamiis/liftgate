@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::{Styles, styling};
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use liftgate_types::config::{
+use liftgate_config_defaults::{
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IDLE_SESSIONS,
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_STORED_RESPONSES, DEFAULT_TURN_TIMEOUT_SECS,
 };
@@ -29,17 +29,27 @@ pub fn clap_styles() -> Styles {
         .invalid(styling::AnsiColor::Yellow.on_default().bold())
 }
 
+fn completion_script(shell: Shell, bin_name: &str) -> Vec<u8> {
+    // Some clap_complete generators panic on a failed write, even via try_generate.
+    // Generate into memory, then expose only the caller's fallible write.
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), bin_name, &mut buf);
+    buf
+}
+
 /// Writes a completion script for the executable name the caller invoked.
-pub fn write_completions(shell: Shell, bin_name: &str, output: &mut dyn std::io::Write) {
-    clap_complete::generate(shell, &mut Cli::command(), bin_name, output);
+pub fn write_completions(
+    shell: Shell,
+    bin_name: &str,
+    output: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    output.write_all(&completion_script(shell, bin_name))
 }
 
 /// Generates shell completion script text for `shell` and executable `bin_name`.
 #[must_use]
 pub fn render_completions(shell: Shell, bin_name: &str) -> String {
-    let mut buf = Vec::with_capacity(4096);
-    write_completions(shell, bin_name, &mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    String::from_utf8_lossy(&completion_script(shell, bin_name)).into_owned()
 }
 
 mod harness_args;
