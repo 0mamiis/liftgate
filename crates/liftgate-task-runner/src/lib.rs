@@ -31,26 +31,21 @@ impl Runner {
     }
     /// Drive the shared clock and hand admitted work to Tokio.
     pub fn advance_to(&mut self, scheduler: &mut Scheduler, now: u64) {
-        let mut runs = std::mem::take(&mut self.dispatch);
-        scheduler.advance_into(now, &mut runs);
-        for run in runs.drain(..) {
-            self.submit(run);
+        scheduler.advance_into(now, &mut self.dispatch);
+        for run in self.dispatch.drain(..) {
+            let callback = self.handlers.get(run.group.as_ref()).cloned();
+            let args = Invocation {
+                id: run.id.clone(),
+                revision: run.revision.clone(),
+            };
+            let worker = self.workers.spawn(async move {
+                match callback {
+                    Some(callback) => callback(args).await,
+                    None => "failed".into(),
+                }
+            });
+            self.tokens.insert(worker.id(), run);
         }
-        self.dispatch = runs;
-    }
-    fn submit(&mut self, run: Run) {
-        let callback = self.handlers.get(run.group.as_ref()).cloned();
-        let args = Invocation {
-            id: run.id.clone(),
-            revision: run.revision.clone(),
-        };
-        let worker = self.workers.spawn(async move {
-            match callback {
-                Some(callback) => callback(args).await,
-                None => "failed".into(),
-            }
-        });
-        self.tokens.insert(worker.id(), run);
     }
     /// Cancel-safe. Panicking callbacks still return their admission token.
     pub async fn next(&mut self) -> Option<(Run, Completion)> {

@@ -12,6 +12,7 @@ default = []
 bench-alloc = []
 
 [dependencies]
+indexmap.workspace = true
 serde.workspace = true
 liftgate-timing-wheel.workspace = true
 

@@ -246,6 +246,8 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 
 ## Recurring gateway work
 
+See the [design and worked example](timing-wheel-design.md) for the call chain, ownership and timing guarantees.
+
 The ownership model comes from [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h)
 and its [bucket rotation](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.cc).
 `ReferenceWheel<T>` accepts an arbitrary `Arc<T>` via `insert(delay, &entry)` for both

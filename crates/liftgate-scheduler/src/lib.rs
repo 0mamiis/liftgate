@@ -2,7 +2,7 @@
 //! Executors own the work and report completion using the returned run token.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     hash::{BuildHasher, RandomState},
     num::NonZeroU64,
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -94,15 +94,13 @@ pub struct Spec {
 #[derive(Serialize)]
 pub struct Job {
     #[serde(skip)]
-    ticket: Option<Ticket<Recurring>>,
+    ticket: Option<Ticket>,
     #[serde(skip)]
     callback: Arc<Recurring>,
     #[serde(skip)]
     observed: Option<Weak<Occurrence>>,
     #[serde(skip)]
     occurrence: u64,
-    #[serde(skip)]
-    name: Arc<str>,
     #[serde(skip)]
     revision: Arc<str>,
     #[serde(skip)]
@@ -226,19 +224,43 @@ pub struct Run {
     token: u64,
 }
 
-#[derive(Default)]
-struct Jobs {
-    rows: Vec<Job>,
-    names: HashMap<Arc<str>, u32>,
+#[derive(Default, Serialize)]
+struct History {
+    events: VecDeque<Event>,
+    seq: u64,
 }
-impl Serialize for Jobs {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(self.rows.iter().map(|j| (&j.name, j)))
+impl History {
+    fn record(&mut self, job: Option<&Job>, kind: &'static str, at: u64) -> &mut Event {
+        self.seq += 1;
+        if self.events.len() == 128 {
+            self.events.pop_front();
+        }
+        let bucket = job.and_then(|j| j.bucket);
+        self.events.push_back_mut(Event {
+            initial: matches!(kind, "scheduled" | "queued") && job.is_some_and(|j| j.initial),
+            seq: self.seq,
+            from: matches!(kind, "queued" | "skipped" | "removed" | "paused")
+                .then_some(bucket)
+                .flatten(),
+            to: matches!(kind, "scheduled" | "cascade")
+                .then_some(bucket)
+                .flatten(),
+            details: None,
+            at,
+            id: job.map_or_else(|| Arc::from(""), |j| Arc::clone(&j.callback.name)),
+            kind: if kind == "scheduled" && job.is_some_and(|j| j.retry) {
+                "retry"
+            } else {
+                kind
+            },
+            due: job.and_then(|j| j.due),
+            jitter: job.map_or(0, |j| j.jitter),
+        })
     }
 }
+type Jobs = indexmap::IndexMap<Arc<str>, Job>;
 struct Active {
     token: u64,
-    key: Option<u32>,
     name: Arc<str>,
 }
 #[derive(Serialize)]
@@ -250,13 +272,13 @@ struct Agenda {
     config: Arc<Config>,
     cursor: u64,
     jobs: Jobs,
-    events: VecDeque<Event>,
-    seq: u64,
+    #[serde(flatten)]
+    history: History,
     geometry_seq: u64,
     #[serde(rename = "levels", serialize_with = "levels")]
     timers: Clock,
     #[serde(skip)]
-    queue: VecDeque<u32>,
+    queue: VecDeque<Arc<Recurring>>,
     #[serde(skip)]
     active: Vec<Active>,
     #[serde(skip)]
@@ -296,8 +318,7 @@ impl Scheduler {
                 cursor: 0,
                 geometry_seq: 0,
                 jobs: Jobs::default(),
-                events: VecDeque::new(),
-                seq: 0,
+                history: History::default(),
                 queue: VecDeque::new(),
                 active: Vec::new(),
                 random: RandomState::new(),
@@ -315,16 +336,14 @@ impl Scheduler {
     /// Observe the registered callback across renewals. No allocation.
     pub fn watch_task(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
         let state = self.state();
-        let id = *state.jobs.names.get(name)?;
-        Some(Arc::downgrade(&state.jobs.rows.get(id as usize)?.callback))
+        Some(Arc::downgrade(&state.jobs.get(name)?.callback))
     }
     /// Observe a single occurrence. The first observer allocates its shared
     /// lease. Holding it past expiry defers both delivery and renewal.
     pub fn watch(&self, name: &str) -> Option<Weak<impl Send + Sync + use<>>> {
         let mut state = self.state();
         let Agenda { jobs, timers, .. } = &mut *state;
-        let id = *jobs.names.get(name)?;
-        let job = jobs.rows.get_mut(id as usize)?;
+        let job = jobs.get_mut(name)?;
         if let Some(weak) = &job.observed {
             return Some(weak.clone());
         }
@@ -339,9 +358,11 @@ impl Scheduler {
         self.state().candidate(edit)
     }
     pub fn configure(&mut self, config: Config, now: u64) {
-        self.state().configure(config, now);
-        let config = self.state().config.clone();
-        self.config = config;
+        self.config = {
+            let mut state = self.state();
+            state.configure(config, now);
+            state.config.clone()
+        };
     }
     pub fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
         if specs.len() < self.elapsed.capacity() / 4 {
@@ -391,7 +412,7 @@ impl Agenda {
             }
             Edit::Group { id, policy } => *c.defaults.get_mut(&id)? = policy,
             Edit::Task { id, policy } => {
-                self.jobs.names.get(id.as_str())?;
+                self.jobs.get(id.as_str())?;
                 c.overrides.insert(id, policy);
             }
             Edit::Reset { id } => {
@@ -400,84 +421,22 @@ impl Agenda {
         }
         c.valid().then_some(c)
     }
-    fn record(&mut self, id: u32, kind: &'static str, at: u64) {
-        let job = self.jobs.rows.get(id as usize);
-        let bucket = job.and_then(|j| j.bucket);
-        let from = matches!(kind, "queued" | "skipped" | "removed" | "paused")
-            .then_some(bucket)
-            .flatten();
-        let to = (kind == "scheduled").then_some(bucket).flatten();
-        Self::event(&mut self.events, &mut self.seq, job, kind, at, from, to);
-    }
-    fn event(
-        events: &mut VecDeque<Event>,
-        seq: &mut u64,
-        job: Option<&Job>,
-        kind: &'static str,
-        at: u64,
-        from: Option<Address>,
-        to: Option<Address>,
-    ) {
-        *seq += 1;
-        if events.len() == 128 {
-            events.pop_front();
-        }
-        events.push_back(Event {
-            initial: matches!(kind, "scheduled" | "queued") && job.is_some_and(|j| j.initial),
-            seq: *seq,
-            from,
-            to,
-            details: None,
-            at,
-            id: job.map_or_else(|| Arc::from(""), |j| Arc::clone(&j.name)),
-            kind: if kind == "scheduled" && job.is_some_and(|j| j.retry) {
-                "retry"
-            } else {
-                kind
-            },
-            due: job.and_then(|j| j.due),
-            jitter: job.map_or(0, |j| j.jitter),
-        });
-    }
-    fn insert(&mut self, id: u32, deadline: u64, now: u64) {
+    fn place(&mut self, id: usize, deadline: u64, now: u64, placement: Placement) {
         let tick = deadline.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-        self.disarm(id);
-        let Some(job) = self.jobs.rows.get(id as usize) else {
+        let Some((_, j)) = self.jobs.get_index_mut(id) else {
             return;
         };
-        let occurrence = self.seq + 1;
-        let placement = Placement::Inline(Occurrence {
-            token: occurrence,
-            due: OnceLock::new(),
-        });
-        let Some((ticket, bucket)) = self.timers.renew_at(tick, placement, &job.callback) else {
-            return;
-        };
-        if let Some(j) = self.jobs.rows.get_mut(id as usize) {
-            j.occurrence = occurrence;
+        if let Some((ticket, bucket)) = self.timers.renew_at(tick, placement, &j.callback) {
             j.ticket = Some(ticket);
             j.bucket = Some(bucket);
             j.deadline = Some(deadline);
             j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
-        }
-        self.record(id, "scheduled", now);
-    }
-    fn disarm(&mut self, id: u32) {
-        if let Some(j) = self.jobs.rows.get_mut(id as usize) {
-            j.occurrence = 0;
-            j.released_from = None;
-            j.observed = None;
-            if let Some(ticket) = j.ticket.take() {
-                self.timers.remove(&ticket);
-            }
+            self.history.record(Some(j), "scheduled", now);
         }
     }
     /// The recurring policy is the only callback that schedules a successor.
     fn on_period(&mut self, name: &str, occurrence: u64) {
-        let Some(&id) = self.jobs.names.get(name) else {
-            return;
-        };
-        let Some(j) = self.jobs.rows.get_mut(id as usize) else {
+        let Some((id, _, j)) = self.jobs.get_full_mut(name) else {
             return;
         };
         if j.occurrence != occurrence {
@@ -487,27 +446,31 @@ impl Agenda {
         j.bucket = j.released_from.take();
         if j.running.is_none() && !j.queued {
             j.queued = true;
-            self.queue.push_back(id);
-            self.record(id, "queued", self.now);
+            self.queue.push_back(j.callback.clone());
+            self.history.record(Some(j), "queued", self.now);
         } else {
-            self.record(id, "skipped", self.now);
+            self.history.record(Some(j), "skipped", self.now);
         }
         self.renew(id, self.now, None);
     }
-    fn renew(&mut self, id: u32, now: u64, delay_override: Option<Delay>) {
-        let Some(j) = self.jobs.rows.get_mut(id as usize) else {
+    fn renew(&mut self, id: usize, now: u64, delay_override: Option<Delay>) {
+        let Some((_, j)) = self.jobs.get_index_mut(id) else {
             return;
         };
+        if let Some(ticket) = j.ticket.take() {
+            self.timers.remove(&ticket);
+        }
+        j.observed = None;
+        j.released_from = None;
+        j.occurrence = self.history.seq + 1;
         j.retry = j.policy.enabled && matches!(delay_override, Some(Delay::Retry(_)));
         j.initial = j.policy.enabled && matches!(delay_override, Some(Delay::Initial(_)));
         if !j.policy.enabled {
             j.deadline = None;
             j.due = None;
             j.jitter = 0;
-            self.record(id, "paused", now);
-            if let Some(j) = self.jobs.rows.get_mut(id as usize) {
-                j.bucket = None;
-            }
+            self.history.record(Some(j), "paused", now);
+            j.bucket = None;
             return;
         }
         let secs = match delay_override {
@@ -519,14 +482,14 @@ impl Agenda {
         j.jitter = if max == 0 {
             0
         } else {
-            (self.random.hash_one((id, self.seq)) % u64::from(max + 1)) as u32
+            (self.random.hash_one((id, self.history.seq)) % u64::from(max + 1)) as u32
         };
         let delay = 1000 * (u64::from(secs) + u64::from(j.jitter));
-        self.insert(
-            id,
-            (now / self.config.tick_ms * self.config.tick_ms).saturating_add(delay),
-            now,
-        );
+        let placement = Placement::Inline(Occurrence {
+            token: j.occurrence,
+            due: OnceLock::new(),
+        });
+        self.place(id, now.saturating_add(delay), now, placement);
     }
     /// Rebucket absolute deadlines without firing superseded timers.
     pub fn configure(&mut self, config: Config, now: u64) {
@@ -542,19 +505,19 @@ impl Agenda {
             };
 
             previous = Some(std::mem::replace(&mut self.timers, timers));
-            self.geometry_seq = self.seq + 1;
-            for j in &mut self.jobs.rows {
+            self.geometry_seq = self.history.seq + 1;
+            for j in self.jobs.values_mut() {
                 j.bucket = None;
                 j.released_from = None;
             }
         }
         self.config = Arc::new(config);
-        self.record(u32::MAX, "configured", now);
-        for id in 0..self.jobs.rows.len() as u32 {
-            let Some(j) = self.jobs.rows.get_mut(id as usize) else {
+        self.history.record(None, "configured", now);
+        for id in 0..self.jobs.len() {
+            let Some((_, j)) = self.jobs.get_index_mut(id) else {
                 continue;
             };
-            let Some(policy) = self.config.policy(&j.name, &j.group) else {
+            let Some(policy) = self.config.policy(&j.callback.name, &j.group) else {
                 continue;
             };
             if policy != j.policy {
@@ -566,103 +529,63 @@ impl Agenda {
                 j.epoch += 1;
                 j.policy = policy;
                 j.queued = false;
-                self.disarm(id);
                 self.renew(id, now, first.map(Delay::Initial));
             } else if let Some(old) = previous.as_mut()
                 && let Some(d) = j.deadline
-                && let Some((placement, timer)) = j.ticket.as_ref().and_then(|t| old.remove(t))
+                && let Some((placement, _)) = j.ticket.take().and_then(|t| old.remove(&t))
             {
-                let tick = d.div_ceil(self.config.tick_ms).max(self.cursor + 1);
-                if let Some((ticket, bucket)) = self.timers.schedule_at(tick, placement, timer) {
-                    j.ticket = Some(ticket);
-                    j.bucket = Some(bucket);
-                    j.due = NonZeroU64::new(tick.saturating_mul(self.config.tick_ms));
-                    self.record(id, "scheduled", now);
-                }
+                self.place(id, d, now, placement);
             }
         }
         self.queue
-            .retain(|id| self.jobs.rows.get(*id as usize).is_some_and(|j| j.queued));
+            .retain(|id| self.jobs.get(&id.name).is_some_and(|j| j.queued));
     }
 
-    /// Compact dense indices in order. Queue references are translated once,
-    /// and active tokens are rebound by name after registration.
-    fn compact(&mut self) {
-        let rows = &mut self.jobs.rows;
-        let names = &mut self.jobs.names;
-        if names.is_empty() {
-            rows.clear();
-            self.queue.clear();
-            if let Some(empty) = Clock::new(self.config.slots, self.cursor) {
-                self.timers = empty;
-            }
-            return;
-        }
-        let mut next = 0;
-        // Routes have their own stable tickets. Moving a dashboard row
-        // never touches a timer or invalidates an external lease.
-        for j in rows.iter() {
-            if let Some(key) = names.get_mut(&j.name) {
-                *key = next;
-                next += 1;
-            }
-        }
-        self.queue.retain_mut(|id| {
-            let key = rows.get(*id as usize).and_then(|j| names.get(&j.name));
-            if let Some(key) = key {
-                *id = *key;
-                true
-            } else {
-                false
-            }
-        });
-        rows.retain(|j| names.contains_key(&j.name));
-    }
-    pub fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
-        let Ok(_) = u32::try_from(specs.len()) else {
-            return;
-        };
-        for id in 0..self.jobs.rows.len() as u32 {
-            let Some(j) = self.jobs.rows.get(id as usize) else {
-                continue;
-            };
-            if specs.get(j.name.as_ref()).is_some_and(|s| {
+    fn reconcile(&mut self, specs: BTreeMap<String, Spec>, now: u64) {
+        let previous = self.jobs.len();
+        self.jobs.retain(|name, j| {
+            if specs.get(name.as_ref()).is_some_and(|s| {
                 s.group == j.group.as_ref()
                     && s.revision == j.revision.as_ref()
                     && s.initial_secs == j.initial_secs
             }) {
-                continue;
+                return true;
             }
-            self.jobs.names.remove(&j.name);
-            self.disarm(id);
-            self.record(id, "removed", now);
+            if let Some(ticket) = j.ticket.take() {
+                self.timers.remove(&ticket);
+            }
+            self.history.record(Some(j), "removed", now);
+            false
+        });
+        if previous != self.jobs.len() {
+            self.queue
+                .retain(|entry| self.jobs.contains_key(&entry.name));
+            if self.jobs.is_empty()
+                && let Some(empty) = Clock::new(self.config.slots, self.cursor)
+            {
+                self.timers = empty;
+            }
         }
-        if self.jobs.names.len() != self.jobs.rows.len() {
-            self.compact();
+        if self.jobs.is_empty() {
+            self.jobs.reserve_exact(specs.len());
         }
-        let extra = specs.len().saturating_sub(self.jobs.rows.len());
-        self.jobs.rows.reserve(extra);
-        self.jobs.names.reserve(extra);
-
         for (name, spec) in specs {
-            if self.jobs.names.contains_key(name.as_str()) {
+            if self.jobs.contains_key(name.as_str()) {
                 continue;
             }
             let Some(policy) = self.config.policy(&name, &spec.group) else {
                 continue;
             };
-            let id = self.jobs.rows.len() as u32;
+            let id = self.jobs.len();
             let name: Arc<str> = name.into();
-            self.jobs.names.insert(Arc::clone(&name), id);
-            self.jobs.rows.push(Job {
+            let job = Job {
                 ticket: None,
                 callback: Arc::new(Recurring {
-                    name: name.clone(),
+                    name,
                     owner: self.owner.clone(),
                 }),
                 observed: None,
                 occurrence: 0,
-                name,
                 revision: spec.revision.into(),
                 initial_secs: spec.initial_secs,
                 group: spec.group.into(),
@@ -681,17 +604,14 @@ impl Agenda {
                 deadline: None,
                 due: None,
                 jitter: 0,
-            });
-            self.record(id, "added", now);
+            };
+            self.history.record(Some(&job), "added", now);
+            self.jobs.insert(job.callback.name.clone(), job);
             self.renew(id, now, spec.initial_secs.map(Delay::Initial));
         }
-        for a in &mut self.active {
-            a.key = self.jobs.names.get(&a.name).copied();
-        }
-        let len = self.jobs.rows.len();
-        if len < self.jobs.rows.capacity() / 4 {
-            self.jobs.rows.shrink_to_fit();
-            self.jobs.names.shrink_to_fit();
+        let len = self.jobs.len();
+        if len < self.jobs.capacity() / 4 {
+            self.jobs.shrink_to_fit();
             self.queue.shrink_to(len);
         }
     }
@@ -701,10 +621,7 @@ impl Agenda {
         self.timers.advance_with(
             now / self.config.tick_ms,
             |_, callback, address| {
-                let Some(&id) = self.jobs.names.get(&callback.name) else {
-                    return;
-                };
-                if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+                if let Some(j) = self.jobs.get_mut(&callback.name) {
                     let Some(address) = address else {
                         j.released_from = j.bucket.take();
                         j.due = None;
@@ -712,15 +629,7 @@ impl Agenda {
                         return;
                     };
                     let from = j.bucket.replace(address);
-                    Self::event(
-                        &mut self.events,
-                        &mut self.seq,
-                        Some(j),
-                        "cascade",
-                        now,
-                        from,
-                        Some(address),
-                    );
+                    self.history.record(Some(j), "cascade", now).from = from;
                 }
             },
             |placement, callback| {
@@ -737,33 +646,32 @@ impl Agenda {
             if self.active.len() >= self.config.concurrency {
                 break;
             }
-            let Some(id) = self.queue.pop_front() else {
+            let Some(entry) = self.queue.pop_front() else {
                 break;
             };
-            if self.active.iter().any(|a| a.key == Some(id)) {
-                self.queue.push_back(id);
+            if self.active.iter().any(|a| a.name == entry.name) {
+                self.queue.push_back(entry);
                 continue;
             }
-            self.record(id, "running", now);
-            if let Some(j) = self.jobs.rows.get_mut(id as usize) {
+            if let Some(j) = self.jobs.get_mut(&entry.name) {
+                self.history.record(Some(j), "running", now);
                 j.queued = false;
-                j.running = NonZeroU64::new(self.seq);
+                j.running = NonZeroU64::new(self.history.seq);
                 self.active.push(Active {
-                    key: Some(id),
-                    token: self.seq,
-                    name: Arc::clone(&j.name),
+                    token: self.history.seq,
+                    name: Arc::clone(&j.callback.name),
                 });
                 runs.push(Run {
                     group: j.group.clone(),
-                    id: Arc::clone(&j.name),
-                    token: self.seq,
+                    id: Arc::clone(&j.callback.name),
+                    token: self.history.seq,
                     epoch: j.epoch,
                     revision: Arc::clone(&j.revision),
                 });
             }
         }
     }
-    pub fn finish(&mut self, run: Run, result: impl Into<Completion>, now: u64) {
+    fn finish(&mut self, run: Run, result: Completion, now: u64) {
         let Some(pos) = self
             .active
             .iter()
@@ -771,14 +679,11 @@ impl Agenda {
         else {
             return;
         };
-        let Some(id) = self.active.swap_remove(pos).key else {
-            return;
-        };
-        if let Some(j) = self.jobs.rows.get_mut(id as usize)
+        self.active.swap_remove(pos);
+        if let Some((id, _, j)) = self.jobs.get_full_mut(&run.id)
             && j.running == NonZeroU64::new(run.token)
         {
             j.running = None;
-            let result = result.into();
             j.last = Some(result.status);
             let details = result.details.map(Arc::new);
             j.details = details.clone();
@@ -790,12 +695,8 @@ impl Agenda {
             if result.retry_secs.is_none() {
                 j.completed += 1;
             }
-            self.record(id, result.status, now);
-            if let Some(event) = self.events.back_mut() {
-                event.details = details;
-            }
+            self.history.record(Some(j), result.status, now).details = details;
             if let Some(delay) = retry {
-                self.disarm(id);
                 self.renew(id, now, Some(Delay::Retry(delay)));
             }
         }
@@ -820,6 +721,60 @@ mod tests {
         w
     }
     #[test]
+    fn documented_route_1392() {
+        let config = Config::new(BTreeMap::from([("g".into(), Policy::every(1392, 0))]));
+        let mut w = Scheduler::new(config).unwrap();
+        let mut task = spec("1");
+        task.initial_secs = None;
+        w.reconcile(BTreeMap::from([("a".into(), task)]), 0);
+        assert_eq!(w.state().jobs[0].bucket, Some([2, 21]));
+        assert!(w.advance(1_344_000).is_empty());
+        assert_eq!(w.state().jobs[0].bucket, Some([1, 48]));
+        let run = w.advance(1_392_000).pop().unwrap();
+        assert_eq!(w.state().jobs[0].due.unwrap().get(), 2_784_000);
+        w.finish(run, "ok", 1_392_000);
+        let state = w.state();
+        let events: Vec<_> = state.history.events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            events,
+            [
+                "added",
+                "scheduled",
+                "cascade",
+                "queued",
+                "scheduled",
+                "running",
+                "ok"
+            ]
+        );
+    }
+    #[test]
+    fn fractional_start_never_shortens_a_period_or_retry() {
+        let mut w = Scheduler::new(Config::new(BTreeMap::from([(
+            "g".into(),
+            Policy::every(1392, 0),
+        )])))
+        .unwrap();
+        let now = 748_686;
+        w.tick(now);
+        let mut task = spec("1");
+        task.initial_secs = None;
+        w.reconcile(BTreeMap::from([("a".into(), task)]), now);
+        assert!(w.advance(2_140_999).is_empty());
+        let run = w.advance(2_141_000).pop().unwrap();
+        w.finish(
+            run,
+            Completion {
+                status: "busy",
+                retry_secs: Some(60),
+                details: None,
+            },
+            2_141_200,
+        );
+        assert!(w.advance(2_201_999).is_empty());
+        assert_eq!(w.advance(2_202_000).len(), 1);
+    }
+    #[test]
     fn lease_survives_resize_and_renews_only_on_last_release() {
         let mut w = wheel();
         let task = w.watch_task("a").unwrap();
@@ -830,12 +785,12 @@ mod tests {
         w.configure(c, 0);
         assert!(first.ptr_eq(&w.watch("a").unwrap()));
         assert!(w.advance(1000).is_empty());
-        assert!(w.state().jobs.rows[0].bucket.is_none());
+        assert!(w.state().jobs[0].bucket.is_none());
         std::thread::spawn(move || drop(lease)).join().unwrap();
         assert!(first.upgrade().is_none());
         assert!(task.ptr_eq(&w.watch_task("a").unwrap()));
         assert!(w.watch("a").unwrap().upgrade().is_some());
-        assert!(w.state().jobs.rows[0].queued);
+        assert!(w.state().jobs[0].queued);
     }
     #[test]
     fn remove_disarms_a_held_expired_callback() {
@@ -852,11 +807,11 @@ mod tests {
     fn drop_renews_across_revolutions_and_coalesces_after_sleep() {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
-        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
+        let due = w.state().jobs[0].due.map(NonZeroU64::get).unwrap();
         assert!((301000..=331000).contains(&due));
         assert!(w.advance(due - 1).is_empty());
         assert!(w.advance(due).is_empty());
-        assert!(w.state().events.iter().any(|e| e.kind == "skipped"));
+        assert!(w.state().history.events.iter().any(|e| e.kind == "skipped"));
         w.finish(run, "ok", due);
         for n in 1..100 {
             let now = n * 1_000_000;
@@ -864,7 +819,7 @@ mod tests {
             assert!(w.advance(now).is_empty());
             w.finish(run, "ok", now);
         }
-        assert_eq!(w.state().events.len(), 128);
+        assert_eq!(w.state().history.events.len(), 128);
     }
     #[test]
     fn busy_retry_replaces_regular_timer_and_respects_live_edits() {
@@ -876,12 +831,12 @@ mod tests {
         };
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, retry(), 1000);
-        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
+        let due = w.state().jobs[0].due.map(NonZeroU64::get).unwrap();
         assert!((61000..=91000).contains(&due));
-        assert!(w.state().jobs.rows[0].retry);
-        assert_eq!(w.state().jobs.rows[0].completed, 0);
-        assert!(!w.state().jobs.rows[0].initial);
-        assert_eq!(w.state().events.back().unwrap().kind, "retry");
+        assert!(w.state().jobs[0].retry);
+        assert_eq!(w.state().jobs[0].completed, 0);
+        assert!(!w.state().jobs[0].initial);
+        assert_eq!(w.state().history.events.back().unwrap().kind, "retry");
         let run = w.advance(due).pop().unwrap();
         let c = w
             .candidate(Edit::Task {
@@ -892,7 +847,7 @@ mod tests {
         w.configure(c, due);
         w.finish(run, retry(), due);
         assert_eq!(
-            w.state().jobs.rows[0].due.map(NonZeroU64::get),
+            w.state().jobs[0].due.map(NonZeroU64::get),
             Some(due + 900000)
         );
         assert!(w.advance(due + 899999).is_empty());
@@ -902,12 +857,12 @@ mod tests {
         let mut w = wheel();
         let run = w.advance(1000).pop().unwrap();
         w.finish(run, "ok", 1000);
-        let due = w.state().jobs.rows[0].due.map(NonZeroU64::get).unwrap();
+        let due = w.state().jobs[0].due.map(NonZeroU64::get).unwrap();
         let mut c = w.config().clone();
         c.tick_ms = 250;
         c.slots = 32;
         w.configure(c.clone(), 1111);
-        assert_eq!(w.state().jobs.rows[0].due.map(NonZeroU64::get), Some(due));
+        assert_eq!(w.state().jobs[0].due.map(NonZeroU64::get), Some(due));
         let policy = Policy {
             enabled: false,
             ..Policy::every(300, 0)
@@ -945,23 +900,24 @@ mod tests {
             0,
         );
         assert_eq!(w.state().timers.levels(), 3);
-        assert_eq!(w.state().events.back().unwrap().to, Some([3, 1]));
+        assert_eq!(w.state().history.events.back().unwrap().to, Some([3, 1]));
         assert!(w.advance(4096000).is_empty());
-        let middle = w.state().jobs.rows[0].bucket.unwrap();
+        let middle = w.state().jobs[0].bucket.unwrap();
         assert_eq!(middle[0], 2);
-        let due = w.state().jobs.rows[0].due.unwrap().get();
+        let due = w.state().jobs[0].due.unwrap().get();
         let boundary = due / 64000 * 64000;
         w.advance(boundary);
         if due > boundary {
-            assert_eq!(w.state().events.back().unwrap().from, Some(middle));
+            assert_eq!(w.state().history.events.back().unwrap().from, Some(middle));
             assert_eq!(
-                w.state().jobs.rows[0].bucket,
+                w.state().jobs[0].bucket,
                 Some([1, ((due / 1000) % 64) as u8])
             );
             w.advance(due);
         }
         assert!(
             w.state()
+                .history
                 .events
                 .iter()
                 .any(|e| e.kind == "queued" && e.from.is_some())
@@ -970,8 +926,8 @@ mod tests {
         c.slots = 256;
         w.configure(c, due);
         assert!(w.state().geometry_seq > 0);
-        let addr = w.state().events.back().unwrap().to;
-        assert_eq!(addr, w.state().jobs.rows[0].bucket);
+        let addr = w.state().history.events.back().unwrap().to;
+        assert_eq!(addr, w.state().jobs[0].bucket);
     }
     #[test]
     fn compaction_preserves_live_tokens_queue_order_and_deadlines() {
@@ -984,15 +940,15 @@ mod tests {
         let a = w.advance(1000).pop().unwrap();
         w.finish(a, "ok", 1000);
         let b = w.advance(1000).pop().unwrap();
-        let due = w.state().jobs.rows[1].due;
+        let due = w.state().jobs[1].due;
         specs.remove("a");
         specs.remove("c");
         specs.insert("e".into(), spec("2"));
         w.reconcile(specs, 1000);
         w.finish(b, "ok", 1000);
-        assert_eq!(w.state().jobs.rows[0].name.as_ref(), "b");
-        assert_eq!(w.state().jobs.rows[0].last, Some("ok"));
-        assert_eq!(w.state().jobs.rows[0].due, due);
+        assert_eq!(w.state().jobs[0].callback.name.as_ref(), "b");
+        assert_eq!(w.state().jobs[0].last, Some("ok"));
+        assert_eq!(w.state().jobs[0].due, due);
         for name in ["d", "e"] {
             let run = w.advance(2000).pop().unwrap();
             assert_eq!(run.id.as_ref(), name);
@@ -1020,7 +976,7 @@ mod tests {
         );
         assert!(w.advance(2000).is_empty());
         w.finish(first, "failed", 2000);
-        assert_eq!(w.state().jobs.rows[0].last, None);
+        assert_eq!(w.state().jobs[0].last, None);
         let second = w.advance(2000).pop().unwrap();
         assert_eq!(second.id.as_ref(), "b");
         w.finish(second, "ok", 2000);

@@ -21,7 +21,7 @@ pub use index::{Address, TimerIndex};
 
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 type Action = Box<dyn FnOnce() + Send + 'static>;
@@ -31,13 +31,13 @@ type Action = Box<dyn FnOnce() + Send + 'static>;
 /// Callbacks should be short and non-panicking. Transfer async work to an executor.
 pub struct Timer {
     callback: Mutex<Option<Action>>,
-    elapsed: AtomicBool,
+    owner: Weak<()>,
 }
 impl Timer {
-    fn new(callback: impl FnOnce() + Send + 'static) -> Arc<Self> {
+    fn new(owner: Weak<()>, callback: impl FnOnce() + Send + 'static) -> Arc<Self> {
         Arc::new(Self {
             callback: Mutex::new(Some(Box::new(callback))),
-            elapsed: AtomicBool::new(false),
+            owner,
         })
     }
     fn take(&self) -> Option<Action> {
@@ -51,15 +51,17 @@ impl Timer {
         self.take().is_some()
     }
     pub fn is_pending(&self) -> bool {
-        self.callback
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.owner.strong_count() != 0
+            && self
+                .callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 }
 impl Drop for Timer {
     fn drop(&mut self) {
-        if *self.elapsed.get_mut()
+        if self.owner.strong_count() != 0
             && let Some(action) = self
                 .callback
                 .get_mut()
@@ -71,22 +73,19 @@ impl Drop for Timer {
     }
 }
 
-/// Weak identity of one scheduled route. Dropping it has no side effects.
-pub struct Ticket<T: ?Sized = Timer> {
-    slot: u32,
+/// Identity of a single placement, scoped to its wheel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    wheel: std::num::NonZeroU64,
     serial: u64,
-    timer: Weak<T>,
-}
-impl<T: ?Sized> Ticket<T> {
-    pub fn watch(&self) -> Weak<T> {
-        self.timer.clone()
-    }
+    slot: u32,
 }
 
 /// Bucket ownership for arbitrary entries, including trait objects. Moving
 /// between levels preserves the reference. Expiration and teardown release it.
 /// No callback, cancellation policy or executor is required.
 pub struct ReferenceWheel<T: ?Sized, Tag = ()> {
+    id: std::num::NonZeroU64,
     serial: u64,
     index: TimerIndex,
     routes: Vec<Option<(Tag, Arc<T>, u64)>>,
@@ -103,7 +102,12 @@ impl<T: ?Sized> ReferenceWheel<T> {
 }
 impl<T: ?Sized, Tag> ReferenceWheel<T, Tag> {
     pub fn new(slots: u64, cursor: u64) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
         Some(Self {
+            id: std::num::NonZeroU64::new(id)?,
             serial: 0,
             index: TimerIndex::new(slots, cursor)?,
             routes: vec![],
@@ -119,12 +123,7 @@ impl<T: ?Sized, Tag> ReferenceWheel<T, Tag> {
     }
 
     /// Place a reference at a future absolute tick.
-    pub fn schedule_at(
-        &mut self,
-        tick: u64,
-        tag: Tag,
-        timer: Arc<T>,
-    ) -> Option<(Ticket<T>, Address)> {
+    pub fn schedule_at(&mut self, tick: u64, tag: Tag, timer: Arc<T>) -> Option<(Ticket, Address)> {
         if tick <= self.cursor() {
             return None;
         }
@@ -141,38 +140,26 @@ impl<T: ?Sized, Tag> ReferenceWheel<T, Tag> {
         let ticket = Ticket {
             serial: self.serial,
             slot,
-            timer: Arc::downgrade(&timer),
+            wheel: self.id,
         };
         *self.routes.get_mut(slot as usize)? = Some((tag, timer, self.serial));
         Some((ticket, address))
     }
     /// Renew shared ownership by placing another reference at a future tick.
     /// Earlier placements stay valid. The last release determines lifetime.
-    pub fn renew_at(
-        &mut self,
-        tick: u64,
-        tag: Tag,
-        entry: &Arc<T>,
-    ) -> Option<(Ticket<T>, Address)> {
+    pub fn renew_at(&mut self, tick: u64, tag: Tag, entry: &Arc<T>) -> Option<(Ticket, Address)> {
         self.schedule_at(tick, tag, Arc::clone(entry))
     }
-    fn route(&mut self, ticket: &Ticket<T>) -> Option<&mut (Tag, Arc<T>, u64)> {
+    fn route(&mut self, ticket: &Ticket) -> Option<&mut (Tag, Arc<T>, u64)> {
         let entry = self.routes.get_mut(ticket.slot as usize)?.as_mut()?;
-        (entry.2 == ticket.serial
-            && std::ptr::addr_eq(Arc::as_ptr(&entry.1), ticket.timer.as_ptr()))
-        .then_some(entry)
+        (self.id == ticket.wheel && entry.2 == ticket.serial).then_some(entry)
     }
     /// Access placement metadata without disturbing shared ownership.
-    pub fn tag_mut(&mut self, ticket: &Ticket<T>) -> Option<&mut Tag> {
+    pub fn tag_mut(&mut self, ticket: &Ticket) -> Option<&mut Tag> {
         self.route(ticket).map(|entry| &mut entry.0)
     }
-    /// Detach a route and return its reference to the caller. Use the
-    /// ticket only on its issuing wheel.
-    pub fn detach(&mut self, ticket: &Ticket<T>) -> Option<Arc<T>> {
-        self.remove(ticket).map(|(_, entry)| entry)
-    }
     /// Transfer both placement metadata and the held reference.
-    pub fn remove(&mut self, ticket: &Ticket<T>) -> Option<(Tag, Arc<T>)> {
+    pub fn remove(&mut self, ticket: &Ticket) -> Option<(Tag, Arc<T>)> {
         self.route(ticket)?;
         self.index.cancel(ticket.slot);
         self.vacant.push(ticket.slot);
@@ -226,20 +213,31 @@ impl<T: ?Sized, Tag> ReferenceWheel<T, Tag> {
 }
 
 /// One-shot callback adapter. Shutdown disarms outstanding callbacks.
-pub struct TimingWheel(ReferenceWheel<Timer>);
+pub struct TimingWheel {
+    // Fields drop in declaration order. Disarm even externally held timers first.
+    owner: Arc<()>,
+    entries: ReferenceWheel<Timer>,
+}
 impl TimingWheel {
     pub fn new(slots: u64, cursor: u64) -> Option<Self> {
-        ReferenceWheel::new(slots, cursor).map(Self)
+        Some(Self {
+            owner: Arc::new(()),
+            entries: ReferenceWheel::new(slots, cursor)?,
+        })
+    }
+    fn owned(&self, handle: &Weak<Timer>) -> Option<Arc<Timer>> {
+        handle
+            .upgrade()
+            .filter(|t| std::ptr::eq(t.owner.as_ptr(), Arc::as_ptr(&self.owner)))
     }
     /// Extend an existing callback. Shorter renewals do not shorten its lifetime.
     pub fn renew(&mut self, delay: u64, handle: &Weak<Timer>) -> bool {
-        handle
-            .upgrade()
-            .is_some_and(|timer| timer.is_pending() && self.0.insert(delay, &timer))
+        self.owned(handle)
+            .is_some_and(|timer| timer.is_pending() && self.entries.insert(delay, &timer))
     }
     /// Disarm every placement. Empty references expire at their original ticks.
     pub fn cancel(&self, handle: &Weak<Timer>) -> bool {
-        handle.upgrade().is_some_and(|timer| timer.cancel())
+        self.owned(handle).is_some_and(|timer| timer.cancel())
     }
     /// Register a one-shot callback. Zero waits until the next tick.
     pub fn after(
@@ -247,33 +245,20 @@ impl TimingWheel {
         delay: u64,
         callback: impl FnOnce() + Send + 'static,
     ) -> Option<Weak<Timer>> {
-        let tick = self.0.cursor().checked_add(delay.max(1))?;
-        self.0
-            .schedule_at(tick, (), Timer::new(callback))
-            .map(|(ticket, _)| ticket.timer)
+        let tick = self.entries.cursor().checked_add(delay.max(1))?;
+        let timer = Timer::new(Arc::downgrade(&self.owner), callback);
+        if self.entries.renew_at(tick, (), &timer).is_none() {
+            timer.cancel();
+            return None;
+        }
+        Some(Arc::downgrade(&timer))
     }
     pub fn advance_to(&mut self, tick: u64) {
         self.collect_elapsed(tick, &mut Vec::new());
     }
     /// Drop this batch outside any lock the callback may acquire.
     pub fn collect_elapsed(&mut self, tick: u64, released: &mut Vec<Arc<Timer>>) {
-        self.0.advance_with(
-            tick,
-            |_, _, _| {},
-            |_, timer| {
-                timer.elapsed.store(true, Ordering::Relaxed);
-                released.push(timer);
-            },
-        );
-    }
-}
-impl Drop for TimingWheel {
-    fn drop(&mut self) {
-        // Shutdown cancels outstanding work, including shared timers with
-        // another route already elapsed. Never invoke user work during teardown.
-        for (_, timer, _) in self.0.routes.iter().flatten() {
-            timer.cancel();
-        }
+        self.entries.collect_elapsed(tick, released, |_, _| {});
     }
 }
 
@@ -297,14 +282,38 @@ mod tests {
         assert!(watch.upgrade().is_none());
     }
     #[test]
+    fn foreign_ticket_cannot_remove_the_same_object() {
+        let entry = Arc::new(());
+        let mut a = ReferenceWheel::new(64, 0).unwrap();
+        let mut b = ReferenceWheel::new(64, 0).unwrap();
+        let (ticket, _) = a.renew_at(10, (), &entry).unwrap();
+        b.insert(10, &entry);
+        assert!(b.remove(&ticket).is_none());
+    }
+    #[test]
     fn stale_ticket_cannot_detach_reinserted_business_object() {
         let mut w = ReferenceWheel::new(64, 0).unwrap();
         let (first, _) = w.schedule_at(7, (), Arc::new(42)).unwrap();
-        let entry = w.detach(&first).unwrap();
+        let (_, entry) = w.remove(&first).unwrap();
+        let weak = Arc::downgrade(&entry);
         w.schedule_at(7, (), entry).unwrap();
-        assert!(w.detach(&first).is_none());
+        assert!(w.remove(&first).is_none());
         w.advance_to(7);
-        assert!(first.watch().upgrade().is_none());
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn only_original_wheel_controls_callback_and_shutdown_disarms_held_expiry() {
+        let mut a = TimingWheel::new(64, 0).unwrap();
+        let mut b = TimingWheel::new(64, 0).unwrap();
+        let handle = a.after(1, || panic!("wheel closed")).unwrap();
+        assert!(!b.cancel(&handle));
+        assert!(!b.renew(2, &handle));
+        let lease = handle.upgrade().unwrap();
+        a.advance_to(1);
+        assert!(lease.is_pending());
+        drop(a);
+        assert!(!lease.is_pending());
+        drop(lease);
     }
     #[test]
     fn cancellation_and_shutdown_are_silent() {
