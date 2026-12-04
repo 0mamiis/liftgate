@@ -218,6 +218,11 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         assert_eq!(job["policy"]["period_secs"], 900);
         assert_eq!(job["last"], "deferred_busy");
         assert_eq!(job["retry"], true);
+        assert_eq!(job["completed"], 0);
+        assert_eq!(
+            report["updates"],
+            serde_json::json!({"attempts":1,"deferred":1,"updated_targets":0})
+        );
         assert_eq!(
             report["wheel"]["jobs"]["session-cleanup"]["policy"]["period_secs"],
             90

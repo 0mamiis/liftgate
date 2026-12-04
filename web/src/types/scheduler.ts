@@ -12,6 +12,7 @@ export type Details = { reason: string | null; targets: [string, string][] };
 export type Address = [level: number, bucket: number];
 export interface SchedulerReport {
   demo?: boolean;
+  updates?: { attempts: number; deferred: number; updated_targets: number };
   now: number;
   invalid: boolean;
   warmup: boolean;
@@ -32,6 +33,7 @@ export interface SchedulerReport {
         jitter: number;
         bucket?: Address | null;
         queued: boolean;
+        initial?: boolean;
         retry?: boolean;
         delay_secs?: number;
         running: number | null;
@@ -43,6 +45,9 @@ export interface SchedulerReport {
     events: {
       from?: Address;
       to?: Address;
+      initial?: boolean;
+      /** Derived from transitions within the visible history. */
+      replaced?: boolean;
       seq: number;
       at: number;
       id: string;

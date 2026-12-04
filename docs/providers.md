@@ -198,6 +198,10 @@ and adds 0–30 seconds by default. Startup and busy retries default to 45 and
 60 seconds respectively, each plus jitter capped at that base delay. Resetting
 the task restores inheritance. No wheel setting enables a disabled target.
 Active requests, sessions, clients and the quiet cooldown prevent upgrades.
+Countdowns distinguish startup, regular idle checks and busy retries.
+Cascades change buckets without running the task. A busy retry replaces the
+planned check. Attempts, deferrals and confirmed target upgrades are counted
+separately since startup. A sweep can upgrade zero or several targets.
 Events show skip reasons, target outcomes and retry times. Expand the saved
 results to inspect each target's last recorded outcome after a gateway restart.
 

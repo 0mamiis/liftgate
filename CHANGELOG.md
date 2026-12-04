@@ -14,6 +14,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- The scheduler distinguishes bucket movement, idle checks, busy retries and confirmed upgrades. Deferred attempts no longer increment completions. Countdown labels show the type of upcoming check and history marks replaced deadlines.
+
 - On-demand quota inspectors refresh after completed turns and quota resets. All inspectors show the age of the last reading and offer manual refresh. A deleted instance link no longer opens another provider's controls.
 - Automatic CLI IDs and dashboard suggestions skip retained login directories. A stale dashboard create cannot overwrite an existing instance or its key. Codex key-based profiles keep their authentication mode in the suggested login command.
 

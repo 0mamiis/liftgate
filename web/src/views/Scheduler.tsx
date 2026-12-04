@@ -13,6 +13,11 @@ import { useI18n } from "@/lib/i18n";
 import { errorMessage } from "@/lib/api";
 import type { SchedulerReport, Edit, Policy, Details } from "@/types/scheduler";
 
+import {
+  eventStatus,
+  markReplaced,
+  nextCheck,
+} from "@/components/wheel/status";
 import { location, pathLabel } from "@/components/wheel/model";
 const Wheel3D = lazy(() =>
   import("@/components/wheel/Wheel3D").then((m) => ({ default: m.Wheel3D })),
@@ -23,7 +28,23 @@ const terms: Record<string, [string, string]> = {
   retry: ["重试入轮", "Retry scheduled"],
   disabled: ["跳过 · 未启用任何升级目标", "Skipped · no enabled targets"],
   deferred_busy: ["暂缓 · 未满足空闲条件", "Deferred · idle gate closed"],
-  updated: ["已升级", "Updated"],
+  updated: ["已实际升级", "Upgrade applied"],
+  firstCheck: ["首次空闲检查", "First idle check"],
+  regularCheck: ["常规空闲检查", "Regular idle check"],
+  provisionalCheck: ["预排常规检查", "Planned check"],
+  replacedCheck: [
+    "常规检查 · 已被重试替换",
+    "Planned check · replaced by retry",
+  ],
+  busyRetry: ["忙碌重试", "Busy retry"],
+  retryReplaces: [
+    "忙碌重试入轮 · 替换常规检查",
+    "Busy retry replaces planned check",
+  ],
+  idleCheck: ["开始空闲检查", "Idle check started"],
+  checkQueued: ["检查到期 · 排队", "Check due · queued"],
+  checking: ["检查空闲条件", "Checking idle gate"],
+  targetCheck: ["处理升级目标", "Processing target"],
   up_to_date: ["已是最新版", "Up to date"],
   available: ["发现新版本", "Update available"],
   installer_required: [
@@ -34,7 +55,7 @@ const terms: Record<string, [string, string]> = {
   update_skipped: ["已跳过", "Skipped"],
   ledger_failed: ["结果写入失败", "Could not save result"],
   handoff_failed: ["重启交接失败", "Restart handoff failed"],
-  cascade: ["下移", "Cascade"],
+  cascade: ["跨层下移 · 仅换槽，不执行任务", "Cascade · bucket change only"],
   quota: ["额度刷新", "Quota refresh"],
   "session-cleanup": ["空闲会话清理", "Idle session cleanup"],
   added: ["注册", "Added"],
@@ -107,7 +128,14 @@ export function SchedulerView() {
   const dialog = useRef<HTMLDialogElement>(null);
   function publish(report: SchedulerReport) {
     const received = performance.now();
-    setSample({ report, received, base: Date.now() - report.now });
+    setSample({
+      report: {
+        ...report,
+        wheel: { ...report.wheel, events: markReplaced(report.wheel.events) },
+      },
+      received,
+      base: Date.now() - report.now,
+    });
     setClock(received);
     setError("");
   }
@@ -186,6 +214,7 @@ export function SchedulerView() {
   const selected = jobs[focus] ?? rows[0]?.[1];
   const timing = (p: Policy) => p.period_secs + "s + 0–" + p.jitter_secs + "s";
   const update = snapshot?.auto_update;
+  const stats = sample.report.updates;
   const reason = (raw: string) => {
     if (locale !== "zh") return raw;
     return raw
@@ -401,9 +430,11 @@ export function SchedulerView() {
                 fill="currentColor"
                 fontSize="12"
               >
-                {focus && jobs[focus]
-                  ? label(jobs[focus].group)
-                  : t("下次触发", "Next expiry")}
+                {selected?.group === "auto-update"
+                  ? label(nextCheck(selected))
+                  : selected
+                    ? label(selected.group)
+                    : t("下次触发", "Next expiry")}
               </text>
               <text
                 textAnchor="middle"
@@ -488,31 +519,56 @@ export function SchedulerView() {
                       {id === "auto-update" ? label(id) : id}
                     </strong>
                     <span className="text-xs text-fg-3">
-                      {label(
-                        j.running !== null
-                          ? "running"
+                      {id === "auto-update"
+                        ? j.running !== null
+                          ? update?.active_target
+                            ? label("targetCheck") +
+                              " · " +
+                              update.active_target
+                            : label("checking")
                           : j.queued
-                            ? "queued"
+                            ? label("checkQueued")
                             : j.due === null
-                              ? "paused"
-                              : j.retry
-                                ? "retry"
-                                : "scheduled",
-                      )}
+                              ? label("paused")
+                              : t("等待检查", "Waiting for check")
+                        : label(
+                            j.running !== null
+                              ? "running"
+                              : j.queued
+                                ? "queued"
+                                : j.due === null
+                                  ? "paused"
+                                  : j.retry
+                                    ? "retry"
+                                    : "scheduled",
+                          )}
                     </span>
                   </div>
                   <div className="mt-1 text-sm tabular-nums">
                     {j.due !== null && (
                       <>
+                        {id === "auto-update" && (
+                          <b
+                            className={
+                              j.retry
+                                ? "text-amber-700 dark:text-amber-300"
+                                : ""
+                            }
+                          >
+                            {t("下次", "Next")} · {label(nextCheck(j))} ·{" "}
+                          </b>
+                        )}
                         {three && j.bucket
                           ? location(j.bucket)
                           : "#" + slot(j.due)}{" "}
-                        · {timeOf(j.due)} · {countdown(j.due)} (+
-                        {j.jitter}s)
+                        · {timeOf(j.due)} · {countdown(j.due)} (
+                        {j.delay_secs ?? j.policy.period_secs}s + {j.jitter}s)
                       </>
                     )}
                   </div>
                   <div className="mt-1 text-xs text-fg-3">
+                    {id === "auto-update" &&
+                      t("常规周期 · ", "Regular interval · ")}
                     {config.overrides[id]
                       ? timing(j.policy)
                       : id === "auto-update"
@@ -520,13 +576,33 @@ export function SchedulerView() {
                           " · " +
                           timing(j.policy)
                         : t("继承默认", "Inherited")}{" "}
-                    · {t("完成", "Completed")} {j.completed}{" "}
+                    {id !== "auto-update" && (
+                      <>
+                        {" "}
+                        · {t("完成", "Completed")} {j.completed}
+                      </>
+                    )}{" "}
                     {j.last && (
                       <span className={bad(j.last) ? "text-err-fg" : ""}>
                         · {label(j.last)}
                       </span>
                     )}
                   </div>
+                  {id === "auto-update" && stats && (
+                    <div className="my-1 flex flex-wrap gap-x-3 text-xs tabular-nums">
+                      <span>
+                        {t("本次启动", "Since startup")} ·{" "}
+                        {t("调度", "Attempts")} {stats.attempts}
+                      </span>
+                      <span>
+                        {t("忙碌暂缓", "Deferred")} {stats.deferred}
+                      </span>
+                      <strong>
+                        {t("实际升级目标", "Targets upgraded")}{" "}
+                        {stats.updated_targets}
+                      </strong>
+                    </div>
+                  )}
                   {details(j.details)}
                 </button>
                 <button
@@ -549,11 +625,11 @@ export function SchedulerView() {
           {jobs["auto-update"] && (
             <p className="mt-2 text-xs text-fg-3">
               {t(
-                "自动升级只在零活跃会话且冷却结束后运行。忙碌时将重新入轮重试。",
-                "Updates require zero active sessions and a completed cooldown. Busy runs retry on this wheel.",
+                "检查先确认零活跃会话且冷却结束。忙碌重试会替换预排的常规检查。只有目标报告已升级才计数。",
+                "Checks require zero active sessions and a completed cooldown. Busy retries replace the planned check. Only confirmed upgrades count.",
               )}
               {update?.active_target &&
-                " · " + label("running") + " " + update.active_target}
+                " · " + label("targetCheck") + " " + update.active_target}
             </p>
           )}
           {!invalid && !jobs["auto-update"] && (
@@ -624,7 +700,7 @@ export function SchedulerView() {
                   {e.id || t("时间轮", "Wheel")}
                 </strong>
                 <span className={bad(e.kind) ? "text-err-fg" : ""}>
-                  {label(e.kind)}
+                  {label(eventStatus(e))}
                 </span>
                 {(e.from || e.to) && (
                   <span className="font-mono text-xs text-fg-3">
@@ -634,7 +710,11 @@ export function SchedulerView() {
                 {details(e.details)}
                 {(e.kind === "scheduled" || e.kind === "retry") &&
                   e.due !== null && (
-                    <span className="text-fg-3">
+                    <span
+                      className={
+                        e.replaced ? "text-fg-4 line-through" : "text-fg-3"
+                      }
+                    >
                       → {timeOf(e.due)} (+{e.jitter}s)
                     </span>
                   )}

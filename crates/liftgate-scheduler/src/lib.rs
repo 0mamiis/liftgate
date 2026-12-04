@@ -105,6 +105,7 @@ pub struct Job {
     epoch: u64,
     delay_secs: u32,
     retry: bool,
+    initial: bool,
     deadline: Option<u64>,
     due: Option<NonZeroU64>,
     jitter: u32,
@@ -117,6 +118,7 @@ pub struct Job {
 }
 #[derive(Serialize)]
 struct Event {
+    initial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<Address>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -218,6 +220,10 @@ pub struct Wheel {
     #[serde(skip)]
     random: RandomState,
 }
+enum Delay {
+    Initial(u32),
+    Retry(u32),
+}
 impl Wheel {
     pub fn new(config: Config) -> Option<Self> {
         if !config.valid() {
@@ -286,13 +292,18 @@ impl Wheel {
             events.pop_front();
         }
         events.push_back(Event {
+            initial: matches!(kind, "scheduled" | "queued") && job.is_some_and(|j| j.initial),
             seq: *seq,
             from,
             to,
             details: None,
             at,
             id: job.map_or_else(|| Arc::from(""), |j| Arc::clone(&j.name)),
-            kind,
+            kind: if kind == "scheduled" && job.is_some_and(|j| j.retry) {
+                "retry"
+            } else {
+                kind
+            },
             due: job.and_then(|j| j.due),
             jitter: job.map_or(0, |j| j.jitter),
         });
@@ -307,11 +318,12 @@ impl Wheel {
         }
         self.record(id, "scheduled", now);
     }
-    fn renew(&mut self, id: u32, now: u64, delay_override: Option<u32>) {
+    fn renew(&mut self, id: u32, now: u64, delay_override: Option<Delay>) {
         let Some(j) = self.jobs.rows.get_mut(id as usize) else {
             return;
         };
-        j.retry = false;
+        j.retry = j.policy.enabled && matches!(delay_override, Some(Delay::Retry(_)));
+        j.initial = j.policy.enabled && matches!(delay_override, Some(Delay::Initial(_)));
         if !j.policy.enabled {
             j.deadline = None;
             j.due = None;
@@ -322,7 +334,10 @@ impl Wheel {
             }
             return;
         }
-        let secs = delay_override.unwrap_or(j.policy.period_secs);
+        let secs = match delay_override {
+            None => j.policy.period_secs,
+            Some(Delay::Retry(t) | Delay::Initial(t)) => t,
+        };
         j.delay_secs = secs;
         let max = j.policy.jitter_secs.min(secs);
         j.jitter = if max == 0 {
@@ -374,7 +389,7 @@ impl Wheel {
                 j.policy = policy;
                 j.queued = false;
                 self.timers.cancel(id);
-                self.renew(id, now, first);
+                self.renew(id, now, first.map(Delay::Initial));
             } else if resize && let Some(d) = j.deadline {
                 self.insert(id, d, now);
             }
@@ -476,12 +491,13 @@ impl Wheel {
                 epoch: 0,
                 delay_secs: 0,
                 retry: false,
+                initial: false,
                 deadline: None,
                 due: None,
                 jitter: 0,
             });
             self.record(id, "added", now);
-            self.renew(id, now, spec.initial_secs);
+            self.renew(id, now, spec.initial_secs.map(Delay::Initial));
         }
         for a in &mut self.active {
             a.key = self.jobs.names.get(&a.name).copied();
@@ -582,20 +598,18 @@ impl Wheel {
             let retry = result
                 .retry_secs
                 .filter(|_| j.policy.enabled && j.epoch == run.epoch);
-            j.completed += 1;
+            // A deferred attempt remains incomplete even if a concurrent edit
+            // suppresses the retry timer.
+            if result.retry_secs.is_none() {
+                j.completed += 1;
+            }
             self.record(id, result.status, now);
             if let Some(event) = self.events.back_mut() {
                 event.details = details;
             }
             if let Some(delay) = retry {
                 self.timers.cancel(id);
-                self.renew(id, now, Some(delay));
-                if let Some(j) = self.jobs.rows.get_mut(id as usize) {
-                    j.retry = true;
-                }
-                if let Some(event) = self.events.back_mut() {
-                    event.kind = "retry";
-                }
+                self.renew(id, now, Some(Delay::Retry(delay)));
             }
         }
     }
@@ -655,6 +669,9 @@ mod tests {
             .unwrap();
         assert!((61000..=91000).contains(&due));
         assert!(w.jobs.rows[0].retry);
+        assert_eq!(w.jobs.rows[0].completed, 0);
+        assert!(!w.jobs.rows[0].initial);
+        assert_eq!(w.events.back().unwrap().kind, "retry");
         let run = w.advance(due).pop().unwrap();
         let c = w
             .candidate(Edit::Task {

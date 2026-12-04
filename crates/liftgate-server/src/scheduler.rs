@@ -32,9 +32,35 @@ fn defaults() -> Config {
         (CLEAN.into(), Policy::every(60, 5)),
     ]))
 }
+/// Gateway-lifetime counters, independent of the bounded event log.
+#[derive(Default, serde::Serialize)]
+struct UpdateStats {
+    attempts: u64,
+    deferred: u64,
+    updated_targets: u64,
+}
+impl UpdateStats {
+    fn record(&mut self, result: &Completion) {
+        self.attempts += 1;
+        self.deferred += u64::from(result.status == "deferred_busy");
+        // A sweep may change a target before a later target hits the idle gate.
+        if let Some(d) = &result.details {
+            self.updated_targets += d
+                .targets
+                .iter()
+                .filter(|(_, status)| *status == "updated")
+                .count() as u64;
+        }
+    }
+}
+struct Runtime {
+    wheel: Wheel,
+    updates: UpdateStats,
+}
+
 pub(crate) struct Service {
     start: Instant,
-    wheel: Mutex<Wheel>,
+    runtime: Mutex<Runtime>,
     edits: Mutex<()>,
     path: Option<PathBuf>,
     invalid: bool,
@@ -73,21 +99,22 @@ impl Service {
     fn now(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
-    fn wheel(&self) -> std::sync::MutexGuard<'_, Wheel> {
-        self.wheel.lock().unwrap_or_else(|e| e.into_inner())
+    fn runtime(&self) -> std::sync::MutexGuard<'_, Runtime> {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn enabled(&self, id: &str) -> Option<bool> {
         if self.invalid {
             return None;
         }
-        self.wheel()
+        self.runtime()
+            .wheel
             .config()
             .policy(&format!("quota/{id}"), "quota")
             .map(|p| p.enabled)
     }
     pub fn snapshot(&self) -> serde_json::Value {
-        let wheel = self.wheel();
-        serde_json::json!({"wheel":*wheel,"now":self.now(),"invalid":self.invalid,"warmup":*WARMUP})
+        let rt = self.runtime();
+        serde_json::json!({"wheel":rt.wheel,"updates":rt.updates,"now":self.now(),"invalid":self.invalid,"warmup":*WARMUP})
     }
     pub fn edit(&self, edit: Edit) -> Result<(), axum::http::StatusCode> {
         use axum::http::StatusCode;
@@ -101,13 +128,14 @@ impl Service {
             return Err(StatusCode::BAD_REQUEST);
         }
         let candidate = self
-            .wheel()
+            .runtime()
+            .wheel
             .candidate(edit)
             .ok_or(StatusCode::BAD_REQUEST)?;
         if let Some(path) = &self.path {
             write_json_private(path, &candidate).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        self.wheel().configure(candidate, self.now());
+        self.runtime().wheel.configure(candidate, self.now());
         self.wake.notify_one();
         Ok(())
     }
@@ -226,7 +254,10 @@ pub async fn run<B: AcpBackend>(
         .scheduler
         .set(Service {
             start: Instant::now(),
-            wheel: Mutex::new(wheel),
+            runtime: Mutex::new(Runtime {
+                wheel,
+                updates: Default::default(),
+            }),
             edits: Mutex::new(()),
             path,
             invalid,
@@ -256,7 +287,8 @@ pub async fn run<B: AcpBackend>(
                     tokio::task::spawn_blocking(move || host.refresh_period()).await
                     && let Ok(_edit) = service.edits.try_lock()
                 {
-                    let mut wheel = service.wheel();
+                    let mut rt = service.runtime();
+                    let wheel = &mut rt.wheel;
                     let inherited = Policy::every(period.clamp(15, 86400), 30.min(period));
                     if wheel.config().defaults.get(UPDATE) != Some(&inherited) {
                         let mut c = wheel.config().clone();
@@ -273,11 +305,12 @@ pub async fn run<B: AcpBackend>(
                     },
                 );
             }
-            service.wheel().reconcile(list, service.now());
+            service.runtime().wheel.reconcile(list, service.now());
             reconcile = service.now() + 5000;
         }
         let next = {
-            let mut wheel = service.wheel();
+            let mut rt = service.runtime();
+            let wheel = &mut rt.wheel;
             let now = service.now();
             wheel.advance_into(now, &mut dispatch);
             for run in dispatch.drain(..) {
@@ -304,10 +337,36 @@ pub async fn run<B: AcpBackend>(
             _=stop.wait_for(|s|*s)=>break,
             Some(done)=workers.join_next_with_id(),if !workers.is_empty()=>{
                 let (id,result)=done.unwrap_or_else(|err|(err.id(),"failed".into()));
-                if let Some(run)=runs.remove(&id){service.wheel().finish(run,result,service.now());}
+                if let Some(run)=runs.remove(&id){let mut rt=service.runtime();
+                    if run.id.as_ref()==UPDATE{rt.updates.record(&result);}
+                    rt.wheel.finish(run,result,service.now());}
             }
             _=service.wake.notified()=>{},
             _=tokio::time::sleep_until(next)=>{},
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn counts_confirmed_targets_even_in_a_partially_deferred_sweep() {
+        let mut stats = UpdateStats::default();
+        stats.record(&"up_to_date".into());
+        stats.record(&"deferred_busy".into());
+        assert_eq!(stats.updated_targets, 0);
+        stats.record(&Completion {
+            status: "deferred_busy",
+            details: Some(Details {
+                targets: vec![("agy", "updated"), ("lg", "deferred_busy")],
+                reason: None,
+            }),
+            retry_secs: Some(60),
+        });
+        assert_eq!(
+            (stats.attempts, stats.deferred, stats.updated_targets),
+            (3, 2, 1)
+        );
     }
 }

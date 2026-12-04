@@ -11,6 +11,7 @@ import {
   type Wheel,
   type Event,
 } from "./model";
+import { eventStatus, nextCheck } from "./status";
 import { home, hue, layout, paint, pick, type Camera } from "./scene";
 
 type Props = {
@@ -291,7 +292,7 @@ export const Wheel3D = memo(function Wheel3D({
               onClick={() => setMotion(null)}
             >
               {motion?.replay ? t("回放", "Replay") : t("最新", "Latest")} ·{" "}
-              {name(head.kind)} · {head.id} · {pathLabel(head)} ×
+              {name(eventStatus(head))} · {head.id} · {pathLabel(head)} ×
             </button>
           )}
         </div>
@@ -387,7 +388,9 @@ export const Wheel3D = memo(function Wheel3D({
               {contents.length > 0 && (
                 <div className="max-h-24 overflow-auto">
                   {contents.map((id) => {
-                    const due = wheel.jobs[id]?.due;
+                    const job = wheel.jobs[id];
+                    if (!job) return null;
+                    const due = job.due;
                     const crossing =
                       due == null
                         ? 0
@@ -404,8 +407,12 @@ export const Wheel3D = memo(function Wheel3D({
                         {due != null && (
                           <span className="block text-slate-300">
                             {crossing !== due &&
-                              t("下移 ", "Cascade ") + timeOf(crossing) + " · "}
-                            {t("到期 ", "Due ")}
+                              t("仅换槽 ", "Bucket change ") +
+                                timeOf(crossing) +
+                                " · "}
+                            {id === "auto-update"
+                              ? name(nextCheck(job)) + " "
+                              : t("到期 ", "Due ")}
                             {timeOf(due)}
                           </span>
                         )}
@@ -462,7 +469,7 @@ export const Wheel3D = memo(function Wheel3D({
                   <span className="min-w-0 flex-1">
                     <strong className="block truncate">{e.id}</strong>
                     <span className="text-slate-300">
-                      {name(e.kind)} · {pathLabel(e)}
+                      {name(eventStatus(e))} · {pathLabel(e)}
                     </span>
                   </span>
                   <time className="text-slate-400">{timeOf(e.at)}</time>

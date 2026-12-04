@@ -53,6 +53,9 @@ export function demoScheduler(start: number): SchedulerReport {
       : id === "quota/grok"
         ? "signed_out"
         : "ok";
+    const attempts = round + (running ? 0 : 1);
+    if (details)
+      report.updates = { attempts, deferred: attempts, updated_targets: 0 };
     jobs[id] = {
       group,
       retry: !!details,
@@ -63,7 +66,7 @@ export function demoScheduler(start: number): SchedulerReport {
       jitter,
       running: running ? 1 : null,
       queued: false,
-      completed: round + (running ? 0 : 1),
+      completed: details ? 0 : attempts,
       last: running && !round ? null : result,
     };
     // Reconstruct the small demonstration timeline with stable event IDs.
