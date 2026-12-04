@@ -23,6 +23,8 @@ lg provider show anthropic       # 能力、模型列表与 SDK 接入地址
 
 ## 添加第二个 Antigravity 登录
 
+![示例遥测数据，选中的 agy-2 正在处理一个请求。](assets/provider-instance-flow.png)
+
 1. 打开 **Provider**，选 **Antigravity ACP → 添加实例**。网关分配新 ID（例如 `agy-2`），页面会自动选中它，默认路由保持不变。
 2. 在本机同源面板上点 **打开登录终端**，在官方 CLI 中完成 Google 登录。远程网关、无桌面环境或自定义命令、参数、代理、目录的实例，可直接在网关主机运行页面给出的 `lg provider login agy-2`。
 3. 点 **测试** 检查后端连通性。账号身份和凭证由 CLI 管理，连接测试无法证明当前 Google 账号的身份。

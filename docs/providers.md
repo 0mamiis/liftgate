@@ -28,6 +28,8 @@ optimization mode in its header.
 
 ## Add a second Antigravity login
 
+![Example telemetry showing one request on the selected agy-2 instance.](assets/provider-instance-flow.png)
+
 1. Open **Providers**, select **Antigravity ACP** and click **Add instance**. The gateway assigns an ID such as `agy-2` and selects it. The default provider stays unchanged.
 2. On a same-origin loopback dashboard, choose **Open login terminal** and complete Google's sign-in in the official CLI. On a remote or headless gateway, run the displayed `lg provider login agy-2` on the gateway host. Profiles with a custom command, arguments, proxy or state path also use the CLI.
 3. Click **Test** to inspect backend connectivity. The CLI owns the login. The gateway does not inspect tokens or identify the Google account from a connectivity check.

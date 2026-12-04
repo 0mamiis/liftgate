@@ -117,7 +117,7 @@ CI gates live in `.github/workflows/syntax-check.yml`. Run every check relevant 
 - **Platform-gated Rust** (`job.rs`, `platform.rs`, `desktop.rs`): when editing OS-specific blocks, also cross-check `--target x86_64-unknown-linux-gnu`, `--target x86_64-apple-darwin` and `--target x86_64-pc-windows-msvc`.
 - **Web dashboard** (`web/`):
   ```bash
-  cd web && bun install --frozen-lockfile && bun run build
+  cd web && bun install --frozen-lockfile && bun test && bun run build
   ```
 - **Installers and release scripts** (`scripts/`, `packaging/`, release workflows, either README):
   ```bash
