@@ -172,45 +172,41 @@ login: `agy -p /usage --output-format json` (answered locally, no model turn),
 quota and are not shown. The data is also available from
 `GET /api/telemetry/quota` (see the [API reference](api.md)).
 
-The gateway warms eligible quotas at startup and when a new login profile is
-registered, even with all dashboards closed. Each expiry schedules the next
-read after 300 seconds plus a newly drawn delay from 0 to 30 seconds. Failed
-reads use the same schedule. Tick rounding and queueing can delay execution.
-Custom commands, arguments and explicit state directories remain on demand.
-API-key profiles and isolated AGY instances cannot supply plan quota.
+### Background reads and the Scheduler
 
-Open **Scheduler** to inspect slots, upcoming runs, outcomes and the latest
-128 events. Change the quota group default or override an individual task.
-Overrides follow the task ID across restarts and re-registration. Pausing
-stops future runs and lets active work finish. Idle session cleanup and auto-update share this wheel.
+The gateway keeps eligible quotas warm on its own, even with every dashboard
+closed: it reads each one at startup (or when the profile is added) and then
+every 300 seconds plus a random 0–30 seconds, failures included. Only profiles
+that run the CLI's own command with default arguments and state directory
+qualify; the rest are read on demand. Visible quota panels check the shared
+cache every 30 seconds and when the tab becomes visible, which never starts a
+CLI; manual refresh still reads at once, and on-demand profiles are read again
+after a completed turn or a window reset. Set `LIFTGATE_QUOTA_WARMUP=0` before
+starting the gateway to turn background reads off.
 
-The simple dial remains the default. Switch to **3D layers** to orbit and
-tilt the physical rings. Select a bucket or task marker, or choose a level
-and bucket with the controls. L1 is the finest ring. Bucket indices start at
-zero. Gold pointers show cursors and numbered markers indicate shared slots.
-Filter by bucket and replay recorded insertions, cascades and expirations
-over the current snapshot. Playback never runs jobs. A resize starts a new
-window of replayable paths.
+Open **Scheduler** to see each job's next run, last outcome and the latest 128
+events. Quota warming, idle-session cleanup and auto-update share this wheel.
 
-Edit **Auto-update** to change its period (300–86400 seconds), maximum random
-delay or enabled state. It inherits the fleet interval (normally 30 minutes)
-and adds 0–30 seconds by default. Startup and busy retries default to 45 and
-60 seconds respectively, each plus jitter capped at that base delay. Resetting
-the task restores inheritance. No wheel setting enables a disabled target.
-Active requests, sessions, clients and the quiet cooldown prevent upgrades.
-Countdowns distinguish startup, regular idle checks and busy retries.
-Cascades change buckets without running the task. A busy retry replaces the
-planned check. Attempts, deferrals and confirmed target upgrades are counted
-separately since startup. A sweep can upgrade zero or several targets.
-Events show skip reasons, target outcomes and retry times. Expand the saved
-results to inspect each target's last recorded outcome after a gateway restart.
-
-Visible quota panels check the shared cache every 30 seconds and when the tab
-becomes visible. These checks never start a CLI. Manual refresh remains
-available. Only on-demand profiles refresh after completed turns and window
-resets. Set `LIFTGATE_QUOTA_WARMUP=0` before starting the gateway to disable
-unattended quota probes. Only scheduling settings persist in `scheduler.json`.
-Quota answers and event history stay in memory.
+- **Settings.** Change the wheel, a group default, or override a single job
+  (the override follows the job ID across restarts). Pausing stops future runs
+  and lets a running one finish. Settings persist in `scheduler.json`; quota
+  answers and events stay in memory.
+- **Auto-update.** Inherits the fleet interval (normally 30 minutes) plus up to
+  30 seconds. An override may set 300–86400 seconds, the random delay and
+  whether it runs; resetting it restores inheritance, and no wheel setting
+  enables a disabled target. The first idle check waits 45 seconds and a busy
+  retry 60, each plus a random delay. Active requests, sessions, clients and the
+  quiet cooldown all defer an upgrade. Countdowns tell first checks, regular
+  checks and busy retries apart; events show why a sweep was deferred and each
+  target's result. Attempts, deferrals and confirmed target upgrades are counted
+  separately since the gateway started, since one sweep may upgrade several
+  targets or none.
+- **3D view.** The default dial shows logical slots. **3D layers** shows the
+  physical rings (L1 is the finest; slots start at 0): drag to orbit, pick a
+  bucket or a job, and replay its recorded insertions, cascades and expirations
+  over the current snapshot. A cascade only moves a job to a finer bucket; it
+  never runs it, and replay never runs jobs either. Changing the wheel size
+  starts a new replay window.
 
 ## Optimization modes
 

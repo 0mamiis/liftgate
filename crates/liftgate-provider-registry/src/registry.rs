@@ -334,13 +334,18 @@ impl ProviderRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Serializes writers of `providers.json` / `credentials.json` (and reloads) without
+    /// blocking readers of the in-memory state.
+    fn lock_files(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
     /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
     pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let (prov_path, cred_path) = {
             let guard = self.read_guard();
             let Some(prov_path) = guard.providers_path.clone() else {
@@ -432,10 +437,7 @@ impl ProviderRegistry {
 
     /// Makes `id` the default for requests without an explicit route or session pin.
     pub fn set_active_provider(&self, id: &ProviderId) -> Result<(), ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let to_write = {
             let mut guard = self.write_guard();
             let profile = guard.config.get(id).ok_or_else(|| unknown_provider(id))?;
@@ -455,10 +457,7 @@ impl ProviderRegistry {
         &self,
         policy: OptimizationPolicy,
     ) -> Result<(), ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let to_write = {
             let mut guard = self.write_guard();
             guard.config.optimization = policy;
@@ -473,10 +472,7 @@ impl ProviderRegistry {
         id: &ProviderId,
         enabled: bool,
     ) -> Result<(), ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let to_write = {
             let mut guard = self.write_guard();
             let is_active = &guard.config.active_provider == id;
@@ -500,10 +496,7 @@ impl ProviderRegistry {
         &self,
         driver: ProviderDriverKind,
     ) -> Result<ProviderId, ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let guard = self.read_guard();
         let id = guard.fresh_instance_id(driver)?;
         let mut config = guard.config.clone();
@@ -548,10 +541,7 @@ impl ProviderRegistry {
         secret: Option<String>,
         create: bool,
     ) -> Result<bool, ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         if create {
             let guard = self.read_guard();
             if guard.config.get(&profile.id).is_some()
@@ -596,10 +586,7 @@ impl ProviderRegistry {
     /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
     /// stored secret. Returns `false` when there was nothing to remove.
     pub fn remove_provider(&self, id: &ProviderId) -> Result<bool, ProviderRegistryError> {
-        let _mutation = self
-            .file_mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _files = self.lock_files();
         let (prov_write, cred_write) = {
             let mut guard = self.write_guard();
             let had_cred = guard.credentials.keys.remove(id.as_str()).is_some();

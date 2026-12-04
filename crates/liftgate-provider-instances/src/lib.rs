@@ -18,14 +18,19 @@ pub fn new_instance(id: ProviderId, driver: ProviderDriverKind) -> ProviderProfi
     profile
 }
 
+/// The profile starts the gateway's own executable with default arguments in its managed
+/// state location, so the gateway may launch it without a person choosing the command.
+#[must_use]
+pub fn uses_installation_launch(p: &ProviderProfileConfig) -> bool {
+    p.command.is_none() && p.command_args.is_empty() && p.explicit_data_dir().is_none()
+}
+
 /// Dashboard login accepts only the gateway installation and its managed AGY state location.
 /// Custom launch profiles remain available in the interactive CLI.
 #[must_use]
 pub fn supports_native_login(p: &ProviderProfileConfig) -> bool {
     p.driver == ProviderDriverKind::AgyAcp
-        && p.command.is_none()
-        && p.command_args.is_empty()
-        && p.explicit_data_dir().is_none()
+        && uses_installation_launch(p)
         && p.proxy.is_none()
         && p.endpoint.is_none()
 }

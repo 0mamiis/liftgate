@@ -12,7 +12,7 @@ pub use liftgate_auto_update::{
 };
 use liftgate_auto_update::{
     ChildGroupSupervisor, Fleet, FleetSwitchSnapshot, FleetUpdateBackend, ProbedTargetInfo,
-    TargetSelectionError, build_target_telemetry_rows, persist_target_result_file,
+    SweepStatus, TargetSelectionError, build_target_telemetry_rows, persist_target_result_file,
     probe_all_targets_concurrently, run_harness_target_pass,
 };
 use liftgate_executable_path::canonicalize_clean;
@@ -318,7 +318,9 @@ pub async fn run_manual_single_target(
 }
 
 use liftgate_server::scheduler::{Completion, Details, UpdateJob};
+use std::pin::Pin;
 
+/// The fleet updater as the gateway scheduler's `auto-update` job.
 struct ScheduledFleet {
     backend: CoreFleetUpdateBackend,
     fleet: tokio::sync::Mutex<Fleet>,
@@ -326,38 +328,38 @@ struct ScheduledFleet {
     opts: FleetAutoUpdateOptions,
     stop: watch::Sender<bool>,
 }
+/// Whole seconds as a scheduler delay, at most one day.
+fn delay_secs(delay: Duration) -> u32 {
+    u32::try_from(delay.as_secs().min(86_400)).unwrap_or(86_400)
+}
+
 impl UpdateJob for ScheduledFleet {
     fn initial_secs(&self) -> u32 {
-        self.opts.initial_delay.as_secs().min(86400) as u32
+        delay_secs(self.opts.initial_delay)
     }
+
     fn refresh_period(&self) -> Option<u32> {
         let mut fleet = self.fleet.try_lock().ok()?;
-        Some(
-            fleet
-                .refresh(&self.backend, self.overrides, &self.opts)
-                .clamp(15, 86400) as u32,
-        )
+        let period = fleet.refresh(&self.backend, self.overrides, &self.opts);
+        Some(delay_secs(Duration::from_secs(period)))
     }
-    fn sweep(&self) -> std::pin::Pin<Box<dyn Future<Output = Completion> + Send + '_>> {
+
+    fn sweep(&self) -> Pin<Box<dyn Future<Output = Completion> + Send + '_>> {
         Box::pin(async move {
-            let report = self
-                .fleet
-                .lock()
-                .await
-                .sweep(
-                    &self.backend,
-                    self.overrides,
-                    self.stop.clone(),
-                    self.stop.subscribe(),
-                    self.opts.clone(),
-                )
+            let mut fleet = self.fleet.lock().await;
+            let report = fleet
+                .sweep(&self.backend, self.overrides, &self.stop, &self.opts)
                 .await;
+            let deferred = report.status == SweepStatus::DeferredBusy;
             Completion {
-                status: report.status,
-                retry_secs: (report.status == "deferred_busy")
-                    .then_some(self.opts.defer_retry.as_secs().clamp(1, 86400) as u32),
+                status: report.status.as_str(),
+                retry_secs: deferred.then(|| delay_secs(self.opts.defer_retry).max(1)),
                 details: Some(Details {
-                    targets: report.targets,
+                    targets: report
+                        .targets
+                        .iter()
+                        .map(|(target, outcome)| (target.slug(), outcome.as_str()))
+                        .collect(),
                     reason: report.reason,
                 }),
             }

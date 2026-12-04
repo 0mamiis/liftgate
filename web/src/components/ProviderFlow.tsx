@@ -53,7 +53,7 @@ export function ProviderFlow({
           <small>{t.gateway}</small>
         </div>
         <span className="flow-edge" data-live={running > 0} aria-hidden="true" />
-        <div className="flow-source flow-family">
+        <div className="flow-source">
           <Boxes aria-hidden="true" />
           <strong>{driverLabel(selected.driver)}</strong>
           <small>{t.instancesCount(instances.length)}</small>

@@ -30,6 +30,9 @@ Workspace settings: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.100
 - `liftgate-server` → the provider, catalog and telemetry crates below: HTTP/SSE ingress, provider-aware turn runners (`provider_runtime.rs`: stateless HTTP 0-RTT loop and stateful dialect dispatch), ACP transport, the session pool, provider-hosted web activity (no local URL fetch/search) and telemetry.
   - `liftgate-agy-instances`: per-instance `agy acp` backend pool (`AgyBackendPool`, `ManagedAgyBackend`), revisioned backend caching, cancel-safe pending-spawn invalidation fencing, and supervised backend lifecycle.
   - `liftgate-provider-instances`: shared instance defaults, scoped Antigravity arguments and managed directory helpers for the CLI, registry and server. No HTTP or async runtime.
+  - `liftgate-scheduler` → `liftgate-timing-wheel`: recurring policies (the `scheduler.json` shape), jitter, FIFO dispatch, run tokens and the bounded event history shown on the Scheduler dashboard. No async runtime, HTTP or I/O.
+  - `liftgate-task-runner` → `liftgate-scheduler`: runs admitted jobs as Tokio tasks, one async closure per job group.
+  - `liftgate-timing-wheel`: dependency-free hierarchical timer index, reference-counted `ReferenceWheel` and one-shot `TimingWheel`.
   - `liftgate-provider-registry`: `providers.json`, the credential vault, request routing, session-affinity and continuation / thinking-signature stores, typed `ProviderRegistryError` and atomic state writes. No async runtime or HTTP.
   - `liftgate-desktop-catalog`: shared Claude Desktop picker, profile generation and session slot bindings for the launcher and HTTP server.
   - `liftgate-acp-banners`: stream filtering and upstream error classification used by the direct and MCP turn runners.

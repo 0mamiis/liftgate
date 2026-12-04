@@ -1,5 +1,5 @@
 //! Run timing and allocation measurements separately to avoid instrumenting timings.
-use liftgate_scheduler::{Config, Policy, Spec, Wheel};
+use liftgate_scheduler::{Completion, Config, Policy, Run, Scheduler, Spec};
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
 
 #[cfg(feature = "bench-alloc")]
@@ -76,31 +76,43 @@ fn measure(label: &str, ops: usize, f: impl FnOnce()) {
     }
 }
 
+fn advance(w: &mut Scheduler, now: u64) -> Vec<Run> {
+    let mut runs = Vec::new();
+    w.advance(now, &mut runs);
+    runs
+}
+
+fn specs(n: usize) -> BTreeMap<String, Spec> {
+    (0..n)
+        .map(|i| {
+            let spec = Spec {
+                group: "quota".into(),
+                revision: "12345678abcdef".into(),
+                initial_secs: None,
+            };
+            (format!("quota/codex-instance-{i:08}"), spec)
+        })
+        .collect()
+}
+
+fn scheduler(policy: Policy) -> Scheduler {
+    let mut config = Config::new(BTreeMap::from([("quota".into(), policy)]));
+    config.concurrency = 8;
+    Scheduler::new(config).unwrap()
+}
+
 fn suite(n: usize) {
     println!("jobs={n}");
     let start = stats().2;
-    let mut config = Config::new(BTreeMap::from([("quota".into(), Policy::every(86400, 0))]));
-    config.concurrency = 8;
-    let mut w = Wheel::new(config).unwrap();
-    let specs = (0..n)
-        .map(|i| {
-            (
-                format!("quota/codex-instance-{i:08}"),
-                Spec {
-                    group: "quota".into(),
-                    revision: "12345678abcdef".into(),
-                    initial_secs: None,
-                },
-            )
-        })
-        .collect();
+    let mut w = scheduler(Policy::every(86400, 0));
+    let specs = specs(n);
     measure("register", n, || w.reconcile(black_box(specs), 0));
     if cfg!(feature = "bench-alloc") {
         println!("registered_live={}", stats().2 - start);
     }
     measure("distant_tick", 4096, || {
         for tick in 1..=4096 {
-            assert!(black_box(w.advance(tick * 1000)).is_empty());
+            assert!(black_box(advance(&mut w, tick * 1000)).is_empty());
         }
     });
     let day = 86_400_000;
@@ -108,7 +120,7 @@ fn suite(n: usize) {
         measure(if round == 1 { "burst" } else { "repeat" }, n, || {
             let mut count = 0;
             loop {
-                let runs = w.advance(round * day);
+                let runs = advance(&mut w, round * day);
                 if runs.is_empty() {
                     break;
                 }
@@ -120,7 +132,7 @@ fn suite(n: usize) {
             assert_eq!(count, n);
         });
     }
-    let active = w.advance(3 * day);
+    let active = advance(&mut w, 3 * day);
     measure("remove_queued", n, || w.reconcile(BTreeMap::new(), 3 * day));
     for run in active {
         w.finish(run, "ok", 3 * day);
@@ -138,7 +150,7 @@ fn indexed(n: u32) {
     w.resize(n);
     let tick = |id: u32| 1 + (u64::from(id) * 7919) % 86400;
     // Materialize all rings needed by this workload before measuring.
-    w.arm(0, 86400);
+    let _ = w.arm(0, 86400);
     w.cancel(0);
     if cfg!(feature = "bench-alloc") {
         println!("indexed_live={}", stats().2 - start);
@@ -147,12 +159,12 @@ fn indexed(n: u32) {
     let calls = stats().0;
     measure("arm", n as usize, || {
         for id in 0..n {
-            assert!(w.arm(id, tick(id)));
+            assert!(w.arm(id, tick(id)).is_some());
         }
     });
     measure("replace", n as usize, || {
         for id in 0..n {
-            assert!(w.arm(id, 86401 - tick(id)));
+            assert!(w.arm(id, 86401 - tick(id)).is_some());
         }
     });
     measure("cancel", n as usize / 2, || {
@@ -174,36 +186,20 @@ fn reused(n: usize, retry: bool) {
     } else {
         ("repeat_into", Policy::every(86400, 0), 86_400_000)
     };
-    let mut config = Config::new(BTreeMap::from([("quota".into(), p)]));
-    config.concurrency = 8;
-    let mut w = Wheel::new(config).unwrap();
-    w.reconcile(
-        (0..n)
-            .map(|i| {
-                (
-                    format!("quota/codex-instance-{i:08}"),
-                    Spec {
-                        group: "quota".into(),
-                        revision: "12345678abcdef".into(),
-                        initial_secs: None,
-                    },
-                )
-            })
-            .collect(),
-        0,
-    );
+    let mut w = scheduler(p);
+    w.reconcile(specs(n), 0);
     let mut runs = Vec::new();
     let mut sweep = |now| {
         let mut count = 0;
         loop {
-            w.advance_into(now, &mut runs);
+            w.advance(now, &mut runs);
             if runs.is_empty() {
                 break;
             }
             for run in runs.drain(..) {
                 count += 1;
                 let result = if retry {
-                    liftgate_scheduler::Completion {
+                    Completion {
                         status: "busy",
                         details: None,
                         retry_secs: Some(60),
@@ -227,7 +223,7 @@ fn reused(n: usize, retry: bool) {
 }
 
 fn shared(n: usize) {
-    use liftgate_timing_wheel::ReferenceWheel;
+    use liftgate_timing_wheel::{ReferenceWheel, Step};
     use std::sync::Arc;
     let mut wheel = ReferenceWheel::new(64, 0).unwrap();
     let entry = Arc::new(());
@@ -236,7 +232,11 @@ fn shared(n: usize) {
         for _ in 0..n {
             assert!(wheel.insert(1, &entry));
         }
-        wheel.collect_elapsed(tick, &mut released, |_, _| {});
+        wheel.advance(tick, |step| {
+            if let Step::Expire { entry, .. } = step {
+                released.push(entry);
+            }
+        });
         assert_eq!(released.len(), n);
         released.clear();
     };

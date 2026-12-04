@@ -1,4 +1,4 @@
-//! Idle fleet auto-update scheduler, persistent state ledger, cached version probes,
+//! Idle-gated fleet auto-update sweeps, persistent state ledger, cached version probes,
 //! and supervised coding-harness updaters for Liftgate (`lg`, `agy`, `codex`, `claude`,
 //! `opencode`, `omp`, `pi`, and `dsh`).
 //!
@@ -13,6 +13,7 @@
 
 pub mod harness_runner;
 pub mod ledger;
+mod report;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -34,6 +35,7 @@ use liftgate_types::{
     config::AutoUpdateTarget,
     telemetry::{AutoUpdateLastOutcome, AutoUpdateTargetTelemetry, AutoUpdateTelemetrySummary},
 };
+pub use report::{SweepReport, SweepStatus, TargetOutcome};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -417,32 +419,19 @@ pub trait FleetUpdateBackend: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// One gated sweep at a time. The host owns all deadlines and retries.
+/// Runs one idle-gated sweep at a time. The host owns every deadline and retry.
 #[derive(Default)]
 pub struct Fleet {
     probed: [ProbedTargetInfo; AutoUpdateTarget::ALL.len()],
     initialized: bool,
+    /// Modification times of the settings file and ledger last seen by [`Fleet::refresh`].
     stamp: Option<(Option<SystemTime>, Option<SystemTime>)>,
-    period: u64,
-}
-
-#[derive(Default)]
-pub struct SweepReport {
-    pub status: &'static str,
-    pub targets: Vec<(&'static str, &'static str)>,
-    pub reason: Option<String>,
-}
-impl SweepReport {
-    fn busy(&mut self, gate: IdleGateEvaluation) {
-        self.status = "deferred_busy";
-        self.reason = gate
-            .busy_reason()
-            .map(|reason| reason.chars().take(160).collect());
-    }
+    period_secs: u64,
 }
 
 impl Fleet {
-    /// Reconcile local switch and ledger edits without probing any executable.
+    /// Picks up settings and ledger edits without probing any executable, and
+    /// returns the configured sweep period in seconds.
     pub fn refresh<B: FleetUpdateBackend>(
         &mut self,
         backend: &B,
@@ -456,7 +445,7 @@ impl Fleet {
         if self.stamp != Some(stamp) {
             self.stamp = Some(stamp);
             let switches = backend.read_switches();
-            self.period = opts
+            self.period_secs = opts
                 .interval_override
                 .map_or(switches.interval_mins.as_secs(), |v| v.as_secs());
             backend.sync_agy_auto_update_flag(
@@ -473,27 +462,27 @@ impl Fleet {
                 None,
             );
         }
-        self.period
+        self.period_secs
     }
 
+    /// Checks and updates every enabled target in [`AutoUpdateTarget::SWEEP_ORDER`],
+    /// re-checking the idle gate before each one and stopping at the first busy gate.
+    /// `stop` cancels the sweep and receives the self-upgrade handoff.
     pub async fn sweep<B: FleetUpdateBackend>(
         &mut self,
         backend: &B,
         cli_overrides: AutoUpdateCliOverrides,
-        stop_tx: watch::Sender<bool>,
-        stop_rx: watch::Receiver<bool>,
-        opts: FleetAutoUpdateOptions,
+        stop: &watch::Sender<bool>,
+        opts: &FleetAutoUpdateOptions,
     ) -> SweepReport {
-        let mut report = SweepReport {
-            status: "disabled",
-            ..Default::default()
-        };
+        let mut report = SweepReport::default();
+        let stop_rx = stop.subscribe();
         self.stamp = None;
-        self.refresh(backend, cli_overrides, &opts);
+        self.refresh(backend, cli_overrides, opts);
         let mut switches = backend.read_switches();
         let mut cached_ledger = read_ledger_file(backend.ledger_file()).unwrap_or_default();
         if *stop_rx.borrow() {
-            report.status = "cancelled";
+            report.status = SweepStatus::Cancelled;
             return report;
         }
         if !AutoUpdateTarget::ALL
@@ -502,9 +491,9 @@ impl Fleet {
         {
             return report;
         }
-        let gate = backend.evaluate_idle_gate(&opts);
+        let gate = backend.evaluate_idle_gate(opts);
         if !gate.is_idle() {
-            report.busy(gate);
+            report.busy(gate.busy_reason());
             return report;
         }
         if !self.initialized {
@@ -517,7 +506,7 @@ impl Fleet {
 
         for target in AutoUpdateTarget::SWEEP_ORDER {
             if *stop_rx.borrow() {
-                report.status = "cancelled";
+                report.status = SweepStatus::Cancelled;
                 break;
             }
             switches = backend.read_switches();
@@ -525,9 +514,9 @@ impl Fleet {
                 continue;
             }
 
-            let pre_gate = backend.evaluate_idle_gate(&opts);
+            let pre_gate = backend.evaluate_idle_gate(opts);
             if !pre_gate.is_idle() {
-                report.busy(pre_gate);
+                report.busy(pre_gate.busy_reason());
                 break;
             }
 
@@ -537,15 +526,15 @@ impl Fleet {
                 &cached_ledger,
                 probed,
                 cli_overrides,
-                &opts,
+                opts,
                 true,
                 Some(target),
             );
 
             let now_ms = current_unix_ms();
             let (result, respawn_exe) = match target {
-                AutoUpdateTarget::Liftgate => backend.run_idle_lg_pass(&opts, &stop_rx).await,
-                AutoUpdateTarget::Agy => (backend.run_idle_agy_pass(&opts).await, None),
+                AutoUpdateTarget::Liftgate => backend.run_idle_lg_pass(opts, &stop_rx).await,
+                AutoUpdateTarget::Agy => (backend.run_idle_agy_pass(opts).await, None),
                 AutoUpdateTarget::Codex
                 | AutoUpdateTarget::Claude
                 | AutoUpdateTarget::Opencode
@@ -557,7 +546,7 @@ impl Fleet {
                         false,
                         backend.child_supervisor(),
                         &stop_rx,
-                        || backend.evaluate_idle_gate(&opts).is_idle(),
+                        || backend.evaluate_idle_gate(opts).is_idle(),
                     )
                     .await,
                     None,
@@ -574,33 +563,14 @@ impl Fleet {
             {
                 cached_ledger = updated_ledger;
             } else {
-                report.targets.push((target.slug(), "ledger_failed"));
-                report.status = "failed";
+                report.push(target, TargetOutcome::LedgerFailed);
+                report.status = SweepStatus::Target(TargetOutcome::Failed);
             }
-            let code = match result.status {
-                AutoUpdateLastOutcome::Updated => "updated",
-                AutoUpdateLastOutcome::UpToDate => "up_to_date",
-                AutoUpdateLastOutcome::NotInstalled => "missing",
-                AutoUpdateLastOutcome::Skipped => match target {
-                    AutoUpdateTarget::Liftgate => "installer_required",
-                    AutoUpdateTarget::Agy => "unsupported_platform",
-                    _ => "update_skipped",
-                },
-                AutoUpdateLastOutcome::DeferredBusy => "deferred_busy",
-                AutoUpdateLastOutcome::UpdateAvailable => "available",
-                _ => "failed",
-            };
-            report.targets.push((target.slug(), code));
-            if code == "deferred_busy" {
-                report.busy(backend.evaluate_idle_gate(&opts));
+            let outcome = TargetOutcome::of(target, result.status);
+            report.push(target, outcome);
+            if outcome == TargetOutcome::DeferredBusy {
+                report.busy(backend.evaluate_idle_gate(opts).busy_reason());
                 break;
-            }
-            if code == "failed"
-                || report.status == "disabled"
-                || (report.status == "up_to_date" && code != "up_to_date")
-                || (code == "updated" && report.status != "failed")
-            {
-                report.status = code;
             }
 
             if let Some(new_liftgate_exe) = respawn_exe {
@@ -610,14 +580,14 @@ impl Fleet {
                     &cached_ledger,
                     probed,
                     cli_overrides,
-                    &opts,
+                    opts,
                     false,
                     None,
                 );
-                match backend.handoff_self_upgrade(&new_liftgate_exe, &stop_tx) {
+                match backend.handoff_self_upgrade(&new_liftgate_exe, stop) {
                     Ok(()) => return report,
                     Err(err) => {
-                        report.status = "handoff_failed";
+                        report.status = SweepStatus::HandoffFailed;
                         tracing::warn!(
                             error = %err,
                             "failed to spawn detached daemon respawn helper after self-upgrade"
@@ -633,7 +603,7 @@ impl Fleet {
             &cached_ledger,
             probed,
             cli_overrides,
-            &opts,
+            opts,
             false,
             None,
         );

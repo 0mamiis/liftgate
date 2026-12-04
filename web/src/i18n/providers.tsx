@@ -49,8 +49,6 @@ const zh = {
     spillOff: "从不",
   },
   optOverride: (code: React.ReactNode): React.ReactNode => <>单个会话可覆盖：{code}</>,
-  providersTitle: (n: number) => `Provider · ${n}`,
-  providersSub: "内置 Provider 开箱即用；在终端用 lg provider add 注册兼容端点。",
   status: {
     ready: "就绪",
     missing_credentials: "缺少密钥",
@@ -77,7 +75,6 @@ const zh = {
   copyLaunch: "复制启动命令",
   copyBaseUrl: "复制 SDK 地址",
   needsKey: (code: React.ReactNode): React.ReactNode => <>在终端运行 {code} 保存密钥（输入隐藏）。</>,
-  isolatedLoginHint: (code: React.ReactNode): React.ReactNode => <>独立实例登录：{code}</>,
   enableHint: (code: React.ReactNode): React.ReactNode => <>在终端运行 {code} 重新启用。</>,
   defaultNotReady: (id: string, code: React.ReactNode): React.ReactNode => (
     <>
@@ -114,7 +111,6 @@ const zh = {
   },
   editor: {
     titleNew: "添加 Provider",
-    titleDuplicate: (id: string) => `基于 ${id} 添加实例`,
     titleEdit: (id: string) => `编辑 ${id}`,
     description: "保存后立即热加载；密钥只写入本机仅属主可读的保险库，永不回显。",
     kind: "协议",
@@ -251,8 +247,6 @@ const en: ProvidersMessages = {
     spillOff: "Never",
   },
   optOverride: (code) => <>Override per session: {code}</>,
-  providersTitle: (n) => `Providers · ${n}`,
-  providersSub: "Built-in providers work out of the box; register compatible endpoints with lg provider add.",
   status: {
     ready: "Ready",
     missing_credentials: "Needs key",
@@ -278,7 +272,6 @@ const en: ProvidersMessages = {
   copyLaunch: "Copy launch command",
   copyBaseUrl: "Copy SDK base URL",
   needsKey: (code) => <>Run {code} in a terminal to store a key (input is hidden).</>,
-  isolatedLoginHint: (code) => <>Isolated sign-in: {code}</>,
   enableHint: (code) => <>Run {code} in a terminal to enable it again.</>,
   defaultNotReady: (id, code) => (
     <>
@@ -316,7 +309,6 @@ const en: ProvidersMessages = {
   },
   editor: {
     titleNew: "Add provider",
-    titleDuplicate: (id) => `Add instance from ${id}`,
     titleEdit: (id) => `Edit ${id}`,
     description: "Saved changes hot-reload immediately; keys go to the owner-only vault and are never shown again.",
     kind: "Protocol",

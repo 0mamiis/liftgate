@@ -25,6 +25,7 @@ import type {
   UsageSeriesResponse,
   UsageSummary,
 } from "@/types/telemetry";
+import type { Edit as SchedulerEdit, SchedulerReport } from "@/types/scheduler";
 
 export type StreamConnectionState = "connecting" | "live" | "reconnecting";
 
@@ -117,9 +118,9 @@ export interface GatewayClient {
   closeSession(sessionId: string): Promise<boolean>;
   setVisionOffload(enabled: boolean): Promise<void>;
   setMcpToolBridge(enabled: boolean): Promise<void>;
-  /** Makes `providerId` the default for new sessions; running sessions keep their provider. */
   addDriverInstance(driver: string): Promise<{ provider_id: string }>;
   openInstanceLogin(providerId: string): Promise<{ opened: boolean }>;
+  /** Makes `providerId` the default for new sessions; running sessions keep their provider. */
   setActiveProvider(providerId: string): Promise<{ ok: boolean; active_provider: string }>;
   /** Applies a preset (`mode`) or a complete policy. */
   setOptimizationPolicy(update: OptimizationUpdate): Promise<OptimizationUpdateResult>;
@@ -149,11 +150,13 @@ export interface GatewayClient {
 
   /** Everything recorded, or only the usage within `range`. */
   usage(range?: UsageRange): Promise<UsageResponse>;
+  /** The timing wheel, its jobs and recent events, after applying `edit` when given. */
+  scheduler(edit?: SchedulerEdit): Promise<SchedulerReport>;
   /**
    * Plan quota of every enabled stateful provider, or only `provider`. `refresh` asks the
-   * gateway to skip its short cache (it still reuses an answer a few seconds old).
+   * gateway to skip its short cache (it still reuses an answer a few seconds old); `cacheOnly`
+   * reads only that cache and wins over `refresh`.
    */
-  scheduler(edit?: import("@/types/scheduler").Edit): Promise<import("@/types/scheduler").SchedulerReport>;
   quota(options?: { provider?: string; refresh?: boolean; cacheOnly?: boolean }): Promise<QuotaReport>;
   /** Usage per interval between consecutive `bounds` (ascending unix ms, e.g. local midnights). */
   usageSeries(bounds: readonly number[]): Promise<UsageSeriesResponse>;
@@ -359,7 +362,7 @@ export class HttpGatewayClient implements GatewayClient {
     return this.request("/api/telemetry/launchers", { headers: { "X-Liftgate-Client": "dashboard" } });
   }
 
-  scheduler(edit?: import("@/types/scheduler").Edit): Promise<import("@/types/scheduler").SchedulerReport> {
+  scheduler(edit?: SchedulerEdit): Promise<SchedulerReport> {
     return this.request("/api/telemetry/scheduler", {
       headers: { "X-Liftgate-Client": "dashboard" },
       ...(edit ? { method: "POST", body: edit } : {}),

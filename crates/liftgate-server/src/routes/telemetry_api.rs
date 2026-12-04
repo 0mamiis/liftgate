@@ -552,16 +552,16 @@ pub(super) async fn handle_get_quota<B: AcpBackend>(
     };
     let force =
         query_param(&uri, "refresh").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cache_only =
+        query_param(&uri, "cache_only").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mode = match (cache_only, force) {
+        (true, _) => crate::quota::QuotaRead::CacheOnly,
+        (false, true) => crate::quota::QuotaRead::Force,
+        (false, false) => crate::quota::QuotaRead::Normal,
+    };
     let ctx = crate::quota::QuotaContext::for_gateway(&state);
     let registry = state.telemetry.provider_registry();
-    let report = if query_param(&uri, "cache_only")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        crate::quota::quota_report(registry, ctx, only, crate::quota::QuotaRead::CacheOnly).await
-    } else {
-        crate::quota::read_quota_report(registry, ctx, only, force).await
-    };
-    Json(report).into_response()
+    Json(crate::quota::read_quota_report(registry, ctx, only, mode).await).into_response()
 }
 
 /// The trimmed value of `key` in the query string, empty included.
@@ -634,9 +634,18 @@ pub(super) async fn handle_scheduler<B: AcpBackend>(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         if let Some(edit) = edit
-            && let Err(status) = service.edit(edit)
+            && let Err(err) = service.edit(edit)
         {
-            return (status, "Unable to apply scheduler settings").into_response();
+            use crate::scheduler::EditError;
+            let status = match &err {
+                EditError::Disabled => StatusCode::CONFLICT,
+                EditError::Rejected => StatusCode::BAD_REQUEST,
+                EditError::Persist(cause) => {
+                    tracing::error!(error = ?cause, "cannot save scheduler.json");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            return (status, err.to_string()).into_response();
         }
         Json(service.snapshot()).into_response()
     })

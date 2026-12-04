@@ -287,19 +287,12 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
         warm_pool_cooldown_ms: 0,
         agy_manifest_base_url: None,
     };
-    let (stop_tx, stop_rx) = watch::channel(false);
+    let (stop, _) = watch::channel(false);
+    let overrides = AutoUpdateCliOverrides::default();
 
     let mut fleet = Fleet::default();
-    let busy = fleet
-        .sweep(
-            &backend,
-            AutoUpdateCliOverrides::default(),
-            stop_tx.clone(),
-            stop_rx.clone(),
-            opts.clone(),
-        )
-        .await;
-    assert_eq!(busy.status, "deferred_busy");
+    let busy = fleet.sweep(&backend, overrides, &stop, &opts).await;
+    assert_eq!(busy.status, SweepStatus::DeferredBusy);
     assert!(busy.reason.is_some());
     assert!(!fleet.initialized);
     assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 0);
@@ -308,30 +301,17 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
 
     // A new session after AGY prevents the LG upgrade and handoff.
     backend.busy.store(false, Ordering::SeqCst);
-    let partial = fleet
-        .sweep(
-            &backend,
-            AutoUpdateCliOverrides::default(),
-            stop_tx.clone(),
-            stop_rx.clone(),
-            opts.clone(),
-        )
-        .await;
-    assert_eq!(partial.status, "deferred_busy");
-    assert_eq!(partial.targets, vec![("agy", "up_to_date")]);
+    let partial = fleet.sweep(&backend, overrides, &stop, &opts).await;
+    assert_eq!(partial.status, SweepStatus::DeferredBusy);
+    assert_eq!(
+        partial.targets,
+        [(AutoUpdateTarget::Agy, TargetOutcome::UpToDate)]
+    );
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.handoffs.load(Ordering::SeqCst), 0);
     backend.busy.store(false, Ordering::SeqCst);
-    let result = fleet
-        .sweep(
-            &backend,
-            AutoUpdateCliOverrides::default(),
-            stop_tx,
-            stop_rx,
-            opts,
-        )
-        .await;
-    assert_eq!(result.status, "updated");
+    let result = fleet.sweep(&backend, overrides, &stop, &opts).await;
+    assert_eq!(result.status, SweepStatus::Target(TargetOutcome::Updated));
     assert_eq!(result.targets.len(), 2);
     assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 2);
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 1);

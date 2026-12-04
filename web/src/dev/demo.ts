@@ -1,4 +1,3 @@
-import { demoScheduler } from "./scheduler";
 /**
  * Synthetic gateway for `vite dev` (`?demo`). It implements the full
  * `GatewayClient` contract, including the issue #21 endpoints, so every view
@@ -11,6 +10,7 @@ import type {
   UsageRange,
 } from "@/lib/api";
 import { ApiError } from "@/lib/api";
+import { demoScheduler } from "./scheduler";
 import type {
   AvailableModel,
   CacheTelemetrySummary,

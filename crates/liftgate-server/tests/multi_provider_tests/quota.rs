@@ -157,11 +157,10 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
         }
     };
 
-    // A cold cache-only request cannot start a CLI, even with refresh=1.
+    // A cold cache-only request never starts a CLI, even with refresh=1.
     let (_, cold) = get("/api/telemetry/quota?cache_only=1&refresh=1").await;
     assert_eq!(cold["providers"], serde_json::json!([]));
     if std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0") {
-        let (stop, stopped) = tokio::sync::watch::channel(false);
         use liftgate_server::scheduler::{Completion, Details, UpdateJob};
         struct BusyUpdater;
         impl UpdateJob for BusyUpdater {
@@ -184,60 +183,62 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 })
             }
         }
-        // Migrate an older wheel without discarding user policies.
+        // A file from before auto-update joined the wheel keeps its policies.
         let legacy = serde_json::json!({"tick_ms":500,"slots":64,"concurrency":3,
           "defaults":{"quota":{"enabled":true,"period_secs":300,"jitter_secs":30},
           "session-cleanup":{"enabled":true,"period_secs":90,"jitter_secs":0}},"overrides":{}});
         std::fs::write(dir.join("scheduler.json"), legacy.to_string()).unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(liftgate_server::scheduler::run(
             state.clone(),
             stopped,
             Some(Arc::new(BusyUpdater)),
         ));
-        // No demand read. Only the installation-owned fake AGY should appear.
+        // Warming fills the cache with no dashboard read. Profiles with a custom
+        // command stay on demand, so only the installation's agy appears.
         let warmed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let (_, report) = get("/api/telemetry/quota?cache_only=1").await;
                 if report["providers"]
                     .as_array()
-                    .is_some_and(|items| !items.is_empty())
+                    .is_some_and(|p| !p.is_empty())
                 {
                     break report;
                 }
                 tokio::task::yield_now().await;
             }
         })
-        .await;
+        .await
+        .unwrap();
+        assert_eq!(warmed["providers"].as_array().map(Vec::len), Some(1));
+        let row = &warmed["providers"][0];
+        assert_eq!(row["provider_id"], "agy");
+        assert_eq!(row["background_refresh"], true);
+        assert!(row["snapshot"].is_object());
+
         let (status, report) = get("/api/telemetry/scheduler").await;
         assert_eq!(status, StatusCode::OK);
+        let jobs = &report["wheel"]["jobs"];
+        assert_eq!(jobs["session-cleanup"]["policy"]["period_secs"], 90);
+        let update = &jobs["auto-update"];
         assert_eq!(
-            report["wheel"]["config"]["defaults"]["quota"]["period_secs"],
-            300
+            update["policy"]["period_secs"], 900,
+            "inherits the fleet interval"
         );
-        let job = &report["wheel"]["jobs"]["auto-update"];
-        assert_eq!(job["policy"]["period_secs"], 900);
-        assert_eq!(job["last"], "deferred_busy");
-        assert_eq!(job["retry"], true);
-        assert_eq!(job["completed"], 0);
+        assert_eq!(update["last"], "deferred_busy");
+        assert_eq!(update["retry"], true);
+        assert_eq!(update["completed"], 0);
+        assert_eq!(update["details"]["reason"], "active session");
         assert_eq!(
             report["updates"],
             serde_json::json!({"attempts":1,"deferred":1,"updated_targets":0})
         );
-        assert_eq!(
-            report["wheel"]["jobs"]["session-cleanup"]["policy"]["period_secs"],
-            90
+        assert!(jobs["quota/agy"]["bucket"].is_array());
+        assert!(
+            !report.to_string().contains("fake-agy"),
+            "no commands in snapshots"
         );
-        assert_eq!(job["details"]["reason"], "active session");
-        assert!(report["wheel"]["jobs"]["quota/agy"]["due"].is_number());
-        assert!(report["wheel"]["levels"].as_u64().is_some_and(|n| n >= 2));
-        let placement = &report["wheel"]["jobs"]["quota/agy"]["bucket"];
-        assert!(placement.is_array());
-        assert!(report["wheel"]["events"].as_array().is_some_and(|events| {
-            events
-                .iter()
-                .any(|e| e["id"] == "quota/agy" && &e["to"] == placement)
-        }));
-        assert!(!report.to_string().contains("fake-agy"));
+
         let post = |origin: &'static str, tick_ms: u32| {
             let router = router.clone();
             async move {
@@ -259,6 +260,7 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
                 resp.status()
             }
         };
+        let saved = || std::fs::read_to_string(dir.join("scheduler.json")).unwrap();
         assert_eq!(
             post("https://other.invalid", 500).await,
             StatusCode::FORBIDDEN
@@ -267,32 +269,15 @@ echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","
             post("http://127.0.0.1:8787", 0).await,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("scheduler.json")).unwrap(),
-            legacy.to_string()
-        );
+        assert_eq!(saved(), legacy.to_string(), "refused edits are not saved");
         assert_eq!(post("http://127.0.0.1:8787", 500).await, StatusCode::OK);
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("scheduler.json")).unwrap()).unwrap();
-        assert_eq!(config["tick_ms"], 500);
+        let config: Value = serde_json::from_str(&saved()).unwrap();
         assert_eq!(
             get("/api/telemetry/scheduler").await.1["wheel"]["config"],
             config
         );
         let _ = stop.send_replace(true);
         assert!(worker.await.is_ok());
-        assert!(warmed.is_ok_and(|report| {
-            let Some(rows) = report["providers"].as_array() else {
-                return false;
-            };
-            rows.len() == 1
-                && rows.first().is_some_and(|p| {
-                    p["provider_id"] == "agy"
-                        && p["cached"] == true
-                        && p["background_refresh"] == true
-                        && p["snapshot"].is_object()
-                })
-        }));
     }
 
     let (status, report) = get("/api/telemetry/quota").await;

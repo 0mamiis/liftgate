@@ -246,68 +246,37 @@ Leaf crates compile in parallel; heavy dependencies (`axum`, `clap`,
 
 ## Recurring gateway work
 
-See the [design and worked example](timing-wheel-design.md) for the call chain, ownership and timing guarantees.
+Quota warming, idle-session cleanup and fleet auto-updates share one
+hierarchical timing wheel owned by the gateway. The
+[design notes](timing-wheel-design.md) (Chinese) walk through ownership, the
+call chain and a worked example; [benchmarks](timing-wheel-benchmarks.md)
+list costs and limits.
 
-The ownership model comes from [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h)
-and its [bucket rotation](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.cc).
-`ReferenceWheel<T>` accepts an arbitrary `Arc<T>` via `insert(delay, &entry)` for both
-initial placement and renewal. Each placement holds
-one reference. Multiple placements can extend the lifetime of the same
-object. The last release runs its ordinary destructor.
+- `liftgate-timing-wheel`: `TimerIndex` links dense `u32` IDs into buckets by
+  absolute tick; the level is the highest bit in which deadline and cursor
+  differ, and a jump visits each ring at most once. `ReferenceWheel<T>` holds
+  one `Arc<T>` per placement, as in
+  [netpoll-cpp](https://github.com/acking-you/netpoll-cpp/blob/master/netpoll/net/inner/timing_wheel.h):
+  placing an object again clones its `Arc`, cascades move only the index, and
+  the object lives until its last placement expires. `TimingWheel` runs a
+  one-shot callback on that final release; cancelling or dropping the wheel
+  disarms it.
+- `liftgate-scheduler`: recurring policies on top of the reference wheel. Each
+  job keeps one `Arc` that every placement clones, so renewal does not
+  allocate. An expired placement is dropped outside the scheduler lock, queues
+  one run (missed periods coalesce) and places the next one with fresh jitter.
+  The scheduler also owns the FIFO queue, the worker limit, run tokens that
+  fence results of replaced jobs, busy retries and the last 128 events.
+- `liftgate-task-runner`: binds each job group to an async closure and runs it
+  on Tokio. A panicking worker still returns its slot.
+- `liftgate-server` (`scheduler.rs`): the gateway clock, `scheduler.json` and
+  the job list, rebuilt every five seconds from eligible provider profiles.
+  Only profiles that run the gateway's own executable with default arguments
+  are warmed unattended, and the launch revision is checked again before each
+  read. Edits are validated and saved before they take effect. The control
+  plane supplies the auto-update sweep: the wheel inherits the fleet interval,
+  and a busy sweep replaces the next deadline with a jittered retry. Upgrades
+  still require zero active sessions.
 
-The C++ implementation chains callback entries for intermediate levels.
-Here a 32-bit index moves between buckets while the reference stays in place.
-The highest differing bits of cursor and deadline select the level.
-Each ring is visited at most once per jump. The default dial shows the
-absolute tick modulo the first ring size.
-
-`TimingWheel::after(delay, closure)` wraps a one-shot action and returns
-a weak handle. `renew(delay, &handle)` clones the same reference into
-another bucket, preserving existing placements. `cancel(&handle)` releases
-the closure immediately. Its inert placements drain at their original ticks. Holding an upgraded reference past expiry defers execution.
-The callback runs on the last releasing thread. Cancellation and shutdown
-disarm pending actions. Raw reference wheels simply release their objects.
-To re-enter shared state, collect expired references under the lock and
-drop them after unlocking.
-
-`Scheduler` supplies a recurring callback that weakly references its owner.
-On release it queues one occurrence, coalesces missed periods and schedules
-a new placement of the same task with jitter. The job holds a stable
-`Arc<Recurring>`. `ReferenceWheel::renew_at` clones it into a bucket.
-The per-placement destructor receives this reference at expiry and runs
-outside the agenda lock. The task itself survives the transition.
-`watch_task` observes the same allocation across renewals. Only an explicit
-`watch` promotes a single placement to a separately shared lease.
-A geometry change transfers existing references and rounds deadlines to
-the new tick. A policy or revision change invalidates superseded callbacks.
-Group names, bounded history, admission and retries belong to the scheduler.
-`Runner::register(group, |invocation| async move { ... })` binds application
-work to a group. Tokio workers return run tokens, including on join failure.
-A removed or replaced job cannot inherit an old run's result.
-
-The server reconciles eligible profiles every five seconds and rechecks the
-launch revision before dispatch. A single gateway-owned worker set serves
-all listeners. The quota cache owns the underlying CLI probe and deduplicates
-concurrent dashboard and scheduler requests. The scheduler stores task IDs, outcome codes and bounded idle-gate reasons
-in its event history. Settings edits are serialized and
-atomically persisted before the new policy becomes visible.
-
-The live gateway supplies an upgrade callback to the server. The updater
-owns target switches, idle checks, supervised update commands, ledger writes
-and restart handoff. It has no periodic loop. Local settings changes are
-reconciled alongside provider changes. The wheel inherits the fleet interval
-(including environment overrides) unless the task has an explicit policy.
-Busy completions replace the next timer with a jittered retry only if the
-task policy has not changed during execution. Older scheduler files acquire
-the new group without losing their settings.
-
-See [timing wheel benchmarks](timing-wheel-benchmarks.md) for costs and limits.
-
-The optional 3D inspector reads physical addresses from the timer index.
-Linking returns the destination. Cascades notify the scheduler through a
-statically dispatched observer. The current placement and transition events
-carry two small integers. The node layout stays unchanged. The inspector
-groups jobs by placement, projects the rings using Canvas and animates new
-transitions from the bounded event log. It does not infer migrations after
-a skipped tick. The inspector uses the latest snapshot during replay. The
-renderer loads on demand and respects reduced-motion preferences.
+The dashboard's 3D view reads the physical `[level, slot]` address of each
+job and the `from`/`to` addresses recorded with cascades and expirations.

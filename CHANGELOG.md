@@ -6,26 +6,20 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Switch from the default dial to a rotatable 3D view of the scheduler's physical levels. Inspect any bucket and replay recorded insertions, cascades and expirations.
-
-- The gateway refreshes eligible CLI plan quotas in memory at startup and then every five minutes plus a random 0–30 seconds, even with no dashboard open. Visible quota panels read the shared cache every 30 seconds. Set `LIFTGATE_QUOTA_WARMUP=0` to disable background probes.
-
-- The new Scheduler dashboard shows the live timing wheel, jobs and recent events. Wheel settings, group defaults and individual overrides persist across restarts. Idle session cleanup and automatic upgrades share the wheel. Upgrade events show individual target results and reasons for deferral. Upgrades still require zero active sessions.
-
-### Fixed
-
-- Periodic jobs and retries now wait until the requested deadline even when registered between ticks. Timer handles are scoped to their originating wheel.
-- The scheduler distinguishes bucket movement, idle checks, busy retries and confirmed upgrades. Deferred attempts no longer increment completions. Countdown labels show the type of upcoming check and history marks replaced deadlines.
-
-- On-demand quota inspectors refresh after completed turns and quota resets. All inspectors show the age of the last reading and offer manual refresh. A deleted instance link no longer opens another provider's controls.
-- Automatic CLI IDs and dashboard suggestions skip retained login directories. A stale dashboard create cannot overwrite an existing instance or its key. Codex key-based profiles keep their authentication mode in the suggested login command.
+- Scheduler dashboard (`#/scheduler`): quota warming, idle-session cleanup and auto-update share one timing wheel, with next deadlines, outcomes and the last 128 events. Wheel settings, group defaults and per-job overrides persist in `scheduler.json`; jobs can be paused and resumed. A 3D view shows the physical rings and replays recorded insertions, cascades and expirations.
+- The gateway reads eligible CLI plan quotas at startup and then every five minutes plus a random 0–30 seconds, even with no dashboard open. Visible quota panels read the shared cache every 30 seconds without starting a CLI. Set `LIFTGATE_QUOTA_WARMUP=0` to disable background reads.
+- The Providers dashboard groups instances by driver and shows live requests on their connections. Add a sibling instance with one click, open it at `#/providers/<id>`, test it, view its quota or make it the default. A same-origin loopback dashboard can open the official Antigravity login terminal for standard profiles.
 
 ### Changed
 
-- The gateway now runs registered background callbacks on a shared reference-counted timing wheel. One-shot timers and recurring policies have separate lifetimes. Dashboard task names and saved scheduling settings are unchanged.
+- Auto-update runs on the scheduler. It inherits the fleet interval (normally 30 minutes) plus 0–30 seconds, retries about a minute after finding the gateway busy, and still requires zero active sessions before every target. Events show each target's result and why a sweep was deferred.
+- New dashboard instances start from driver defaults. Explicit CLI clones no longer inherit Antigravity state-directory flags.
 
-- The Providers dashboard groups instances by driver and shows live requests on their connections. Select an instance to inspect its configuration, check plan quota or test connectivity. Add a sibling with one click. A local same-origin dashboard can request an official Antigravity login terminal for standard profiles.
-- Fresh dashboard instances start with driver defaults and skip retained state directories. Explicit CLI clones no longer inherit Antigravity state-directory flags.
+### Fixed
+
+- Automatic instance IDs and dashboard suggestions skip retained login directories, and a stale dashboard create can no longer overwrite an existing instance or its key.
+- On-demand quota inspectors refresh after completed turns and quota resets, show the age of the last reading and offer a manual refresh. A link to a deleted instance no longer opens another provider's controls.
+- Codex key-based profiles keep their authentication mode in the suggested login command.
 
 ## [0.3.18] - 2026-12-04
 

@@ -18,7 +18,6 @@ type Props = {
   wheel: Wheel;
   focus: string;
   setFocus: (id: string) => void;
-  name: (key: string) => string;
   timeOf: (ms: number) => string;
 };
 type Motion = { at: number; events: Event[]; replay: boolean };
@@ -28,11 +27,11 @@ export const Wheel3D = memo(function Wheel3D({
   wheel,
   focus,
   setFocus,
-  name,
   timeOf,
 }: Props) {
-  const { locale } = useI18n();
-  const t = (zh: string, en: string) => (locale === "zh" ? zh : en);
+  const { m } = useI18n();
+  const { term } = m.scheduler;
+  const t = m.scheduler.layered;
   const rings = useMemo(() => layers(wheel), [wheel]);
   const paths = useMemo(() => physicalEvents(wheel), [wheel]);
   const [camera, setCamera] = useState(home);
@@ -191,13 +190,15 @@ export const Wheel3D = memo(function Wheel3D({
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
         <strong className="flex items-center gap-2">
           <Box size={17} />
-          {t("分层时间轮", "Layered wheel")}
+          {t.title}
         </strong>
         <span className="font-mono text-xs text-slate-300">
-          {rings.length} {t("层", "levels")} ·{" "}
-          {rings.reduce((s, r) => s + r.bins.size, 0)} /{" "}
-          {rings.reduce((s, r) => s + r.slots, 0)} {t("槽位占用", "occupied")} ·
-          tick {wheel.cursor}
+          {t.summary(
+            rings.length,
+            rings.reduce((s, r) => s + r.bins.size, 0),
+            rings.reduce((s, r) => s + r.slots, 0),
+            wheel.cursor,
+          )}
         </span>
       </header>
       <div className="grid lg:grid-cols-[minmax(0,1.5fr)_minmax(300px,1fr)]">
@@ -210,29 +211,23 @@ export const Wheel3D = memo(function Wheel3D({
         >
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 text-xs text-slate-300">
             <span>
-              {t(
-                "拖动旋转与俯仰 · 点选槽位",
-                "Drag to orbit and tilt · select a bucket",
-              )}
+              {t.dragHint}
             </span>
             <button className={button} onClick={() => setCamera(home)}>
               <RotateCcw className="inline" size={13} />{" "}
-              {t("复位视角", "Reset view")}
+              {t.resetView}
             </button>
           </div>
           <div ref={viewport} className="max-h-[540px] overflow-auto">
             {rings.length === 0 ? (
               <p className="p-10 text-center">
-                {t("尚未分配槽位", "No buckets allocated yet")}
+                {t.noBuckets}
               </p>
             ) : (
               <canvas
                 ref={canvas}
                 role="img"
-                aria-label={t(
-                  "分层槽位，可用下方控件选择",
-                  "Layered buckets, also selectable in the inspector",
-                )}
+                aria-label={t.canvasAria}
                 className="block w-full cursor-grab touch-none active:cursor-grabbing"
                 style={{ height }}
                 onPointerDown={(e) => {
@@ -280,19 +275,17 @@ export const Wheel3D = memo(function Wheel3D({
             )}
           </div>
           <div className="flex flex-wrap justify-center gap-4 px-3 pb-3 text-xs">
-            <span className="text-amber-200">━ {t("当前游标", "Cursor")}</span>
-            <span className="text-cyan-200">
-              ● {t("任务 · 数字为同槽数量", "Tasks · number shows shared slot")}
-            </span>
-            <span>▣ {t("选中", "Selected")}</span>
+            <span className="text-amber-200">━ {t.legendCursor}</span>
+            <span className="text-cyan-200">● {t.legendTasks}</span>
+            <span>▣ {t.legendSelected}</span>
           </div>
           {head && (
             <button
               className="w-full border-t border-white/10 px-4 py-2 text-left text-xs break-all"
               onClick={() => setMotion(null)}
             >
-              {motion?.replay ? t("回放", "Replay") : t("最新", "Latest")} ·{" "}
-              {name(eventStatus(head))} · {head.id} · {pathLabel(head)} ×
+              {motion?.replay ? t.replay : t.latest} · {term(eventStatus(head))} · {head.id} ·{" "}
+              {pathLabel(head)} ×
             </button>
           )}
         </div>
@@ -301,7 +294,7 @@ export const Wheel3D = memo(function Wheel3D({
             <>
               <div className="flex flex-wrap items-center gap-2">
                 <Crosshair size={16} />
-                <strong>{t("槽位检查", "Bucket inspector")}</strong>
+                <strong>{t.inspector}</strong>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {rings.map((r) => (
@@ -322,13 +315,9 @@ export const Wheel3D = memo(function Wheel3D({
                 ))}
               </div>
               <div className="text-xs leading-5 text-slate-300">
-                {ring.stride} tick · {span(tick * ring.stride)} /{" "}
-                {t("槽", "bucket")} · {span(tick * ring.stride * ring.slots)} /{" "}
-                {t("圈", "rotation")} · {t("游标", "Cursor")} #{ring.cursor}
+                {t.ringScale(ring.stride, span(tick * ring.stride), span(tick * ring.stride * ring.slots), ring.cursor)}
                 <br />
-                {t("下次推进", "Next step")}{" "}
-                {timeOf((ring.step + 1) * ring.stride * tick)} · {ring.count}{" "}
-                {t("个任务", "tasks")}
+                {t.nextStep(timeOf((ring.step + 1) * ring.stride * tick), ring.count)}
               </div>
               <div className="grid grid-cols-[repeat(16,minmax(0,1fr))] gap-[3px]">
                 {Array.from({ length: ring.slots }, (_, i) => (
@@ -352,9 +341,9 @@ export const Wheel3D = memo(function Wheel3D({
                 ))}
               </div>
               <label className="flex items-center gap-2 text-xs">
-                {t("槽位", "Bucket")}
+                {t.bucket}
                 <select
-                  aria-label={t("槽位", "Bucket")}
+                  aria-label={t.bucket}
                   className="min-w-24 rounded-lg border border-white/20 bg-[#111e33] p-1"
                   value={bin}
                   onChange={(e) => select([ring.n, Number(e.target.value)])}
@@ -365,16 +354,10 @@ export const Wheel3D = memo(function Wheel3D({
                     </option>
                   ))}
                 </select>
-                {contents.length
-                  ? contents.length + " " + t("个任务", "tasks")
-                  : t("空槽", "Empty")}
+                {contents.length ? t.taskCount(contents.length) : t.emptyBucket}
               </label>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
-                <span>
-                  {t("再过", "Next visit in")}{" "}
-                  {span((nextVisit - wheel.cursor) * tick)}
-                  {t(" 扫到此槽", "")}
-                </span>
+                <span>{t.nextVisit(span((nextVisit - wheel.cursor) * tick))}</span>
                 <button
                   className={button}
                   onClick={() => {
@@ -382,7 +365,7 @@ export const Wheel3D = memo(function Wheel3D({
                     setFilter(address);
                   }}
                 >
-                  {t("查看此槽轨迹", "Filter by bucket")}
+                  {t.filterBucket}
                 </button>
               </div>
               {contents.length > 0 && (
@@ -406,14 +389,10 @@ export const Wheel3D = memo(function Wheel3D({
                         <strong style={{ color: hue(ring.n) }}>{id}</strong>
                         {due != null && (
                           <span className="block text-slate-300">
-                            {crossing !== due &&
-                              t("仅换槽 ", "Bucket change ") +
-                                timeOf(crossing) +
-                                " · "}
+                            {crossing !== due && t.bucketChange(timeOf(crossing)) + " · "}
                             {id === "auto-update"
-                              ? name(nextCheck(job)) + " "
-                              : t("到期 ", "Due ")}
-                            {timeOf(due)}
+                              ? term(nextCheck(job)) + " " + timeOf(due)
+                              : t.dueAt(timeOf(due))}
                           </span>
                         )}
                       </button>
@@ -424,7 +403,7 @@ export const Wheel3D = memo(function Wheel3D({
             </>
           )}
           <div className="border-t border-white/10 pt-3 text-xs">
-            <strong>{t("轨迹回放", "Transition replay")}</strong>
+            <strong>{t.transitions}</strong>
             {filter && (
               <button className="ml-2" onClick={() => setFilter(null)}>
                 {location(filter)} ×
@@ -435,24 +414,12 @@ export const Wheel3D = memo(function Wheel3D({
                 {focus} ×
               </button>
             )}
-            <p className="mt-1 text-slate-300">
-              {t(
-                "回放仅叠加轨迹，槽位显示最新快照。",
-                "Playback overlays the latest bucket snapshot.",
-              )}
-            </p>
+            <p className="mt-1 text-slate-300">{t.transitionsHint}</p>
             {gap && (
-              <p className="text-amber-200">
-                {t(
-                  "部分事件已超出 128 条记录窗口。",
-                  "Some events fell outside the 128-event window.",
-                )}
-              </p>
+              <p className="text-amber-200">{t.gap}</p>
             )}
             {!recent.length && (
-              <p className="mt-2">
-                {t("等待入轮或下移", "Waiting for transitions")}
-              </p>
+              <p className="mt-2">{t.waiting}</p>
             )}
             <div className="mt-2 max-h-40 overflow-auto">
               {recent.map((e) => (
@@ -469,7 +436,7 @@ export const Wheel3D = memo(function Wheel3D({
                   <span className="min-w-0 flex-1">
                     <strong className="block truncate">{e.id}</strong>
                     <span className="text-slate-300">
-                      {name(eventStatus(e))} · {pathLabel(e)}
+                      {term(eventStatus(e))} · {pathLabel(e)}
                     </span>
                   </span>
                   <time className="text-slate-400">{timeOf(e.at)}</time>

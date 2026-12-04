@@ -53,12 +53,11 @@ impl QuotaContext {
 pub(crate) static WARMUP: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0"));
 
+/// Whether the scheduler may read this quota unattended: never with a command or
+/// arguments taken from an editable profile, and only under the CLI's own login.
 pub(crate) fn automatic(profile: &ProviderProfileConfig, probe: &QuotaProbe) -> bool {
-    // Unattended work must never execute a command or arguments from an editable profile.
     profile.enabled
-        && profile.command.is_none()
-        && profile.command_args.is_empty()
-        && profile.explicit_data_dir().is_none()
+        && liftgate_provider_instances::uses_installation_launch(profile)
         && probe.login == ProbeLogin::Cli
 }
 
@@ -79,35 +78,21 @@ pub(crate) fn plan_probe(
     Some((driver, probe))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum QuotaRead {
+/// How a quota request may use the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaRead {
+    /// A fresh cached answer, else a new read. Profiles the scheduler keeps warm
+    /// return their last answer at any age.
     Normal,
+    /// Bypass the TTL (still at most one read per 5 s per provider).
     Force,
+    /// Only the last completed answer; never starts a CLI.
     CacheOnly,
 }
 
 /// Reads the quota of every enabled quota-capable provider (or only `only`), in parallel.
-/// `force` bypasses the cache TTL. Providers keep their `providers.json` order.
+/// Providers keep their `providers.json` order.
 pub async fn read_quota_report(
-    registry: Arc<ProviderRuntimeRegistry>,
-    ctx: QuotaContext,
-    only: Option<ProviderId>,
-    force: bool,
-) -> QuotaReport {
-    quota_report(
-        registry,
-        ctx,
-        only,
-        if force {
-            QuotaRead::Force
-        } else {
-            QuotaRead::Normal
-        },
-    )
-    .await
-}
-
-pub(crate) async fn quota_report(
     registry: Arc<ProviderRuntimeRegistry>,
     ctx: QuotaContext,
     only: Option<ProviderId>,
@@ -135,7 +120,7 @@ pub(crate) async fn quota_report(
             .scheduler
             .get()
             .filter(|_| *WARMUP && automatic(&profile, &probe))
-            .and_then(|service| service.enabled(profile.id.as_str()));
+            .and_then(|service| service.quota_warming(profile.id.as_str()));
         let cache = registry.quota_cache();
         let read = match mode {
             QuotaRead::CacheOnly => {

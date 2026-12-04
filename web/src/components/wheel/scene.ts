@@ -2,7 +2,7 @@ import type { Address } from "@/types/scheduler";
 import type { Layer, Event } from "./model";
 
 const tau = 2 * Math.PI;
-export const colors = ["#49e1cb", "#74b4ff", "#c4a3ff", "#ff98c0"];
+const colors = ["#49e1cb", "#74b4ff", "#c4a3ff", "#ff98c0"];
 export const hue = (n: number) => colors[(n - 1) % colors.length] ?? "#49e1cb";
 export type Camera = { yaw: number; pitch: number };
 export const home: Camera = { yaw: -1.25, pitch: 0.275 };
