@@ -276,32 +276,39 @@ pub(super) async fn handle_get_provider_templates<B: AcpBackend>(
         return err.into_openai_response();
     }
     let registry = state.telemetry.provider_registry();
-    let templates: Vec<_> = liftgate_types::provider::ProviderDriverKind::ALL
-        .iter()
-        .map(|driver| {
-            let suggested_id = registry.next_default_instance_id(*driver);
-            let suggested_display_name = driver.default_instance_display_name(&suggested_id);
-            let default_data_dir = registry
-                .default_instance_data_dir(*driver, &suggested_id)
-                .map(|p| p.display().to_string());
-            let mut profile = liftgate_types::provider::ProviderProfileConfig::builtin(
-                suggested_id.clone(),
-                *driver,
-            );
-            profile.display_name = suggested_display_name.clone();
-            json!({
-                "driver": driver,
-                "display_name": driver.display_name(),
-                "family": driver.family(),
-                "suggested_id": suggested_id.as_str(),
-                "suggested_display_name": suggested_display_name,
-                "default_data_dir": default_data_dir,
-                "uses_isolated_state_dir": driver.uses_isolated_state_dir(),
-                "profile": profile,
+    match tokio::task::spawn_blocking(move || {
+        liftgate_types::provider::ProviderDriverKind::ALL
+            .iter()
+            .map(|driver| {
+                let suggested_id = registry.fresh_instance_id(*driver)?;
+                let suggested_display_name = driver.default_instance_display_name(&suggested_id);
+                let default_data_dir = registry
+                    .default_instance_data_dir(*driver, &suggested_id)
+                    .map(|p| p.display().to_string());
+                let mut profile = liftgate_types::provider::ProviderProfileConfig::builtin(
+                    suggested_id.clone(),
+                    *driver,
+                );
+                profile.display_name = suggested_display_name.clone();
+                Ok(json!({
+                    "driver": driver,
+                    "display_name": driver.display_name(),
+                    "family": driver.family(),
+                    "suggested_id": suggested_id.as_str(),
+                    "suggested_display_name": suggested_display_name,
+                    "default_data_dir": default_data_dir,
+                    "uses_isolated_state_dir": driver.uses_isolated_state_dir(),
+                    "profile": profile,
+                }))
             })
-        })
-        .collect();
-    Json(json!({ "templates": templates })).into_response()
+            .collect::<Result<Vec<_>, liftgate_provider_registry::ProviderRegistryError>>()
+    })
+    .await
+    {
+        Ok(Ok(templates)) => Json(json!({ "templates": templates })).into_response(),
+        Ok(Err(err)) => registry_error_response(err),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub(super) async fn handle_get_provider_detail<B: AcpBackend>(
@@ -354,15 +361,26 @@ pub(super) async fn handle_upsert_provider<B: AcpBackend>(
     let prev_agy_rev = (id == liftgate_types::provider::ProviderId::agy())
         .then(|| builtin_agy_revision(&registry))
         .flatten();
-    if payload.create && registry.profile(&id).is_some() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": { "type": "invalid_request_error", "code": "provider_exists", "message": format!("provider `{id}` already exists") } })),
-        )
-            .into_response();
-    }
-    if let Err(err) = registry.upsert_provider(payload.profile, payload.api_key) {
-        return registry_error_response(err);
+    let writer = registry.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        if payload.create {
+            writer.create_provider(payload.profile, payload.api_key)
+        } else {
+            writer
+                .upsert_provider(payload.profile, payload.api_key)
+                .map(|()| true)
+        }
+    })
+    .await;
+    match written {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            let message = format!("provider ID `{id}` is already in use or has retained state");
+            let error = json!({ "type": "invalid_request_error", "code": "provider_exists", "message": message });
+            return (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response();
+        }
+        Ok(Err(err)) => return registry_error_response(err),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     let profiles = registry.profiles_with_effective_proxy();
     evict_stale_provider_runtimes(&state, &registry, &profiles);

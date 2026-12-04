@@ -47,6 +47,63 @@ struct RegistryInner {
 }
 
 impl RegistryInner {
+    fn reserved_dirs(&self) -> std::collections::HashSet<PathBuf> {
+        self.config
+            .providers
+            .iter()
+            .flat_map(|p| {
+                self.resolved_data_dir(p).into_iter().chain(
+                    liftgate_provider_instances::absolute_agy_state_dirs(p).map(clean_lexical_path),
+                )
+            })
+            .collect()
+    }
+
+    fn state_dir_occupied(
+        path: PathBuf,
+        reserved: &std::collections::HashSet<PathBuf>,
+    ) -> Result<bool, ProviderRegistryError> {
+        if reserved.contains(&path) {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(ProviderRegistryError::ReadStateFile { path, source }),
+        }
+    }
+
+    fn fresh_instance_id(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        let root = self.state_root();
+        let taken: std::collections::HashSet<_> = self
+            .config
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .chain(self.credentials.keys.keys().map(String::as_str))
+            .collect();
+        let reserved = self.reserved_dirs();
+        let prefix = driver.default_instance_id_prefix();
+        for n in 2..=65_535 {
+            let Ok(id) = ProviderId::try_new(format!("{prefix}-{n}")) else {
+                break;
+            };
+            if taken.contains(id.as_str()) {
+                continue;
+            }
+            if let Some(root) = &root
+                && Self::state_dir_occupied(provider_instance_dir(root, &id), &reserved)?
+            {
+                continue;
+            }
+            return Ok(id);
+        }
+        Err(ProviderRegistryError::InstanceLimit)
+    }
+
     fn readiness(&self, profile: &ProviderProfileConfig) -> ProviderReadiness {
         ProviderReadiness::derive(profile.enabled, self.auth_configured(profile))
     }
@@ -324,6 +381,16 @@ impl ProviderRegistry {
         self.read_guard().effective_proxy(profile)
     }
 
+    /// Suggests an unused ID without adopting another account's retained state directory.
+    /// Suggestions are advisory. Dashboard creates check again while holding the mutation lock.
+    pub fn fresh_instance_id(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        self.read_guard().fresh_instance_id(driver)
+    }
+
+    /// Config-only ID for callers that do not intend to allocate a new login.
     #[must_use]
     pub fn next_default_instance_id(&self, driver: ProviderDriverKind) -> ProviderId {
         let guard = self.read_guard();
@@ -438,70 +505,68 @@ impl ProviderRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let guard = self.read_guard();
-        let root = guard.state_root();
-        let taken: std::collections::HashSet<_> = guard
-            .config
-            .providers
-            .iter()
-            .map(|p| p.id.as_str())
-            .chain(guard.credentials.keys.keys().map(String::as_str))
-            .collect();
-        let reserved: std::collections::HashSet<_> = guard
-            .config
-            .providers
-            .iter()
-            .filter_map(|p| guard.resolved_data_dir(p))
-            .collect();
-        let prefix = driver.default_instance_id_prefix();
-        for n in 2..=65_535 {
-            let Ok(id) = ProviderId::try_new(format!("{prefix}-{n}")) else {
-                break;
-            };
-            if taken.contains(id.as_str()) {
-                continue;
-            }
-            if let Some(root) = &root {
-                let path = provider_instance_dir(root, &id);
-                if reserved.contains(&path) {
-                    continue;
-                }
-                match std::fs::symlink_metadata(&path) {
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(source) => {
-                        return Err(ProviderRegistryError::ReadStateFile { path, source });
-                    }
-                }
-            }
-            let mut config = guard.config.clone();
-            config.upsert(liftgate_provider_instances::new_instance(
-                id.clone(),
-                driver,
-            ));
-            persist(
-                guard
-                    .providers_path
-                    .clone()
-                    .map(|path| (path, config.clone())),
-            )?;
-            drop(guard);
-            self.write_guard().config = config;
-            return Ok(id);
-        }
-        Err(ProviderRegistryError::InstanceLimit)
+        let id = guard.fresh_instance_id(driver)?;
+        let mut config = guard.config.clone();
+        config.upsert(liftgate_provider_instances::new_instance(
+            id.clone(),
+            driver,
+        ));
+        persist(
+            guard
+                .providers_path
+                .clone()
+                .map(|path| (path, config.clone())),
+        )?;
+        drop(guard);
+        self.write_guard().config = config;
+        Ok(id)
     }
 
     /// Inserts or replaces `profile`. `secret`: `None` keeps the vault, `Some("")` removes the
     /// stored key, anything else stores it (trimmed) in `credentials.json`.
     pub fn upsert_provider(
         &self,
-        mut profile: ProviderProfileConfig,
+        profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<(), ProviderRegistryError> {
+        self.write_profile(profile, secret, false).map(|_| ())
+    }
+
+    /// Returns false if the ID, vault entry or implicit login directory is already occupied.
+    /// A losing create never updates the winning profile or its credentials.
+    pub fn create_provider(
+        &self,
+        profile: ProviderProfileConfig,
+        secret: Option<String>,
+    ) -> Result<bool, ProviderRegistryError> {
+        self.write_profile(profile, secret, true)
+    }
+
+    fn write_profile(
+        &self,
+        mut profile: ProviderProfileConfig,
+        secret: Option<String>,
+        create: bool,
+    ) -> Result<bool, ProviderRegistryError> {
         let _mutation = self
             .file_mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if create {
+            let guard = self.read_guard();
+            if guard.config.get(&profile.id).is_some()
+                || guard.credentials.keys.contains_key(profile.id.as_str())
+            {
+                return Ok(false);
+            }
+            if profile.uses_default_isolated_dir()
+                && profile.explicit_data_dir().is_none()
+                && let Some(dir) = guard.resolved_data_dir(&profile)
+                && RegistryInner::state_dir_occupied(dir, &guard.reserved_dirs())?
+            {
+                return Ok(false);
+            }
+        }
         let (prov_write, cred_write) = {
             let mut guard = self.write_guard();
             if let Some(explicit) = profile.explicit_data_dir() {
@@ -524,7 +589,8 @@ impl ProviderRegistry {
             (guard.providers_write(), cred_write)
         };
         persist(cred_write)?;
-        persist(prov_write)
+        persist(prov_write)?;
+        Ok(true)
     }
 
     /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
@@ -1299,14 +1365,40 @@ mod tests {
             liftgate_provider_instances::new_instance(ProviderId::try_new("other")?, driver);
         claimed.data_dir = Some(root.join("providers/agy-3"));
         reg.upsert_provider(claimed, None)?;
+        let mut legacy =
+            liftgate_provider_instances::new_instance(ProviderId::try_new("legacy")?, driver);
+        legacy.command_args = vec![format!(
+            "--gemini_dir={}",
+            root.join("providers/agy-4").display()
+        )];
+        reg.upsert_provider(legacy, None)?;
+        let suggestion = reg.fresh_instance_id(driver)?;
+        assert_eq!(suggestion.as_str(), "agy-5");
+        for n in 2..5 {
+            let reserved = ProviderId::try_new(format!("agy-{n}"))?;
+            assert!(!reg.create_provider(
+                liftgate_provider_instances::new_instance(reserved.clone(), driver),
+                Some("test-only".into())
+            )?);
+            assert!(!reg.has_stored_key(&reserved));
+        }
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 let reg = &reg;
                 scope.spawn(move || assert!(reg.add_driver_instance(driver).is_ok()));
             }
         });
+        // A form opened before quick-create cannot overwrite its winner or attach a key.
+        let mut stale = liftgate_provider_instances::new_instance(suggestion.clone(), driver);
+        stale.display_name = "stale form".to_owned();
+        assert!(!reg.create_provider(stale, Some("test-only".into()))?);
+        assert!(!reg.has_stored_key(&suggestion));
+        assert!(
+            reg.profile(&suggestion)
+                .is_some_and(|p| p.display_name != "stale form")
+        );
         let reloaded = ProviderRegistry::load_from_dir(&root, &ModelId::fallback_primary(), None)?;
-        for n in 4..8 {
+        for n in 5..9 {
             let id = ProviderId::try_new(format!("agy-{n}"))?;
             assert!(
                 reloaded

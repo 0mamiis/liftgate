@@ -8,7 +8,7 @@ import { Button, Card, EmptyState, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { providerReadiness, sortProviders } from "@/lib/provider";
+import { providerReadiness, selectedProvider, sortProviders } from "@/lib/provider";
 
 const BUILTIN_IDS: ReadonlySet<string> = new Set([
   "agy",
@@ -38,14 +38,14 @@ export function ProvidersView({
 
   const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
   const active = providers.find((p) => p.active) ?? null;
-  const selected = providers.find((p) => p.id === selectedId) ?? active ?? providers[0];
+  const selected = selectedProvider(providers, selectedId);
   const addInstance = async () => {
     if (busy || !selected) return;
     setBusy(true);
     try {
       const result = await client.addDriverInstance(selected.driver);
-      select(result.provider_id);
       await refresh();
+      select(result.provider_id);
       showFlash({ tone: "ok", text: t.saved(result.provider_id) });
     } catch (e) {
       showFlash({ tone: "err", text: t.failed(errorMessage(e)) });
@@ -94,12 +94,20 @@ export function ProvidersView({
 
   const usageByProvider = new Map((snapshot?.usage?.by_provider ?? []).map((u) => [u.provider_id, u]));
 
-  if (!snapshot || !selected) {
+  if (!snapshot || providers.length === 0) {
     return (
       <Card>
         <EmptyState title={m.shell.views.providers} hint={t.noProviders} />
       </Card>
     );
+  }
+
+  if (!selected) {
+    const fallback = active ?? providers[0];
+    return <Card>
+      <EmptyState title={t.instanceUnavailable(selectedId ?? "")} hint={t.selectExisting} />
+      {fallback && <Button onClick={() => select(fallback.id)}>{t.viewInstance(fallback.id)}</Button>}
+    </Card>;
   }
 
   const editing = editor?.kind === "edit" ? providers.find((p) => p.id === editor.id) : undefined;

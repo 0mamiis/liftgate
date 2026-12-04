@@ -30,6 +30,41 @@ pub fn supports_native_login(p: &ProviderProfileConfig) -> bool {
         && p.endpoint.is_none()
 }
 
+enum DirArg<'a> {
+    Next,
+    Inline(&'a str),
+}
+
+fn dir_arg(arg: &str) -> Option<DirArg<'_>> {
+    let (flag, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+    matches!(flag, "--gemini-dir" | "--gemini_dir")
+        .then(|| value.map_or(DirArg::Next, DirArg::Inline))
+}
+
+/// Absolute state directories explicitly selected in AGY arguments. The working directory
+/// for a relative argument belongs to the child and cannot be inferred from the registry.
+pub fn absolute_agy_state_dirs(profile: &ProviderProfileConfig) -> impl Iterator<Item = &Path> {
+    let mut args = profile.command_args.iter();
+    std::iter::from_fn(move || {
+        if profile.driver != ProviderDriverKind::AgyAcp {
+            return None;
+        }
+        while let Some(arg) = args.next() {
+            let dir = match dir_arg(arg) {
+                Some(DirArg::Next) => args.next().map(String::as_str),
+                Some(DirArg::Inline(path)) => Some(path),
+                None => None,
+            };
+            if let Some(path) = dir.map(Path::new).filter(|p| p.is_absolute()) {
+                return Some(path);
+            }
+        }
+        None
+    })
+}
+
 /// An explicitly cloned profile can inherit model and transport preferences, but never an
 /// Antigravity state directory, including legacy spelling in command arguments.
 pub fn detach_state_dir(profile: &mut ProviderProfileConfig) {
@@ -37,10 +72,12 @@ pub fn detach_state_dir(profile: &mut ProviderProfileConfig) {
     if profile.driver == ProviderDriverKind::AgyAcp {
         let mut args = std::mem::take(&mut profile.command_args).into_iter();
         while let Some(arg) = args.next() {
-            if matches!(arg.as_str(), "--gemini-dir" | "--gemini_dir") {
-                let _ = args.next();
-            } else if !(arg.starts_with("--gemini-dir=") || arg.starts_with("--gemini_dir=")) {
-                profile.command_args.push(arg);
+            match dir_arg(&arg) {
+                Some(DirArg::Next) => {
+                    let _ = args.next();
+                }
+                Some(DirArg::Inline(_)) => {}
+                None => profile.command_args.push(arg),
             }
         }
     }
@@ -64,12 +101,7 @@ pub fn build_agy_extra_args(
     data_dir: Option<&Path>,
 ) -> Vec<String> {
     let mut args = profile.command_args.clone();
-    let has_gemini_dir = args.iter().any(|arg| {
-        arg == "--gemini-dir"
-            || arg == "--gemini_dir"
-            || arg.starts_with("--gemini-dir=")
-            || arg.starts_with("--gemini_dir=")
-    });
+    let has_gemini_dir = args.iter().any(|arg| dir_arg(arg).is_some());
     if let Some(dir) = data_dir
         && !has_gemini_dir
     {

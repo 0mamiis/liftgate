@@ -8,7 +8,7 @@ import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { formatNumber, formatUsd } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { driverLabel, isStatefulProvider, providerMeta, providerReadiness } from "@/lib/provider";
+import { providerLoginCommand, driverLabel, isStatefulProvider, providerMeta, providerReadiness } from "@/lib/provider";
 import type {
   ProviderProbeFailure,
   ProviderProbeReport,
@@ -58,12 +58,7 @@ export function ProviderInspector({
   const blocked = readiness === "missing_credentials" || readiness === "disabled" ? readiness : null;
   const launch = `lg cx -P ${p.id}`;
   const baseUrl = `${origin}/p/${p.id}/v1`;
-  const loginCmd =
-    p.driver === "agy_acp"
-      ? `lg provider login ${p.id}`
-      : p.driver === "codex_app_server"
-        ? `lg provider login ${p.id} --cli`
-        : null;
+  const loginCmd = providerLoginCommand(p);
   const local =
     origin === window.location.origin &&
     window.location.protocol === "http:" &&

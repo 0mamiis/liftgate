@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { selectedProvider, providerLoginCommand } from "../src/lib/provider";
 import { ProviderFlow } from "../src/components/ProviderFlow";
 import { I18nProvider } from "../src/lib/i18n";
 
@@ -26,4 +27,18 @@ test("selecting a sibling leaves the default badge on the original and offers on
   expect(html).toMatch(/aria-pressed="false"[^>]*>.*?<strong>agy<\/strong>.*?Default/);
   expect(html).toMatch(/aria-pressed="true"[^>]*>[^]*?<strong>agy-work<\/strong>/);
   expect(html).toMatch(/flow-instance flow-add" disabled/);
+});
+
+test("a stale instance link cannot select the default login", () => {
+  expect(selectedProvider([agy, work], null)).toBe(agy);
+  expect(selectedProvider([agy, work], work.id)).toBe(work);
+  expect(selectedProvider([agy], work.id)).toBeUndefined();
+});
+
+test("Codex key-based profiles are not prompted to clear their key by switching to CLI auth", () => {
+  const p = { id: "codex-work", driver: "codex_app_server" };
+  for (const auth_source of ["stored:vault", "env:OPENAI_API_KEY"]) {
+    expect(providerLoginCommand({ ...p, auth_source })).toBe("lg provider login codex-work");
+  }
+  expect(providerLoginCommand({ ...p, auth_source: "cli/none" })).toBe("lg provider login codex-work --cli");
 });

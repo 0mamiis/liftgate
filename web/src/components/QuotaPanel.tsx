@@ -7,6 +7,7 @@ import { ApiError, type GatewayClient, errorMessage, isUnsupported } from "@/lib
 import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isStatefulProvider } from "@/lib/provider";
+import { nextQuotaRead, takeDueQuotaReads, type PendingQuotaTurns } from "@/lib/quota-turns";
 import { cn } from "@/lib/utils";
 import type {
   ProviderQuota,
@@ -289,14 +290,6 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string) {
   return { rows, unsupported, forcing: forcing > 0, refresh, refreshQuietly };
 }
 
-/** Finished turns show in the quota within this long: one forced read per interval at most. */
-const TURN_REFRESH = MINUTE;
-/**
- * A finished turn is read no sooner than this. A forced read takes only an answer, or joins only
- * a read, that started within the gateway's 5 s throttle, so the answer started after the turn.
- */
-const TURN_GRACE = 6_000;
-
 /** Calls so far per provider (`null` before the gateway reports usage), as a stable string. */
 function callsKey(usage: UsageSummary | undefined): string | null {
   if (!usage) return null;
@@ -315,18 +308,10 @@ function parseCalls(key: string): Map<string, string> {
   return calls;
 }
 
-/** When a provider's oldest and newest turns not yet read were seen. */
-interface UnreadTurns {
-  first: number;
-  last: number;
-}
-
 /** Turn bookkeeping per gateway client, kept across panel mounts. */
-interface ClientTurns {
+interface ClientTurns extends PendingQuotaTurns {
   /** Calls per provider when last seen; `null` before the client's first usage. */
   calls: Map<string, string> | null;
-  unread: Map<string, UnreadTurns>;
-  lastRead: Map<string, number>;
 }
 
 const turnsPerClient = new WeakMap<GatewayClient, ClientTurns>();
@@ -343,12 +328,11 @@ function turnsOf(client: GatewayClient): ClientTurns {
 /**
  * Reads a provider again after turns on it finish (its call count moves), so a balance never
  * stays at its pre-turn value while the other CLIs are left alone. Each provider is read
- * `TURN_GRACE` after its newest turn, at most once per `TURN_REFRESH`, and no later than
- * `TURN_REFRESH` after its oldest unread turn while turns keep coming. A turn too recent for
+ * after a short grace period, at most once a minute while turns keep coming. A turn too recent for
  * the read that fires stays unread for the next one. The bookkeeping outlives the panel, so
  * turns that finish while another view is open are read when the panel comes back.
  */
-function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<string>) => void): void {
+function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<string>) => void, onlyId?: string): void {
   const { client } = useGateway();
   const [rearm, setRearm] = useState(0);
   useEffect(() => {
@@ -369,32 +353,19 @@ function useRefreshAfterTurns(calls: string | null, refresh: (ids: ReadonlySet<s
     if (moved) setRearm((n) => n + 1);
   }, [client, calls]);
   useEffect(() => {
-    const { unread, lastRead } = turnsOf(client);
-    if (unread.size === 0) return;
-    const dueAt = (id: string, turns: UnreadTurns) =>
-      Math.max(
-        (lastRead.get(id) ?? 0) + TURN_REFRESH,
-        Math.min(turns.last + TURN_GRACE, turns.first + TURN_REFRESH),
-      );
-    const next = Math.min(...[...unread].map(([id, turns]) => dueAt(id, turns)));
+    const turns = turnsOf(client);
+    const next = nextQuotaRead(turns, onlyId);
+    if (next === null) return;
     const timer = window.setTimeout(
       () => {
-        const now = Date.now();
-        const ids = new Set<string>();
-        for (const [id, turns] of unread) {
-          if (dueAt(id, turns) > now) continue;
-          ids.add(id);
-          lastRead.set(id, now);
-          if (turns.last + TURN_GRACE <= now) unread.delete(id);
-          else unread.set(id, { first: now, last: turns.last });
-        }
+        const ids = takeDueQuotaReads(turns, Date.now(), onlyId);
         if (ids.size > 0) refresh(ids);
         setRearm((n) => n + 1);
       },
       Math.max(0, next - Date.now()),
     );
     return () => window.clearTimeout(timer);
-  }, [client, rearm, refresh]);
+  }, [client, rearm, refresh, onlyId]);
 }
 
 /** Grace after a window resets before reading it again, so the CLI already reports the refill. */
@@ -683,19 +654,19 @@ export interface QuotaState {
 }
 
 /**
- * Remaining plan allowance of every enabled subscription provider (`agy`, `codex app-server`,
+ * Remaining plan allowance for the selected instance or every enabled subscription provider (`agy`, `codex app-server`,
  * `grok`), read through each provider's own CLI, again after turns on a provider and after its
- * windows reset. Providers without a plan quota here (no CLI, an API-key login) are left out.
+ * windows reset. An inspector also shows why its CLI could not report quota.
  */
-export function useQuota(): QuotaState {
+export function useQuota(provider?: ProviderTelemetrySummary): QuotaState {
   const { client, snapshot } = useGateway();
-  const key = targetsKey(snapshot?.providers ?? []);
+  const key = targetsKey(provider ? [provider] : snapshot?.providers ?? []);
   const targets = useMemo(() => parseTargets(key), [key]);
   const { rows, unsupported, forcing, refresh, refreshQuietly } = useProviderQuotas(
     targets,
     snapshot?.gateway_version ?? "",
   );
-  useRefreshAfterTurns(callsKey(snapshot?.usage), refreshQuietly);
+  useRefreshAfterTurns(callsKey(snapshot?.usage), refreshQuietly, provider?.id);
 
   // Only rows of each provider's current account; another account's answer never shows. Until
   // this view has its own, the client's last answer decides, so a revisit never flashes a tab.
@@ -709,7 +680,7 @@ export function useQuota(): QuotaState {
         : remembered?.account === account
           ? answeredRow(account, remembered.quota)
           : undefined;
-    if (row?.absent || (row?.quota && isSilent(row.quota))) continue;
+    if (row?.absent || (!provider && row?.quota && isSilent(row.quota))) continue;
     shown.push({ id, row });
   }
 
@@ -794,15 +765,11 @@ export function QuotaPanel({ quota }: { quota: QuotaState }): React.JSX.Element 
 
 /** Explicit lookup for a selected instance. Includes official "unsupported" answers. */
 export function InstanceQuota({ provider }: { provider: ProviderTelemetrySummary }): React.JSX.Element {
-  const { snapshot } = useGateway();
   const { m } = useI18n();
-  const account = accountOf(provider);
-  const targets = useMemo(() => provider.enabled && !usesApiKey(provider)
-    ? [{id: provider.id, account, revision: provider.launch_revision ?? ""}] : [],
-    [provider.enabled, provider.id, provider.launch_revision, account, provider.auth_source]);
-  const { rows, unsupported } = useProviderQuotas(targets, snapshot?.gateway_version ?? "");
-  const now = useMinuteClock();
-  const row = rows[provider.id];
-  return unsupported || !targets.length || row?.absent ? <p className="lg-hint">{m.providers.noQuota}</p>
-    : <div className="@container"><ProviderRow id={provider.id} row={row?.account === account ? row : undefined} now={now} t={m.usage.quota}/></div>;
+  const quota = useQuota(provider);
+  if (!quota.available) return <p className="lg-hint">{m.providers.noQuota}</p>;
+  return <section aria-label={m.providers.quotaAction}>
+    <QuotaStatus quota={quota} />
+    <QuotaPanel quota={quota} />
+  </section>;
 }

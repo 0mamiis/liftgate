@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Instance quota inspectors refresh after completed turns and quota resets, show the age of the last reading and offer manual refresh. A deleted instance link no longer opens another provider's controls.
+- Automatic CLI IDs and dashboard suggestions skip retained login directories. A stale dashboard create cannot overwrite an existing instance or its key. Codex key-based profiles keep their authentication mode in the suggested login command.
+
 ### Changed
 
 - The Providers dashboard groups instances by driver and shows live requests on their connections. Select an instance to inspect its configuration, check plan quota or test connectivity. Add a sibling with one click. A local same-origin dashboard can request an official Antigravity login terminal for standard profiles.

@@ -108,3 +108,17 @@ export function providerReadiness(p: ProviderTelemetrySummary): ProviderReadines
 export function isStatefulProvider(p: ProviderTelemetrySummary): boolean {
   return p.family === "stateful_session";
 }
+
+/** An explicit link must never expose another instance's login or mutation controls. */
+export function selectedProvider<T extends Pick<ProviderTelemetrySummary, "id" | "active">>(
+  providers: readonly T[], id: string | null,
+): T | undefined {
+  return id === null ? providers.find(p => p.active) ?? providers[0] : providers.find(p => p.id === id);
+}
+
+/** Codex --cli opts out of API-key auth and can clear a stored key. Only suggest it for CLI logins. */
+export function providerLoginCommand(p: Pick<ProviderTelemetrySummary, "driver" | "id" | "auth_source">): string | null {
+  if (p.driver === "agy_acp") return `lg provider login ${p.id}`;
+  if (p.driver === "codex_app_server") return `lg provider login ${p.id}${p.auth_source === "cli/none" ? " --cli" : ""}`;
+  return null;
+}

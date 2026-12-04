@@ -147,7 +147,7 @@ pub(super) async fn add_provider(
             let driver = explicit_driver
                 .or_else(|| cloned_from.as_ref().map(|p| p.driver))
                 .ok_or(CliError::ProviderAddNeedsIdOrDriver)?;
-            reg.next_default_instance_id(driver)
+            reg.fresh_instance_id(driver).map_err(registry_error)?
         }
     };
 
