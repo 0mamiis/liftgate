@@ -257,15 +257,29 @@ struct ForegroundJournalGuard {
     journal_path: PathBuf,
     journal: DesktopSessionJournal,
     armed: bool,
+    reservation: Option<File>,
 }
 
 impl ForegroundJournalGuard {
-    fn new(journal_path: PathBuf, journal: DesktopSessionJournal) -> Self {
-        Self {
+    fn create(
+        journal_path: PathBuf,
+        journal: DesktopSessionJournal,
+        reservation: Option<File>,
+    ) -> Result<Self, CliError> {
+        write_journal_file(&journal_path, &journal)?;
+        Ok(Self {
             journal_path,
             journal,
             armed: true,
-        }
+            reservation,
+        })
+    }
+
+    fn record_processes(&mut self, pids: Vec<u32>) -> Result<(), CliError> {
+        self.journal.tracked_pids = pids;
+        write_journal_file(&self.journal_path, &self.journal)?;
+        self.reservation.take();
+        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -282,6 +296,7 @@ impl ForegroundJournalGuard {
 impl Drop for ForegroundJournalGuard {
     fn drop(&mut self) {
         if self.armed {
+            self.reservation.take();
             let _ = cleanup_session_journal(&self.journal_path, &self.journal);
         }
     }

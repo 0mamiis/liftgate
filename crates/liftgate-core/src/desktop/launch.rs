@@ -150,25 +150,22 @@ pub async fn launch_codex_app(
     if args.restart_app && !args.ephemeral {
         wait_for_journal_release(&journal_path).await;
     }
+    let reservation = if args.ephemeral {
+        None
+    } else {
+        Some(lock_profile_journal(&journal_path, DesktopKind::CodexApp)?)
+    };
+    if journal_path
+        .try_exists()
+        .map_err(|source| CliError::StateIo {
+            path: journal_path.clone(),
+            source,
+        })?
+        || is_electron_profile_locked(&user_data_dir)
     {
-        let _lock = if args.ephemeral {
-            None
-        } else {
-            Some(lock_profile_journal(&journal_path, DesktopKind::CodexApp)?)
-        };
-        if journal_path
-            .try_exists()
-            .map_err(|source| CliError::StateIo {
-                path: journal_path.clone(),
-                source,
-            })?
-            || is_electron_profile_locked(&user_data_dir)
-        {
-            return Err(CliError::CodexProfileInUse { path: codex_home });
-        }
-        write_journal_file(&journal_path, &initial_journal)?;
+        return Err(CliError::CodexProfileInUse { path: codex_home });
     }
-    let mut guard = ForegroundJournalGuard::new(journal_path, initial_journal);
+    let mut guard = ForegroundJournalGuard::create(journal_path, initial_journal, reservation)?;
     let source_codex_dir = native_codex_home()?;
     let scoped_base_url = target.scoped_base_url();
     seed_codex_home(
@@ -187,13 +184,7 @@ pub async fn launch_codex_app(
         source,
     })?;
 
-    let merged_no_proxy = merge_endpoint_no_proxy(
-        std::env::var("NO_PROXY")
-            .ok()
-            .or_else(|| std::env::var("no_proxy").ok())
-            .as_deref(),
-        Some(target.client.base_url()),
-    );
+    let proxy_env = desktop_no_proxy(target.client.base_url());
     let mut extra_env: Vec<(String, String)> = vec![
         ("CODEX_HOME".to_owned(), codex_home.display().to_string()),
         (
@@ -201,9 +192,8 @@ pub async fn launch_codex_app(
             codex_home.display().to_string(),
         ),
         ("AGY_GATEWAY_API_KEY".to_owned(), auth_token),
-        ("NO_PROXY".to_owned(), merged_no_proxy.clone()),
-        ("no_proxy".to_owned(), merged_no_proxy),
     ];
+    extra_env.extend(proxy_env);
     if let Some(cli_bin) = &explicit_codex_cli {
         extra_env.push(("CODEX_CLI_PATH".to_owned(), cli_bin.display().to_string()));
     }
@@ -220,7 +210,6 @@ pub async fn launch_codex_app(
 
     finalize_or_watch_session(
         &mut guard,
-        None,
         tracked_pids,
         args.wait,
         "Codex App launched via Liftgate (zero-pollution)",
@@ -314,25 +303,18 @@ pub async fn launch_claude_desktop(
         .unwrap_or_default();
 
     let path_sets = resolve_claude_desktop_path_sets()?;
-    let journal_path = state_paths
-        .ensure_desktop_journals_dir()?
-        .join("claude-desktop.json");
+    let journals = state_paths.ensure_desktop_journals_dir()?;
+    let journal_path = journals.join("claude-desktop.json");
     // A just-closed window may still have a watcher restoring its previous settings.
     wait_for_journal_release(&journal_path).await;
-    // Release the reservation before the rollback guard on every early return.
-    let mut guard;
     let reservation = lock_profile_journal(&journal_path, DesktopKind::ClaudeDesktop)?;
     // Earlier versions used one journal per launch; their watchers can still be restoring the same profile.
-    for entry in
-        fs::read_dir(state_paths.desktop_journals_dir()).map_err(|source| CliError::StateIo {
-            path: state_paths.desktop_journals_dir(),
-            source,
-        })?
-    {
-        let entry = entry.map_err(|source| CliError::StateIo {
-            path: state_paths.desktop_journals_dir(),
-            source,
-        })?;
+    let journal_io = |source| CliError::StateIo {
+        path: journals.clone(),
+        source,
+    };
+    for entry in fs::read_dir(&journals).map_err(&journal_io)? {
+        let entry = entry.map_err(&journal_io)?;
         if entry
             .file_name()
             .to_str()
@@ -353,8 +335,7 @@ pub async fn launch_claude_desktop(
             backups: snapshot_claude_desktop_path_sets(&path_sets)?,
         },
     };
-    write_journal_file(&journal_path, &journal)?;
-    guard = ForegroundJournalGuard::new(journal_path, journal);
+    let mut guard = ForegroundJournalGuard::create(journal_path, journal, Some(reservation))?;
 
     let scoped_base_url = target.scoped_base_url();
     let gateway_3p_url = format!("{}/claude-desktop", scoped_base_url.trim_end_matches('/'));
@@ -362,17 +343,7 @@ pub async fn launch_claude_desktop(
         build_claude_desktop_3p_profile(&gateway_3p_url, &auth_token, &primary_model, &discovered);
     apply_claude_desktop_3p_profile(&path_sets, &profile_doc)?;
 
-    let merged_no_proxy = merge_endpoint_no_proxy(
-        std::env::var("NO_PROXY")
-            .ok()
-            .or_else(|| std::env::var("no_proxy").ok())
-            .as_deref(),
-        Some(target.client.base_url()),
-    );
-    let extra_env = vec![
-        ("NO_PROXY".to_owned(), merged_no_proxy.clone()),
-        ("no_proxy".to_owned(), merged_no_proxy),
-    ];
+    let proxy_env = desktop_no_proxy(target.client.base_url());
 
     let tracked_pids = spawn_desktop_application(
         state_paths,
@@ -380,13 +351,12 @@ pub async fn launch_claude_desktop(
         &app_bin,
         args.claude_desktop_bin.as_deref(),
         &args.passthrough_args,
-        &extra_env,
+        &proxy_env,
     )
     .await?;
 
     finalize_or_watch_session(
         &mut guard,
-        Some(reservation),
         tracked_pids,
         args.wait,
         "Claude Desktop launched via Liftgate (auto-restore armed)",
@@ -401,4 +371,18 @@ pub async fn launch_claude_desktop(
         ],
     )
     .await
+}
+
+fn desktop_no_proxy(base_url: &str) -> [(String, String); 2] {
+    let value = merge_endpoint_no_proxy(
+        std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .ok()
+            .as_deref(),
+        Some(base_url),
+    );
+    [
+        ("NO_PROXY".to_owned(), value.clone()),
+        ("no_proxy".to_owned(), value),
+    ]
 }

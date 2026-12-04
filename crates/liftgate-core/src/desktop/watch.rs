@@ -98,16 +98,12 @@ pub fn run_desktop_msix_launch(args: DesktopMsixLaunchArgs) -> Result<(), CliErr
 
 pub(super) async fn finalize_or_watch_session(
     guard: &mut ForegroundJournalGuard,
-    reservation: Option<File>,
     tracked_pids: Vec<u32>,
     wait_foreground: bool,
     headline_text: &str,
     kv_rows: Vec<(&'static str, String)>,
 ) -> Result<DesktopLaunchOutcome, CliError> {
-    guard.journal.tracked_pids = tracked_pids;
-    let recorded = write_journal_file(&guard.journal_path, &guard.journal);
-    drop(reservation);
-    recorded?;
+    guard.record_processes(tracked_pids)?;
     let kind = guard.journal.kind;
     let journal = &guard.journal;
 
