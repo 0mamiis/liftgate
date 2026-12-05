@@ -164,17 +164,17 @@ impl RegistryInner {
                 .keys
                 .get(p.id.as_str())
                 .map(|key| SignIn::Key(PROCESS_HASH_KEY.hash_one(key))),
-            // agy keeps its sign-in in the home it runs in: one without a home of its own (a
-            // `--gemini-dir`, a directory the person chose) signs in to the user's own account.
-            ApiKeySource::None if p.driver == ProviderDriverKind::AgyAcp => {
-                let dir = self.resolved_data_dir(p);
-                let root = self.state_root();
-                let home =
-                    liftgate_provider_instances::agy_home(p, dir.as_deref(), root.as_deref());
-                Some(SignIn::Login(p.driver, home.map(|h| h.dir().to_path_buf())))
-            }
             ApiKeySource::None if p.driver.uses_isolated_state_dir() => {
-                Some(SignIn::Login(p.driver, self.resolved_data_dir(p)))
+                if p.driver == ProviderDriverKind::AgyAcp
+                    && liftgate_provider_instances::has_agy_state_dir_arg(p)
+                {
+                    // A relative `--gemini-dir` depends on the child's working directory.
+                    liftgate_provider_instances::absolute_agy_state_dirs(p)
+                        .next()
+                        .map(|dir| SignIn::Login(p.driver, Some(clean_lexical_path(dir))))
+                } else {
+                    Some(SignIn::Login(p.driver, self.resolved_data_dir(p)))
+                }
             }
             ApiKeySource::None => None,
         }

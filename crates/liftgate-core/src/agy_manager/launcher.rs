@@ -369,6 +369,40 @@ pub async fn spawn_interactive_agy(
     proxy: Option<&ProxyUrl>,
     home: Option<&liftgate_provider_instances::AgyHome>,
 ) -> Result<i32, CliError> {
+    Ok(run_interactive_agy(agy_bin, argv, proxy, home, || false)
+        .await?
+        .unwrap_or(1))
+}
+
+/// How often a running interactive sign-in is asked whether to stop.
+const STOP_POLL: Duration = Duration::from_millis(500);
+
+/// Waits for `child`, or kills it and answers `None` once `stop` says so.
+pub async fn wait_or_stop(
+    child: &mut tokio::process::Child,
+    stop: impl Fn() -> bool,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        tokio::select! {
+            status = child.wait() => return status.map(Some),
+            () = tokio::time::sleep(STOP_POLL) => {
+                if stop() {
+                    child.kill().await?;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// Runs `agy` in this terminal: its exit code, or `None` when `stop` stopped it.
+pub async fn run_interactive_agy(
+    agy_bin: &Path,
+    argv: &[OsString],
+    proxy: Option<&ProxyUrl>,
+    home: Option<&liftgate_provider_instances::AgyHome>,
+    stop: impl Fn() -> bool,
+) -> Result<Option<i32>, CliError> {
     if let Some(home) = home {
         prepare_agy_home(home).await?;
     }
@@ -381,6 +415,7 @@ pub async fn spawn_interactive_agy(
         cmd.current_dir(cwd);
     }
     configure_agy_env(&mut cmd, proxy, home);
+    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|source| CliError::HarnessSpawn {
         tool: "agy",
@@ -391,13 +426,12 @@ pub async fn spawn_interactive_agy(
     let mut sig_tasks = JoinSet::new();
     sig_tasks.spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
 
-    let status = child
-        .wait()
+    let status = wait_or_stop(&mut child, stop)
         .await
         .map_err(|source| CliError::HarnessSpawn {
             tool: "agy",
             path: agy_bin.to_path_buf(),
             source,
         })?;
-    Ok(status.code().unwrap_or(1))
+    Ok(status.map(|status| status.code().unwrap_or(1)))
 }

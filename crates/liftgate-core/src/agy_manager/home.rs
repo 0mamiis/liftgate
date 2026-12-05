@@ -37,9 +37,11 @@ pub fn configure_agy_env(cmd: &mut Command, proxy: Option<&ProxyUrl>, home: Opti
     }
 }
 
-/// Whether `agy usage --json` answers with the quota of a signed-in account, in `home` or in the
-/// user's own state. agy has no sign-in status command, and this is the check that never starts
-/// a sign-in: `agy -p /usage` opens one when signed out.
+/// What `agy usage --json` says of the sign-in in `home`, or in the user's own state: `true`
+/// signed in (it answers with the quota), `false` signed out (it says so, or fails without a
+/// verdict, as it does at once in an empty home), and an error when it answers neither way: it
+/// did not start or finish, or reported another failure. agy has no sign-in status command, and
+/// this is the check that never starts a sign-in: `agy -p /usage` opens one when signed out.
 pub async fn agy_usage_answers(
     agy_bin: &Path,
     proxy: Option<&ProxyUrl>,
@@ -59,9 +61,11 @@ pub async fn agy_usage_answers(
         .kill_on_drop(true);
     configure_agy_env(&mut cmd, proxy, home);
     suppress_windows_console(&mut cmd);
-    let Ok(mut child) = cmd.spawn() else {
-        return Ok(false);
-    };
+    let mut child = cmd.spawn().map_err(|source| CliError::HarnessSpawn {
+        tool: "agy",
+        path: agy_bin.to_path_buf(),
+        source,
+    })?;
     let mut out = Vec::new();
     let finished = async {
         if let Some(stdout) = child.stdout.take() {
@@ -72,12 +76,18 @@ pub async fn agy_usage_answers(
         }
         child.wait().await
     };
-    let succeeded = matches!(
-        timeout(USAGE_TIMEOUT, finished).await,
-        Ok(Ok(status)) if status.success()
-    );
-    Ok(succeeded
-        && liftgate_provider_quota::parse_agy_usage(&String::from_utf8_lossy(&out)).is_ok())
+    let Ok(Ok(status)) = timeout(USAGE_TIMEOUT, finished).await else {
+        return Err(CliError::AgyUsageNoAnswer);
+    };
+    let text = String::from_utf8_lossy(&out);
+    match liftgate_provider_quota::parse_agy_usage(&text) {
+        Ok(_) if status.success() => Ok(true),
+        Err(liftgate_provider_quota::QuotaError::SignedOut) => Ok(false),
+        _ if !status.success() && !text.lines().any(|line| line.trim_start().starts_with('{')) => {
+            Ok(false)
+        }
+        _ => Err(CliError::AgyUsageNoAnswer),
+    }
 }
 
 /// Whether `agy` finds a sign-in in a new, empty home made ready like an instance's. It must
@@ -95,4 +105,55 @@ pub async fn a_new_agy_home_is_signed_in(
     let answered = agy_usage_answers(agy_bin, proxy, Some(&AgyHome::new(&dir))).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     answered
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn fake_agy(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn agy_usage_tells_signed_in_from_signed_out_and_from_no_answer() {
+        let dir = std::env::temp_dir().join(format!("lg-agy-usage-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let usage = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"G","buckets":[{"id":"w","window":"weekly","remaining_fraction":1}]}]}}}"#;
+        let cases = [
+            ("in", format!("echo '{usage}'"), Some(true)),
+            // An empty home's agy fails at once and prints no verdict.
+            ("empty", "exit 1".to_owned(), Some(false)),
+            (
+                "out",
+                r#"echo '{"status":"UNAUTHENTICATED"}'; exit 1"#.to_owned(),
+                Some(false),
+            ),
+            // Another failure proves nothing either way.
+            (
+                "error",
+                r#"echo '{"status":"ERROR"}'; exit 1"#.to_owned(),
+                None,
+            ),
+        ];
+        for (name, body, expected) in cases {
+            let agy = fake_agy(&dir, name, &body);
+            let answer = agy_usage_answers(&agy, None, None).await;
+            assert_eq!(
+                answer.as_ref().ok().copied(),
+                expected,
+                "{name}: {answer:?}"
+            );
+        }
+        assert!(
+            agy_usage_answers(&dir.join("missing"), None, None)
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

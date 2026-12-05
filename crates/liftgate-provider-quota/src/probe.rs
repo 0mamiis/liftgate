@@ -295,9 +295,22 @@ async fn grok_signed_in(probe: &QuotaProbe, deadline: Instant) -> Result<bool, Q
     parse_grok_whoami(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// `codex login status`, which exits with `0` only when signed in.
+/// `codex login status`, which exits with `0` only when signed in. The profile's arguments
+/// before its `app-server` subcommand (a script that runs Codex, global `-c` flags) lead, as
+/// they do in a turn.
 async fn codex_signed_in(probe: &QuotaProbe, deadline: Instant) -> Result<bool, QuotaError> {
-    let status = with_args(probe, &["login", "status"]);
+    let lead = probe
+        .args
+        .iter()
+        .position(|arg| arg == "app-server")
+        .and_then(|at| probe.args.get(..at))
+        .unwrap_or_default();
+    let args: Vec<&str> = lead
+        .iter()
+        .map(String::as_str)
+        .chain(["login", "status"])
+        .collect();
+    let status = with_args(probe, &args);
     Ok(run_one_shot(&status, deadline).await?.status.success())
 }
 
@@ -672,6 +685,18 @@ echo '{usage}'"#,
         );
         p.login = ProbeLogin::ApiKey;
         assert!(check_sign_in(driver, &p).await.is_none());
+
+        // A script that runs Codex keeps its place in front of the status command.
+        let node = fake_cli(
+            "node",
+            r#"[ "$1 $2 $3" = "/opt/codex.js login status" ] && exit 0; exit 1"#,
+        );
+        let mut p = probe(node.to_str().unwrap(), &["/opt/codex.js", "app-server"]);
+        p.login = ProbeLogin::Cli;
+        assert_eq!(
+            check_sign_in(driver, &p).await.map(Result::ok),
+            Some(Some(true))
+        );
     }
 
     #[tokio::test]

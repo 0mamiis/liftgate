@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 use crate::{HomeError, KEYCHAIN};
 
 const SECURITY: &str = "/usr/bin/security";
-/// The home's keychain preferences: its keychain list and default keychain.
-const PREFERENCES: &str = "Library/Preferences/com.apple.security.plist";
+/// Written once every setup step has succeeded: until then each preparation runs them all again.
+const READY: &str = "Library/Keychains/.liftgate-ready";
 /// How long one `security` call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// One preparation at a time in this process, so two never both create a keychain.
 static PREPARING: Mutex<()> = Mutex::new(());
 
-/// Creates the home's keychain once, as the home's only and default keychain, and unlocks it.
+/// Sets the home's keychain up, as the home's only and default keychain, until that has fully
+/// succeeded once, and unlocks it.
 /// The keychain is not named `login`: macOS unlocks a login keychain only with the account's
 /// own password.
 pub(crate) fn prepare(home: &Path) -> Result<(), HomeError> {
@@ -28,8 +29,31 @@ pub(crate) fn prepare(home: &Path) -> Result<(), HomeError> {
         let dir = home.join(dir);
         std::fs::create_dir_all(&dir).map_err(|source| HomeError::Dir { path: dir, source })?;
     }
-    let created = !keychain.is_file();
-    if created {
+    let ready = home.join(READY);
+    if !ready.is_file() {
+        set_up(home, &keychain)?;
+        std::fs::write(&ready, b"").map_err(|source| HomeError::Dir {
+            path: ready.clone(),
+            source,
+        })?;
+    }
+    // Locked, the keychain would make `agy` ask for its password in a dialog.
+    security(
+        home,
+        "unlock-keychain",
+        &[
+            "unlock-keychain".as_ref(),
+            "-p".as_ref(),
+            "".as_ref(),
+            keychain.as_os_str(),
+        ],
+    )
+}
+
+/// Creates the keychain unless it is there, and makes it the home's only and default keychain.
+/// Every step can be repeated.
+fn set_up(home: &Path, keychain: &Path) -> Result<(), HomeError> {
+    if !keychain.is_file() {
         // No password: the home's owner-only permissions protect the keychain, and nothing
         // secret ever reaches `security`'s arguments.
         let made = security(
@@ -46,42 +70,27 @@ pub(crate) fn prepare(home: &Path) -> Result<(), HomeError> {
         if made.is_err() && !keychain.is_file() {
             return made;
         }
-        // No lock timeout, no lock on sleep; a restart still locks it.
-        security(
-            home,
-            "set-keychain-settings",
-            &["set-keychain-settings".as_ref(), keychain.as_os_str()],
-        )?;
     }
-    if created || !home.join(PREFERENCES).is_file() {
-        for (action, list) in [
-            ("list-keychains", "list-keychains"),
-            ("default-keychain", "default-keychain"),
-        ] {
-            security(
-                home,
-                action,
-                &[
-                    list.as_ref(),
-                    "-d".as_ref(),
-                    "user".as_ref(),
-                    "-s".as_ref(),
-                    keychain.as_os_str(),
-                ],
-            )?;
-        }
-    }
-    // Locked, the keychain would make `agy` ask for its password in a dialog.
+    // No lock timeout, no lock on sleep; a restart still locks it.
     security(
         home,
-        "unlock-keychain",
-        &[
-            "unlock-keychain".as_ref(),
-            "-p".as_ref(),
-            "".as_ref(),
-            keychain.as_os_str(),
-        ],
-    )
+        "set-keychain-settings",
+        &["set-keychain-settings".as_ref(), keychain.as_os_str()],
+    )?;
+    for action in ["list-keychains", "default-keychain"] {
+        security(
+            home,
+            action,
+            &[
+                action.as_ref(),
+                "-d".as_ref(),
+                "user".as_ref(),
+                "-s".as_ref(),
+                keychain.as_os_str(),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn security(home: &Path, action: &'static str, args: &[&OsStr]) -> Result<(), HomeError> {

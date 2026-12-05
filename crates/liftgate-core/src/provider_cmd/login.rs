@@ -109,10 +109,9 @@ async fn sign_in(
     let existing = reg.profile(&id);
     let new_instance = existing.is_none();
     let profile = match (existing, wanted) {
-        (Some(profile), Some(driver)) if profile.driver != driver => {
-            return Err(CliError::ProviderExists { id: id.to_string() });
-        }
-        (Some(profile), _) => profile,
+        // `--driver` signs in a new instance, never over an existing one.
+        (Some(_), Some(_)) => return Err(CliError::ProviderExists { id: id.to_string() }),
+        (Some(profile), None) => profile,
         (None, Some(driver)) => liftgate_provider_instances::new_instance(id.clone(), driver),
         (None, None) => return Err(unknown_provider(&id)),
     };
@@ -350,13 +349,17 @@ impl LoginRun<'_> {
                         .into_iter()
                         .map(std::ffi::OsString::from),
                 );
-                let code = crate::agy_manager::spawn_interactive_agy(
+                let code = crate::agy_manager::run_interactive_agy(
                     &agy_bin,
                     &argv,
                     proxy.as_ref(),
                     home.as_ref(),
+                    || self.session.cancelled(),
                 )
                 .await?;
+                let Some(code) = code else {
+                    return Err(CliError::LoginCancelled { id });
+                };
                 if code != 0 {
                     return Err(failed(code));
                 }
@@ -378,13 +381,19 @@ impl LoginRun<'_> {
                         proxy.as_ref(),
                     )
                 };
-                let status = command(&["login"]).status().await.map_err(|source| {
-                    CliError::HarnessSpawn {
-                        tool: "codex",
-                        path: codex.program.clone(),
-                        source,
-                    }
-                })?;
+                let spawn_failed = |source| CliError::HarnessSpawn {
+                    tool: "codex",
+                    path: codex.program.clone(),
+                    source,
+                };
+                let mut child = command(&["login"]).spawn().map_err(spawn_failed)?;
+                let stopped = || self.session.cancelled();
+                let status = crate::agy_manager::wait_or_stop(&mut child, stopped)
+                    .await
+                    .map_err(spawn_failed)?;
+                let Some(status) = status else {
+                    return Err(CliError::LoginCancelled { id });
+                };
                 if !status.success() {
                     return Err(failed(status.code().unwrap_or(1)));
                 }
@@ -399,13 +408,19 @@ impl LoginRun<'_> {
                     .unwrap_or_else(|| std::path::PathBuf::from("grok"));
                 let command =
                     |args: &[&str]| cli_command(&program, &[], args, profile, dir, proxy.as_ref());
-                let status = command(&["login"]).status().await.map_err(|source| {
-                    CliError::HarnessSpawn {
-                        tool: "grok",
-                        path: program.clone(),
-                        source,
-                    }
-                })?;
+                let spawn_failed = |source| CliError::HarnessSpawn {
+                    tool: "grok",
+                    path: program.clone(),
+                    source,
+                };
+                let mut child = command(&["login"]).spawn().map_err(spawn_failed)?;
+                let stopped = || self.session.cancelled();
+                let status = crate::agy_manager::wait_or_stop(&mut child, stopped)
+                    .await
+                    .map_err(spawn_failed)?;
+                let Some(status) = status else {
+                    return Err(CliError::LoginCancelled { id });
+                };
                 if !status.success() {
                     return Err(failed(status.code().unwrap_or(1)));
                 }
@@ -486,7 +501,8 @@ fn cli_command(
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
     if let Some(dir) = dir {
         for var in liftgate_provider_instances::state_dir_vars(profile.driver) {
             cmd.env(var, dir);

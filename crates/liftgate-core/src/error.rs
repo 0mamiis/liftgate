@@ -388,6 +388,9 @@ pub enum CliError {
     )]
     AgySignInLeaked { id: String },
 
+    #[error("`agy usage` answered neither signed in nor signed out")]
+    AgyUsageNoAnswer,
+
     #[error("failed to prepare the agy home `{}`", path.display())]
     AgyHome {
         path: PathBuf,
@@ -833,6 +836,9 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
         CliError::AgySignInUnavailable { .. } | CliError::AgySignInShared { .. } => Some(format!(
             "Sign in `agy` itself with `{bin} agy login`; `{bin} provider fork agy` adds an instance that shares that sign-in."
         )),
+        CliError::AgyUsageNoAnswer => Some(
+            "Check the network and the proxy `agy` uses, then try again.".to_owned(),
+        ),
         CliError::AgySignInLeaked { .. } => Some(format!(
             "Run `agy` to see which account it uses now, and `{bin} agy login` to sign it in again if needed."
         )),
