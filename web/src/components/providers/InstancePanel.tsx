@@ -171,6 +171,13 @@ export function InstancePanel({
   const readiness = providerReadiness(p);
   const blocked = readiness === "missing_credentials" || readiness === "disabled" ? readiness : null;
   const [probe, setProbe] = useState<ProviderProbeReport | ProviderProbeFailure | "running">();
+  // A test answers for the launch it ran with: an edit to that launch clears its result.
+  const revision = p.launch_revision ?? "";
+  const [tested, setTested] = useState(revision);
+  if (tested !== revision) {
+    setTested(revision);
+    setProbe(undefined);
+  }
   const [quota, setQuota] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const testing = useProbeRuns().filter((run) => run.spec.providerId === p.id && run.status === "running").length;

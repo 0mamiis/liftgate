@@ -868,6 +868,66 @@ async fn telemetry_snapshot_does_not_borrow_default_agy_models_for_unspawned_ins
 }
 
 #[tokio::test]
+async fn cancelling_a_sign_in_removes_only_a_directory_no_saved_instance_names() {
+    use liftgate_server::provider_runtime::login::{self, LoginSessionId, LoginStatus};
+    let dir = std::env::temp_dir().join(format!("lg-cancel-login-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let MultiInstanceFixture { state, .. } =
+        build_multi_instance_state(ProviderRegistryConfig::default(), Some(&dir));
+    let registry = state.telemetry.provider_registry();
+    let app = build_router(state.clone());
+    // Sign-ins of new instances, each in a directory it has started to fill.
+    let begin = |id: &str| {
+        let provider = ProviderId::try_new(id).unwrap();
+        let session = LoginSessionId::default();
+        let waiting = LoginStatus::waiting(&provider, ProviderDriverKind::AgyAcp, true);
+        login::save(&dir, &session, &waiting).unwrap();
+        let home = liftgate_provider_instances::provider_instance_dir(&dir, &provider);
+        std::fs::create_dir_all(&home).unwrap();
+        (session, provider, home)
+    };
+    let cancel = |session: LoginSessionId| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!(
+                            "/api/telemetry/providers/login/{}",
+                            session.as_str()
+                        ))
+                        .header("host", "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+
+    let (abandoned, _, abandoned_home) = begin("agy-abandoned");
+    assert_eq!(cancel(abandoned).await["state"], "cancelled");
+    assert!(!abandoned_home.exists());
+
+    // This sign-in saved its instance a moment ago, from its own process, and this gateway has
+    // not reloaded yet: the sign-in takes the instance out itself, so its directory stays.
+    let (raced, raced_id, raced_home) = begin("agy-raced");
+    let cli =
+        ProviderRuntimeRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+    let profile =
+        liftgate_provider_instances::new_instance(raced_id.clone(), ProviderDriverKind::AgyAcp);
+    assert!(cli.create_signed_in(profile, None).unwrap());
+    assert!(registry.profile(&raced_id).is_none());
+    assert_eq!(cancel(raced).await["state"], "cancelled");
+    assert!(raced_home.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn removing_an_instance_with_purge_deletes_only_its_own_sign_in() {
     let dir = std::env::temp_dir().join(format!("lg-remove-purge-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

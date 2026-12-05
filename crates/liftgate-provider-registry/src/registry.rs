@@ -523,6 +523,17 @@ impl ProviderRegistry {
         Ok(true)
     }
 
+    /// Whether `providers.json` holds profile `id` now: another process may have saved it since
+    /// this registry last read it. `None` when that cannot be told (an in-memory registry, or a
+    /// file that does not parse).
+    #[must_use]
+    pub fn saved_on_disk(&self, id: &ProviderId) -> Option<bool> {
+        let _files = self.lock_files();
+        let path = self.read_guard().providers_path.clone()?;
+        let config = read_json_strict::<ProviderRegistryConfig>(&path).ok()?;
+        Some(config.is_some_and(|config| config.get(id).is_some()))
+    }
+
     #[must_use]
     pub fn config_snapshot(&self) -> ProviderRegistryConfig {
         self.read_guard().config.clone()
@@ -1107,6 +1118,9 @@ impl ProviderRegistry {
                 let eff_opt = p.optimization.as_ref().unwrap_or(&opt_policy);
                 let auth_configured = guard.auth_configured(p);
                 let data_dir = guard.resolved_data_dir(p);
+                let managed_state = data_dir.as_deref().is_some_and(|dir| {
+                    liftgate_provider_instances::is_managed_dir(state_root.as_deref(), dir)
+                });
                 ProviderTelemetrySummary {
                     id: p.id.as_str().to_owned(),
                     display_name: if p.display_name.is_empty() {
@@ -1132,6 +1146,7 @@ impl ProviderRegistry {
                     is_builtin: p.is_builtin_default(),
                     isolated_state: data_dir.is_some(),
                     data_dir: data_dir.map(|path| path.display().to_string()),
+                    managed_state,
                     native_login: liftgate_provider_instances::supports_native_login(
                         p,
                         state_root.as_deref(),
@@ -1764,14 +1779,19 @@ mod tests {
         };
         assert_eq!(shares("agy"), ["agy-fork"]);
         assert_eq!(shares("agy-2"), ["agy-twin"]);
-        // Both the fork of the built-in and the one pinned to agy-2's directory sign in from here.
+        // The fork of the built-in signs in from here; the one pinned to agy-2's directory does
+        // too where a home keeps agy's sign-in apart (not on Windows).
         let native = |id: &str| {
             snapshot
                 .providers
                 .iter()
                 .any(|p| p.id == id && p.native_login)
         };
-        assert!(native("agy-fork") && native("agy-twin") && !native("corp"));
+        assert!(native("agy-fork") && !native("corp"));
+        assert_eq!(
+            native("agy-twin"),
+            liftgate_provider_instances::ISOLATES_SIGN_IN
+        );
         assert_eq!(
             reg.fork_provider(&ProviderId::agy(), None, None)?
                 .map(|id| id.to_string()),

@@ -2002,6 +2002,7 @@ export function createDemoClient(): GatewayClient {
       is_builtin: false,
       isolated_state: true,
       data_dir: "~/.liftgate/providers/agy-2",
+      managed_state: true,
     },
     {
       id: "agy-fast",
@@ -2473,6 +2474,7 @@ export function createDemoClient(): GatewayClient {
             status: "ready",
             isolated_state: true,
             data_dir: `~/.liftgate/providers/${run.provider_id}`,
+            managed_state: true,
             shares_sign_in_with: [],
           });
         }
@@ -2511,6 +2513,7 @@ export function createDemoClient(): GatewayClient {
           ...next,
           is_builtin: before.is_builtin,
           data_dir: before.data_dir,
+          managed_state: before.managed_state,
           isolated_state: before.isolated_state,
           shares_sign_in_with: before.shares_sign_in_with,
         };

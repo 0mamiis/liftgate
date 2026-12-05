@@ -209,8 +209,9 @@ impl Scheduler {
         lock(&self.agenda).finish(run, result.into(), now);
     }
 
-    /// Queues one run of `id` at `now` (milliseconds), ahead of its next deadline, which
-    /// stays. A paused or unknown job is refused; one already queued or running is left alone.
+    /// Queues one run of `id` at `now` (milliseconds), ahead of its next deadline, which stays
+    /// unless that run defers itself with a retry. A paused or unknown job is refused; one
+    /// already queued or running is left alone.
     pub fn run_now(&mut self, id: &str, now: u64) -> RunNow {
         lock(&self.agenda).run_now(id, now)
     }

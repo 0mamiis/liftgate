@@ -22,7 +22,8 @@ fn build_agy_login_target_from_profile(
     // `agy acp --login` here signs in the user's own `agy`: an instance with a sign-in of its
     // own signs in through `lg provider login`, and one without would replace the user's.
     let id = profile.id.as_str().to_owned();
-    match liftgate_provider_instances::agy_sign_in(profile, data_dir.as_deref()) {
+    let root = reg.state_root();
+    match liftgate_provider_instances::agy_sign_in(profile, data_dir.as_deref(), root.as_deref()) {
         liftgate_provider_instances::AgySignIn::Shared => {}
         liftgate_provider_instances::AgySignIn::Own(_) => {
             return Err(CliError::AgySignsInOnItsOwn { id });
@@ -39,8 +40,11 @@ fn build_agy_login_target_from_profile(
             }
         })?;
     }
-    let extra_args =
-        liftgate_provider_instances::build_agy_extra_args(profile, data_dir.as_deref());
+    let extra_args = liftgate_provider_instances::build_agy_extra_args(
+        profile,
+        data_dir.as_deref(),
+        root.as_deref(),
+    );
     let proxy = match explicit_cli_proxy {
         Some(cli_override) => cli_override,
         None => reg.effective_proxy_for(profile),

@@ -328,8 +328,17 @@ async fn gateway_link(state_paths: &StatePaths) -> Result<GatewayLink, CliError>
 }
 
 fn load_local_registry(state_paths: &StatePaths) -> Result<ProviderRuntimeRegistry, CliError> {
+    load_local_registry_with_proxy(state_paths, None)
+}
+
+/// The local registry, with `proxy` (as `--agy-proxy` takes it, `off` for none) in place of
+/// the saved default proxy.
+fn load_local_registry_with_proxy(
+    state_paths: &StatePaths,
+    proxy: Option<&str>,
+) -> Result<ProviderRuntimeRegistry, CliError> {
     let settings = state_paths.read_settings()?;
-    let default_proxy = resolve_effective_agy_proxy(None, &settings)?;
+    let default_proxy = resolve_effective_agy_proxy(proxy, &settings)?;
     ProviderRuntimeRegistry::load_from_dir(
         state_paths.root(),
         &ModelId::fallback_primary(),

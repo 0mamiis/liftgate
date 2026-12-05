@@ -31,6 +31,9 @@ pub struct QuotaContext {
     pub agy: Option<AgyLaunch>,
     /// Isolated empty session directory every provider child runs in.
     pub cwd: PathBuf,
+    /// The gateway's state root: an agy instance runs in a home of its own only in a
+    /// directory the gateway made there.
+    pub state_root: Option<PathBuf>,
     pub limits: QuotaLimits,
 }
 
@@ -46,6 +49,7 @@ impl QuotaContext {
                 .isolated_session_cwd
                 .clone()
                 .unwrap_or_else(std::env::temp_dir),
+            state_root: state.telemetry.provider_registry().state_root(),
             limits: QuotaLimits::default(),
         }
     }
@@ -55,8 +59,9 @@ pub(crate) static WARMUP: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0"));
 
 /// Asks a local CLI whether it is signed in (`codex login status`, `grok whoami`), started like a
-/// turn of `profile`. `None` when there is nothing to ask: an API-key login, an HTTP provider,
-/// a disabled profile, or agy (whose sign-in shows only in a session starting).
+/// turn of `profile`, enabled or not: a test decides whether a disabled instance may be enabled
+/// again. `None` when there is nothing to ask: an API-key login, an HTTP provider, or agy (whose
+/// sign-in shows only in a session starting).
 pub(crate) async fn check_cli_sign_in<B: crate::acp_client::AcpBackend>(
     state: &crate::routes::AppState<B>,
     registry: &ProviderRuntimeRegistry,
@@ -64,7 +69,7 @@ pub(crate) async fn check_cli_sign_in<B: crate::acp_client::AcpBackend>(
 ) -> Option<Result<bool, liftgate_provider_quota::QuotaError>> {
     let ctx = QuotaContext::for_gateway(state);
     let proxy = registry.effective_proxy_for(profile);
-    let (driver, probe) = plan_probe(registry, &ctx, profile, proxy.as_ref())?;
+    let (driver, probe) = probe_for(registry, &ctx, profile, proxy.as_ref())?;
     liftgate_provider_quota::check_sign_in(driver, &probe).await
 }
 
@@ -89,6 +94,16 @@ pub(crate) fn plan_probe(
     if !profile.enabled {
         return None;
     }
+    probe_for(registry, ctx, profile, proxy)
+}
+
+/// What `profile`'s CLI is asked, started like a turn of it.
+fn probe_for(
+    registry: &ProviderRuntimeRegistry,
+    ctx: &QuotaContext,
+    profile: &ProviderProfileConfig,
+    proxy: Option<&ProxyUrl>,
+) -> Option<(QuotaDriver, QuotaProbe)> {
     let driver = QuotaDriver::for_driver(profile.driver)?;
     let dir = registry.resolved_data_dir(profile);
     let probe = build_probe(driver, profile, dir.as_deref(), proxy, ctx, |k| {
@@ -298,8 +313,9 @@ fn build_probe(
     // An isolated agy instance reads the quota of its own sign-in, in its own home. Where it
     // has none, or its arguments choose a directory `agy usage` cannot be pointed at, the read
     // could only answer for the user's own state, which need not be this instance's.
-    let agy_sign_in = matches!(driver, QuotaDriver::Agy(_))
-        .then(|| liftgate_provider_instances::agy_sign_in(profile, data_dir));
+    let agy_sign_in = matches!(driver, QuotaDriver::Agy(_)).then(|| {
+        liftgate_provider_instances::agy_sign_in(profile, data_dir, ctx.state_root.as_deref())
+    });
     let unreadable = agy_sign_in == Some(AgySignIn::Unavailable)
         || (agy_sign_in.is_some() && liftgate_provider_instances::has_agy_state_dir_arg(profile));
     let login = if profile.uses_default_isolated_dir() && data_dir.is_none() {
@@ -343,6 +359,7 @@ mod tests {
                 proxy: None,
             }),
             cwd: PathBuf::from("/tmp/iso"),
+            state_root: Some(PathBuf::from("/state")),
             limits: QuotaLimits::default(),
         }
     }

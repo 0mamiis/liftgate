@@ -334,9 +334,11 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
             Some("cancelled from the dashboard".to_owned()),
         );
         let _ = login::save(&root, &id, &status);
+        // Read from disk: the sign-in may have saved the instance a moment ago, before this
+        // gateway reloaded, and then takes it out again itself once it sees the cancel.
         if status.new_instance
             && let Ok(provider) = ProviderId::try_new(&status.provider_id)
-            && registry.profile(&provider).is_none()
+            && registry.saved_on_disk(&provider) == Some(false)
         {
             let dir = liftgate_provider_instances::provider_instance_dir(&root, &provider);
             let _ = std::fs::remove_dir_all(dir);

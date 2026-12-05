@@ -213,22 +213,34 @@ pub enum AgySignIn {
     Unavailable,
 }
 
-/// The home an Antigravity instance runs in: its state directory, where this platform keeps a
-/// sign-in per home and the instance's arguments choose no directory themselves.
+/// The home an Antigravity instance runs in: the state directory the gateway made under
+/// `<state root>/providers` (its own, or its source's for a fork), where this platform keeps a
+/// sign-in per home and the instance's arguments choose no directory themselves. A directory
+/// the person chose is never taken over: it keeps the `--gemini-dir` layout.
 #[must_use]
-pub fn agy_home(profile: &ProviderProfileConfig, data_dir: Option<&Path>) -> Option<AgyHome> {
+pub fn agy_home(
+    profile: &ProviderProfileConfig,
+    data_dir: Option<&Path>,
+    state_root: Option<&Path>,
+) -> Option<AgyHome> {
+    let dir = data_dir?;
+    // Without an explicit directory, the state resolved to `<state root>/providers/<id>`.
+    let managed = profile.explicit_data_dir().is_none() || is_managed_dir(state_root, dir);
     (profile.driver == ProviderDriverKind::AgyAcp
         && ISOLATES_SIGN_IN
+        && managed
         && !has_agy_state_dir_arg(profile))
-    .then_some(data_dir)
-    .flatten()
-    .map(AgyHome::new)
+    .then(|| AgyHome::new(dir))
 }
 
 /// How `profile`, whose state resolves to `data_dir`, signs in.
 #[must_use]
-pub fn agy_sign_in(profile: &ProviderProfileConfig, data_dir: Option<&Path>) -> AgySignIn {
-    if let Some(home) = agy_home(profile, data_dir) {
+pub fn agy_sign_in(
+    profile: &ProviderProfileConfig,
+    data_dir: Option<&Path>,
+    state_root: Option<&Path>,
+) -> AgySignIn {
+    if let Some(home) = agy_home(profile, data_dir, state_root) {
         return AgySignIn::Own(home);
     }
     let apart =
@@ -248,12 +260,13 @@ pub fn agy_sign_in(profile: &ProviderProfileConfig, data_dir: Option<&Path>) -> 
 pub fn build_agy_extra_args(
     profile: &ProviderProfileConfig,
     data_dir: Option<&Path>,
+    state_root: Option<&Path>,
 ) -> Vec<String> {
     let mut args = profile.command_args.clone();
     let has_gemini_dir = has_agy_state_dir_arg(profile);
     if let Some(dir) = data_dir
         && !has_gemini_dir
-        && agy_home(profile, data_dir).is_none()
+        && agy_home(profile, data_dir, state_root).is_none()
     {
         let mut prefixed = Vec::with_capacity(args.len() + 2);
         prefixed.push("--gemini-dir".to_owned());
@@ -399,34 +412,55 @@ mod tests {
     #[test]
     fn an_agy_instance_signs_in_in_its_own_home_or_not_at_all() {
         let id = |raw: &str| ProviderId::try_new(raw).unwrap();
+        let root = Some(Path::new("/state"));
         let dir = Path::new("/state/providers/agy-2");
         let isolated = new_instance(id("agy-2"), ProviderDriverKind::AgyAcp);
-        let expected = if ISOLATES_SIGN_IN {
+        let own = if ISOLATES_SIGN_IN {
             AgySignIn::Own(AgyHome::new(dir))
         } else {
             AgySignIn::Unavailable
         };
-        assert_eq!(agy_sign_in(&isolated, Some(dir)), expected);
+        assert_eq!(agy_sign_in(&isolated, Some(dir), root), own);
         // Without a directory an isolated instance has nowhere to keep a sign-in.
-        assert_eq!(agy_sign_in(&isolated, None), AgySignIn::Unavailable);
+        assert_eq!(agy_sign_in(&isolated, None, root), AgySignIn::Unavailable);
+        // A fork pinned to that directory signs in there too.
+        let twin = fork(&isolated, id("agy-twin"), Some(dir.to_path_buf()));
+        assert_eq!(agy_sign_in(&twin, Some(dir), root), own);
+
+        // A directory the person chose is never taken over as a home: it keeps the
+        // `--gemini-dir` layout, and the instance cannot sign in on its own.
+        let chosen_dir = Path::new("/home/me/agy-data");
+        let mut chosen = isolated.clone();
+        chosen.data_dir = Some(chosen_dir.to_path_buf());
+        assert_eq!(
+            agy_sign_in(&chosen, Some(chosen_dir), root),
+            AgySignIn::Unavailable
+        );
+        assert_eq!(
+            build_agy_extra_args(&chosen, Some(chosen_dir), root),
+            ["--gemini-dir", "/home/me/agy-data"]
+        );
 
         // The built-in instance and forks of it keep the user's own sign-in.
         let builtin = new_instance(ProviderId::agy(), ProviderDriverKind::AgyAcp);
-        assert_eq!(agy_sign_in(&builtin, None), AgySignIn::Shared);
+        assert_eq!(agy_sign_in(&builtin, None, root), AgySignIn::Shared);
         let fast = fork(&builtin, id("agy-fast"), None);
-        assert_eq!(agy_sign_in(&fast, None), AgySignIn::Shared);
+        assert_eq!(agy_sign_in(&fast, None, root), AgySignIn::Shared);
 
         // A directory chosen by arguments is the user's sign-in for the built-in instance and
         // nobody's for another one.
         let mut flagged = isolated.clone();
         flagged.command_args = vec!["--gemini-dir=/elsewhere".into()];
-        assert_eq!(agy_sign_in(&flagged, Some(dir)), AgySignIn::Unavailable);
+        assert_eq!(
+            agy_sign_in(&flagged, Some(dir), root),
+            AgySignIn::Unavailable
+        );
         let mut builtin_flagged = builtin;
         builtin_flagged.command_args = flagged.command_args.clone();
-        assert_eq!(agy_sign_in(&builtin_flagged, None), AgySignIn::Shared);
+        assert_eq!(agy_sign_in(&builtin_flagged, None, root), AgySignIn::Shared);
 
         let codex = new_instance(id("codex-2"), ProviderDriverKind::CodexAppServer);
-        assert_eq!(agy_home(&codex, Some(dir)), None);
+        assert_eq!(agy_home(&codex, Some(dir), root), None);
     }
 
     #[test]
@@ -443,7 +477,10 @@ mod tests {
         } else {
             vec!["--gemini-dir".to_owned(), "/tmp/isolated".to_owned()]
         };
-        assert_eq!(build_agy_extra_args(&profile, Some(base_dir)), expected);
+        assert_eq!(
+            build_agy_extra_args(&profile, Some(base_dir), None),
+            expected
+        );
 
         for explicit in [
             vec!["--gemini-dir".to_owned(), "/custom".to_owned()],
@@ -452,7 +489,10 @@ mod tests {
             vec!["--gemini_dir=/custom".to_owned()],
         ] {
             profile.command_args = explicit.clone();
-            assert_eq!(build_agy_extra_args(&profile, Some(base_dir)), explicit);
+            assert_eq!(
+                build_agy_extra_args(&profile, Some(base_dir), None),
+                explicit
+            );
         }
     }
 }

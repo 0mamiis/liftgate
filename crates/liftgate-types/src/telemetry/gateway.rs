@@ -170,6 +170,11 @@ pub struct ProviderTelemetrySummary {
     pub isolated_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
+    /// `data_dir` is one the gateway made under `<state root>/providers`: deleting the instance
+    /// with its sign-in removes it unless another instance signs in with it. A directory the
+    /// person chose is always kept.
+    #[serde(default)]
+    pub managed_state: bool,
     /// The dashboard may open this instance's official CLI sign-in in a terminal on the gateway
     /// host (`agy acp --login`, or `codex login` without an API key, in a managed state location).
     #[serde(default)]

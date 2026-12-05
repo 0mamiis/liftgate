@@ -79,7 +79,8 @@ async fn sign_in(
 ) -> Result<ProviderLoginReport, CliError> {
     link.require_local()?;
     let id = parse_provider_id(&args.id)?;
-    let reg = load_local_registry(state_paths)?;
+    // A dashboard sign-in runs with the proxy the gateway runs its instances with.
+    let reg = load_local_registry_with_proxy(state_paths, args.gateway_proxy.as_deref())?;
     let wanted = args
         .driver
         .as_deref()
@@ -197,6 +198,14 @@ impl LoginRun<'_> {
                 self.discard(&profile, dir.as_deref());
                 return Err(CliError::ProviderExists { id: id.to_string() });
             }
+            // A cancel that lands while the instance is saved takes it out again: the gateway
+            // removes only a directory no saved profile names.
+            if self.session.cancelled() {
+                let _ = self.reg.remove_provider(&id);
+                self.discard(&profile, dir.as_deref());
+                let _ = self.link.sync_local_change().await;
+                return Err(CliError::LoginCancelled { id: id.to_string() });
+            }
         } else if !cli_login {
             self.reg
                 .upsert_provider(profile.clone(), secret_to_store)
@@ -268,15 +277,18 @@ impl LoginRun<'_> {
         match profile.driver {
             ProviderDriverKind::AgyAcp => {
                 let settings = self.state_paths.read_settings()?;
+                // As the gateway runs it: the profile's binary, else the gateway's own.
                 let agy_bin = profile
                     .command
-                    .as_ref()
-                    .and_then(|p| resolve_effective_agy_bin(Some(p.clone()), &settings))
+                    .iter()
+                    .chain(&self.args.agy_bin)
+                    .find_map(|p| resolve_effective_agy_bin(Some(p.clone()), &settings))
                     .or_else(|| resolve_effective_agy_bin(None, &settings))
                     .ok_or(CliError::AgyBinaryNotFound)?;
                 // An instance signs in in a home of its own, never where the user's `agy`
                 // keeps its sign-in.
-                let home = match liftgate_provider_instances::agy_sign_in(profile, dir) {
+                let root = Some(self.state_paths.root());
+                let home = match liftgate_provider_instances::agy_sign_in(profile, dir, root) {
                     AgySignIn::Shared => None,
                     AgySignIn::Own(home) => Some(home),
                     AgySignIn::Unavailable => return Err(CliError::AgySignInUnavailable { id }),
@@ -298,7 +310,7 @@ impl LoginRun<'_> {
                     std::ffi::OsString::from("--login"),
                 ];
                 argv.extend(
-                    liftgate_provider_instances::build_agy_extra_args(profile, dir)
+                    liftgate_provider_instances::build_agy_extra_args(profile, dir, root)
                         .into_iter()
                         .map(std::ffi::OsString::from),
                 );
@@ -340,7 +352,7 @@ impl LoginRun<'_> {
                 if !status.success() {
                     return Err(failed(status.code().unwrap_or(1)));
                 }
-                Ok(capture(command(&["login", "status"]))
+                Ok(capture(command(&["login", "status"]), STATUS_TIMEOUT)
                     .await
                     .is_some_and(|(ok, _)| ok))
             }
@@ -361,7 +373,11 @@ impl LoginRun<'_> {
                 if !status.success() {
                     return Err(failed(status.code().unwrap_or(1)));
                 }
-                let whoami = capture(command(&liftgate_provider_quota::GROK_WHOAMI_ARGS)).await;
+                let whoami = capture(
+                    command(&liftgate_provider_quota::GROK_WHOAMI_ARGS),
+                    STATUS_TIMEOUT,
+                )
+                .await;
                 Ok(whoami.is_some_and(|(ok, out)| {
                     ok && liftgate_provider_quota::parse_grok_whoami(&String::from_utf8_lossy(&out))
                         .unwrap_or(false)
@@ -460,30 +476,44 @@ fn cli_command(
 }
 
 /// Runs a status command quietly: whether it succeeded and what it printed (bounded).
-async fn capture(mut cmd: tokio::process::Command) -> Option<(bool, Vec<u8>)> {
+/// Runs a status command. One deadline covers its output and its exit, so one that hangs,
+/// holding its output open or not, is killed (on drop) instead of holding up the sign-in.
+async fn capture(mut cmd: tokio::process::Command, limit: Duration) -> Option<(bool, Vec<u8>)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().ok()?;
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(STATUS_OUTPUT_LIMIT)
-            .read_to_end(&mut out)
-            .await
-            .ok()?;
-    }
-    let status = tokio::time::timeout(STATUS_TIMEOUT, child.wait())
-        .await
-        .ok()?
-        .ok()?;
-    Some((status.success(), out))
+    let stdout = child.stdout.take();
+    let finished = tokio::time::timeout(limit, async move {
+        let mut out = Vec::new();
+        if let Some(stdout) = stdout {
+            stdout
+                .take(STATUS_OUTPUT_LIMIT)
+                .read_to_end(&mut out)
+                .await
+                .ok()?;
+        }
+        let status = child.wait().await.ok()?;
+        Some((status.success(), out))
+    });
+    finished.await.ok().flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_status_command_that_hangs_is_given_up_on() {
+        // It answers, then keeps its output open: the read alone would never end.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo signed-in; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        assert_eq!(capture(cmd, Duration::from_millis(300)).await, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     fn args(id: &str, driver: Option<&str>) -> ProviderLoginArgs {
         ProviderLoginArgs {
@@ -493,6 +523,8 @@ mod tests {
             cli: false,
             no_test: true,
             session: None,
+            agy_bin: None,
+            gateway_proxy: None,
         }
     }
 

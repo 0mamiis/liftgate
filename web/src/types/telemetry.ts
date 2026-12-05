@@ -106,6 +106,8 @@ export interface ProviderTelemetrySummary {
   launch_revision?: string | null;
   data_dir?: string | null;
   isolated_state?: boolean;
+  /** `data_dir` is one the gateway made, which deleting the instance with its sign-in removes. */
+  managed_state?: boolean;
   is_builtin?: boolean;
   builtin?: boolean;
   /** Other instances signing in to the same account (same CLI login, variable or key). */

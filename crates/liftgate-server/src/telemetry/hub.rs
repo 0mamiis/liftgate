@@ -770,6 +770,19 @@ impl TelemetryHub {
         self.notify_change();
     }
 
+    /// Whether a turn routed to `provider_id` still runs.
+    #[must_use]
+    pub fn provider_busy(&self, provider_id: &str) -> bool {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .active_tasks
+            .values()
+            .any(|task| task.provider_id == provider_id)
+    }
+
     /// Returns `(metrics, cache_telemetry, active_tasks, recent_tasks)` with live `elapsed_ms`.
     #[must_use]
     pub fn snapshot_tasks(

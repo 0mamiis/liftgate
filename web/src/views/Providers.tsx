@@ -201,7 +201,7 @@ export function ProvidersView({
       />
       {shown && (
         <InstancePanel
-          key={shown.id + (shown.launch_revision ?? "")}
+          key={shown.id}
           p={shown}
           origin={client.origin}
           busy={busy}

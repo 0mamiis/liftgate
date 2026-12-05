@@ -493,6 +493,7 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
                 // A task of its own, so a client that hangs up never leaves it half done.
                 Some(profile) => tokio::spawn(settle_state_dir(
                     std::sync::Arc::clone(&registry),
+                    std::sync::Arc::clone(&state.telemetry),
                     profile,
                     payload.purge,
                     stopping,
@@ -519,12 +520,23 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
 /// passed.
 async fn settle_state_dir(
     registry: std::sync::Arc<crate::provider_runtime::ProviderRuntimeRegistry>,
+    telemetry: std::sync::Arc<crate::telemetry::TelemetryHub>,
     profile: ProviderProfileConfig,
     purge: bool,
     stopping: Option<tokio::task::JoinHandle<()>>,
 ) -> Value {
-    if purge && let Some(stopping) = stopping {
-        let _ = tokio::time::timeout(REMOVED_BACKEND_STOP, stopping).await;
+    if purge {
+        let deadline = tokio::time::Instant::now() + REMOVED_BACKEND_STOP;
+        if let Some(stopping) = stopping {
+            let _ = tokio::time::timeout_at(deadline, stopping).await;
+        }
+        // A Codex or Grok child lives as long as its turn: wait for those, then drop the
+        // sessions they parked again, with their process groups.
+        while telemetry.provider_busy(profile.id.as_str()) && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        registry.evict_stateful_provider(profile.id.as_str());
     }
     let settled =
         tokio::task::spawn_blocking(move || registry.settle_removed_state_dir(&profile, purge))

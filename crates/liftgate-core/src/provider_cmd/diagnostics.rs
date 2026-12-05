@@ -53,6 +53,7 @@ pub(super) async fn probe_one(
         let home = match liftgate_provider_instances::agy_sign_in(
             &profile,
             reg.resolved_data_dir(&profile).as_deref(),
+            reg.state_root().as_deref(),
         ) {
             liftgate_provider_instances::AgySignIn::Own(home) => Some(home),
             liftgate_provider_instances::AgySignIn::Shared

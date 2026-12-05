@@ -376,13 +376,15 @@ async fn serve(
 
     let backend: Arc<Option<Arc<LiveAcpClient>>> = Arc::new(live_client.clone());
     let login_cwd = isolated_session_cwd.clone();
-    let factory_binary_fallback = maybe_binary_path;
+    let factory_binary_fallback = maybe_binary_path.clone();
+    let factory_state_root = state_paths.root().to_path_buf();
     let factory_session_cwd = isolated_session_cwd.clone();
     let factory_spill_dir = spill_dir.clone();
     let live_factory: AgyBackendFactory<Option<Arc<LiveAcpClient>>> =
         Arc::new(move |profile, data_dir, proxy| {
             let fallback_bin = factory_binary_fallback.clone();
             let session_cwd = factory_session_cwd.clone();
+            let state_root = factory_state_root.clone();
             let spill_dir = factory_spill_dir.clone();
             Box::pin(async move {
                 if let Some(ref dir) = data_dir {
@@ -407,9 +409,11 @@ async fn serve(
                             "agy binary not found",
                         ),
                     })?;
-                let extra_args = build_agy_extra_args(&profile, data_dir.as_deref());
+                let root = Some(state_root.as_path());
+                let extra_args = build_agy_extra_args(&profile, data_dir.as_deref(), root);
                 // An isolated instance runs in its own home, with its own sign-in.
-                let home = liftgate_provider_instances::agy_home(&profile, data_dir.as_deref());
+                let home =
+                    liftgate_provider_instances::agy_home(&profile, data_dir.as_deref(), root);
                 let client = LiveAcpClient::spawn_and_init(LiveAcpConfig {
                     binary_path,
                     extra_args,
@@ -465,6 +469,11 @@ async fn serve(
     // the instance in, creates a new one only once that succeeds, tests it and reports back.
     let login_exe = std::env::current_exe().ok();
     let login_root = state_paths.root().to_path_buf();
+    // The sign-in runs the `agy` binary and the proxy this gateway runs the instance with.
+    let login_agy_bin = maybe_binary_path;
+    let login_proxy = agy_proxy
+        .as_ref()
+        .map_or_else(|| "off".to_owned(), |p| p.as_str().to_owned());
     let router = liftgate_server::routes::DashboardLogin::install(router, move |launch| {
         let Some(exe) = login_exe.clone() else {
             return false;
@@ -483,6 +492,10 @@ async fn serve(
         if launch.cli {
             args.push("--cli".into());
         }
+        if let Some(bin) = &login_agy_bin {
+            args.push("--agy-bin".into());
+            args.push(bin.clone().into_os_string());
+        }
         args.push("--session".into());
         args.push(launch.session.as_str().into());
         let spec = crate::terminal::TerminalLaunchSpec {
@@ -490,7 +503,7 @@ async fn serve(
             program: exe,
             args,
             cwd: Some(login_cwd.clone()),
-            env_set: Vec::new(),
+            env_set: vec![("LIFTGATE_GATEWAY_PROXY".to_owned(), login_proxy.clone())],
             env_remove: Vec::new(),
             cleanup_files: Vec::new(),
             hold_open_on_exit: true,

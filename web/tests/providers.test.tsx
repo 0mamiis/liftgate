@@ -121,18 +121,22 @@ test("lanes split API instances by endpoint, open on the default and forks get a
 });
 
 test("deleting an instance takes its own sign-in and key, never a shared or chosen directory", () => {
-  const own = removalPlan(profile("agy-3", "agy_acp", { isolated_state: true, data_dir: "/home/me/.liftgate/providers/agy-3" }));
+  const own = removalPlan(
+    profile("agy-3", "agy_acp", { isolated_state: true, managed_state: true, data_dir: "/home/me/.liftgate/providers/agy-3" }),
+  );
   expect(own).toEqual({ ownDir: "/home/me/.liftgate/providers/agy-3", customDir: null, storedKey: false, shared: [], cli: "agy" });
   const fork = removalPlan(
     profile("agy-3-fork", "agy_acp", {
       isolated_state: true,
+      managed_state: true,
       data_dir: "/home/me/.liftgate/providers/agy-3",
       shares_sign_in_with: ["agy-3"],
     }),
   );
   expect([fork.ownDir, fork.customDir, fork.shared]).toEqual([null, null, ["agy-3"]]);
-  const chosen = removalPlan(profile("codex-work", "codex_app_server", { isolated_state: true, data_dir: "/srv/codex-home" }));
-  expect([chosen.ownDir, chosen.customDir, chosen.cli]).toEqual([null, "/srv/codex-home", "codex"]);
+  // A directory the person chose stays, even one named like the gateway's own.
+  const chosen = removalPlan(profile("codex-work", "codex_app_server", { isolated_state: true, data_dir: "/srv/providers/codex-work" }));
+  expect([chosen.ownDir, chosen.customDir, chosen.cli]).toEqual([null, "/srv/providers/codex-work", "codex"]);
   const keyed = removalPlan(profile("kiro", "anthropic_messages", { auth_source: "stored:vault" }));
   expect(keyed).toEqual({ ownDir: null, customDir: null, storedKey: true, shared: [], cli: null });
 });
