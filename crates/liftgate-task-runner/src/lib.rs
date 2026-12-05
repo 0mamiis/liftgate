@@ -36,7 +36,7 @@ impl Runner {
     }
 
     /// Advances the scheduler to `now` and spawns every run it admits. A run of
-    /// an unregistered group completes as `"failed"`.
+    /// an unregistered group fails and says so.
     pub fn advance_to(&mut self, scheduler: &mut Scheduler, now: u64) {
         scheduler.advance(now, &mut self.admitted);
         for run in self.admitted.drain(..) {
@@ -48,7 +48,7 @@ impl Runner {
             let worker = self.workers.spawn(async move {
                 match handler {
                     Some(handler) => handler(args).await,
-                    None => "failed".into(),
+                    None => Completion::failed("no executor is registered for this job's group"),
                 }
             });
             self.in_flight.insert(worker.id(), run);
@@ -56,11 +56,18 @@ impl Runner {
     }
 
     /// The next finished run, for [`Scheduler::finish`]. Cancel-safe; a panicked
-    /// worker completes as `"failed"` so its slot is always returned.
+    /// worker fails with that reason, so its slot is always returned.
     pub async fn next(&mut self) -> Option<(Run, Completion)> {
         let (id, result) = match self.workers.join_next_with_id().await? {
             Ok(done) => done,
-            Err(err) => (err.id(), "failed".into()),
+            Err(err) => {
+                let why = if err.is_panic() {
+                    "the job panicked"
+                } else {
+                    "the job was cancelled"
+                };
+                (err.id(), Completion::failed(why))
+            }
         };
         self.in_flight.remove(&id).map(|run| (run, result))
     }
@@ -93,6 +100,8 @@ mod tests {
         runner.advance_to(&mut scheduler, 1_000);
         let (run, outcome) = runner.next().await.unwrap();
         assert_eq!(outcome.status, "failed");
+        let reason = outcome.details.as_ref().and_then(|d| d.reason.as_deref());
+        assert_eq!(reason, Some("the job panicked"));
         scheduler.finish(run, outcome, 1_000);
 
         runner.register("g", |args| async move {

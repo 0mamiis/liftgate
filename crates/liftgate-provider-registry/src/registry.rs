@@ -13,7 +13,7 @@ use liftgate_types::config::{ModelId, ProxyUrl};
 use liftgate_types::provider::{
     ApiKeySource, OptimizationMode, OptimizationPolicy, ProviderCapabilities, ProviderDriverKind,
     ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
-    ProviderRouteSpec,
+    ProviderRouteSource, ProviderRouteSpec,
 };
 use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,8 @@ impl RegistryInner {
 #[derive(Clone, Debug)]
 pub struct ResolvedProvider {
     pub profile: ProviderProfileConfig,
+    /// The routing rule that chose `profile`.
+    pub route: ProviderRouteSource,
     pub capabilities: ProviderCapabilities,
     pub optimization: OptimizationPolicy,
     pub api_key: Option<String>,
@@ -635,11 +637,15 @@ impl ProviderRegistry {
             .optimization_header
             .and_then(OptimizationPolicy::from_slug);
         let route_opt = route.as_ref().and_then(|r| r.optimization.clone());
-        let explicit_provider = route.and_then(|r| r.provider).or(header_provider);
+        let explicit_provider = match (route.and_then(|r| r.provider), header_provider) {
+            (Some(id), _) => Some((id, ProviderRouteSource::Path)),
+            (None, Some(id)) => Some((id, ProviderRouteSource::Header)),
+            (None, None) => None,
+        };
 
         let guard = self.read_guard();
-        let (target_id, pinned_opt, explicit) = match explicit_provider {
-            Some(id) => (id, None, true),
+        let (target_id, pinned_opt, source) = match explicit_provider {
+            Some((id, source)) => (id, None, source),
             None => {
                 let pinned = if hints.session_keys.is_empty() {
                     None
@@ -650,9 +656,13 @@ impl ProviderRegistry {
                     Some((pinned_id, opt))
                         if guard.config.get(&pinned_id).is_some_and(|p| p.enabled) =>
                     {
-                        (pinned_id, Some(opt), false)
+                        (pinned_id, Some(opt), ProviderRouteSource::SessionPin)
                     }
-                    _ => (guard.config.active_provider.clone(), None, false),
+                    _ => (
+                        guard.config.active_provider.clone(),
+                        None,
+                        ProviderRouteSource::Default,
+                    ),
                 }
             }
         };
@@ -678,12 +688,13 @@ impl ProviderRegistry {
         Ok((
             ResolvedProvider {
                 profile,
+                route: source,
                 capabilities,
                 optimization,
                 api_key,
                 effective_proxy,
             },
-            explicit,
+            source.is_explicit(),
         ))
     }
 
@@ -1181,6 +1192,7 @@ mod tests {
             .unwrap();
         assert!(explicit);
         assert_eq!(first.profile.id, ProviderId::openai());
+        assert_eq!(first.route, ProviderRouteSource::Path);
         reg.record_session_affinity(&keys, &first, true);
 
         let (pinned, explicit) = reg
@@ -1191,9 +1203,18 @@ mod tests {
             .unwrap();
         assert!(!explicit);
         assert_eq!(pinned.profile.id, ProviderId::openai());
+        assert_eq!(pinned.route, ProviderRouteSource::SessionPin);
 
         let (fresh, _) = reg.resolve(&RouteHints::default()).unwrap();
         assert_eq!(fresh.profile.id, ProviderId::agy());
+        assert_eq!(fresh.route, ProviderRouteSource::Default);
+        let (named, _) = reg
+            .resolve(&RouteHints {
+                provider_header: Some("openai"),
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert_eq!(named.route, ProviderRouteSource::Header);
     }
 
     #[test]

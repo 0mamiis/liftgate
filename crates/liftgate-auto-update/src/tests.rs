@@ -303,10 +303,12 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
     backend.busy.store(false, Ordering::SeqCst);
     let partial = fleet.sweep(&backend, overrides, &stop, &opts).await;
     assert_eq!(partial.status, SweepStatus::DeferredBusy);
-    assert_eq!(
-        partial.targets,
-        [(AutoUpdateTarget::Agy, TargetOutcome::UpToDate)]
-    );
+    let outcomes: Vec<_> = partial
+        .targets
+        .iter()
+        .map(|t| (t.target, t.outcome))
+        .collect();
+    assert_eq!(outcomes, [(AutoUpdateTarget::Agy, TargetOutcome::UpToDate)]);
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.handoffs.load(Ordering::SeqCst), 0);
     backend.busy.store(false, Ordering::SeqCst);
@@ -325,4 +327,18 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
             .map(|r| r.last_status),
         Some(AutoUpdateLastOutcome::Updated)
     );
+}
+
+#[test]
+fn a_sweep_keeps_the_updater_note_only_for_failures() {
+    let mut report = SweepReport::default();
+    report.push(AutoUpdateTarget::Agy, TargetOutcome::UpToDate, "up to date");
+    report.push(
+        AutoUpdateTarget::Codex,
+        TargetOutcome::Failed,
+        "npm exited with status 1",
+    );
+    assert_eq!(report.status, SweepStatus::Target(TargetOutcome::Failed));
+    let notes: Vec<_> = report.targets.iter().map(|t| t.note.as_deref()).collect();
+    assert_eq!(notes, [None, Some("npm exited with status 1")]);
 }

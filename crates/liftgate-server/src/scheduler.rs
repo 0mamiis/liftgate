@@ -24,7 +24,7 @@ use tokio::{
     time::Instant,
 };
 
-pub use liftgate_scheduler::{Completion, Details};
+pub use liftgate_scheduler::{Completion, Details, Target};
 
 const QUOTA: &str = "quota";
 const UPDATE: &str = "auto-update";
@@ -121,7 +121,7 @@ impl UpdateStats {
         let updated = result.details.as_ref().map_or(0, |d| {
             d.targets
                 .iter()
-                .filter(|(_, outcome)| *outcome == "updated")
+                .filter(|target| target.outcome == "updated")
                 .count()
         });
         self.updated_targets += updated as u64;
@@ -292,27 +292,24 @@ fn cleanup<B: AcpBackend>(state: &AppState<B>) {
 }
 
 /// Refreshes one provider's quota through the shared cache. A profile that was
-/// removed, edited or became ineligible since the job was planned is skipped.
-async fn refresh_quota<B: AcpBackend>(
-    state: AppState<B>,
-    id: &str,
-    revision: &str,
-) -> &'static str {
+/// removed, edited or became ineligible since the job was planned is skipped. A
+/// failure keeps the gateway's own message (never CLI output) as its reason.
+async fn refresh_quota<B: AcpBackend>(state: AppState<B>, id: &str, revision: &str) -> Completion {
     let registry = state.telemetry.provider_registry();
     let Some(profile) = id
         .strip_prefix("quota/")
         .and_then(|id| ProviderId::try_new(id).ok())
         .and_then(|id| registry.profile(&id))
     else {
-        return "cancelled";
+        return "cancelled".into();
     };
     let ctx = QuotaContext::for_gateway(&state);
     let proxy = registry.effective_proxy_for(&profile);
     let Some((driver, probe)) = plan_probe(&registry, &ctx, &profile, proxy.as_ref()) else {
-        return "cancelled";
+        return "cancelled".into();
     };
     if !automatic(&profile, &probe) || launch_revision(&profile, proxy.as_ref()) != revision {
-        return "cancelled";
+        return "cancelled".into();
     }
     let deadline = Instant::now() + ctx.limits.timeout;
     let pending = registry
@@ -320,18 +317,24 @@ async fn refresh_quota<B: AcpBackend>(
         .begin(profile.id.as_str(), driver, probe, true, deadline);
     registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
     let answer = pending.wait().await;
-    match answer.outcome {
-        Ok(_) if answer.cached => "shared",
-        Ok(_) => "ok",
-        Err(e) => match e.failure.kind {
-            QuotaFailureKind::NotInstalled => "missing",
-            QuotaFailureKind::SignedOut => "signed_out",
-            QuotaFailureKind::Timeout => "timeout",
-            QuotaFailureKind::Unsupported => "unsupported",
-            QuotaFailureKind::Upstream
-            | QuotaFailureKind::Malformed
-            | QuotaFailureKind::Unknown => "failed",
-        },
+    let failure = match answer.outcome {
+        Ok(_) if answer.cached => return "shared".into(),
+        Ok(_) => return "ok".into(),
+        Err(e) => e.failure,
+    };
+    let status = match failure.kind {
+        QuotaFailureKind::NotInstalled => "missing",
+        QuotaFailureKind::SignedOut => "signed_out",
+        QuotaFailureKind::Timeout => "timeout",
+        QuotaFailureKind::Unsupported => "unsupported",
+        QuotaFailureKind::Upstream | QuotaFailureKind::Malformed | QuotaFailureKind::Unknown => {
+            "failed"
+        }
+    };
+    Completion {
+        status,
+        details: Some(Details::because(failure.message)),
+        retry_secs: None,
     }
 }
 
@@ -394,7 +397,7 @@ pub async fn run<B: AcpBackend>(
     let quota_state = state.clone();
     runner.register(QUOTA, move |job| {
         let state = quota_state.clone();
-        async move { refresh_quota(state, &job.id, &job.revision).await.into() }
+        async move { refresh_quota(state, &job.id, &job.revision).await }
     });
     let updater = updater.filter(|_| !service.invalid);
     if let Some(host) = updater.clone() {

@@ -233,7 +233,7 @@ impl TelemetryHub {
             &req.messages,
         );
         if let Some(provider_id) = provider_id {
-            guard.set_provider(provider_id, opt_mode);
+            guard.set_provider(provider_id, None, opt_mode);
         }
         if let Some(harness) = req.detected_harness {
             guard.set_tool_context(harness.id(), None, 0);
@@ -265,7 +265,7 @@ impl TelemetryHub {
             None,
             &[],
         );
-        guard.set_provider(provider_id.unwrap_or("unresolved"), None);
+        guard.set_provider(provider_id.unwrap_or("unresolved"), None, None);
         guard.fail_with_raw_request(error_message, raw_body);
     }
 
@@ -288,6 +288,7 @@ impl TelemetryHub {
         let snapshot = TaskSnapshot {
             task_id: task_id.clone(),
             provider_id: "agy".to_owned(),
+            route: None,
             optimization_mode: None,
             protocol,
             stream,

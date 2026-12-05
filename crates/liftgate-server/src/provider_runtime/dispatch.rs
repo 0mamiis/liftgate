@@ -245,6 +245,7 @@ pub async fn execute_provider_aware_turn_with_affinity<B: AcpBackend>(
                 telemetry,
                 cfg,
                 resolved.profile.id.as_str().to_owned(),
+                resolved.route,
                 resolved.optimization,
                 protocol,
                 req,

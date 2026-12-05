@@ -40,7 +40,9 @@ The optimization policy resolves the same way (`@<mode>` in the route, the
 policy). Disabled providers are rejected; a provider is never swapped for
 another on failure. Provider profiles live in `providers.json`, keys in the
 `0600` `credentials.json` vault or environment variables, all owned by
-`liftgate-provider-registry`.
+`liftgate-provider-registry`. The resolver also reports which rule matched
+(`ProviderRouteSource`); task telemetry carries it as `route`, so the
+dashboard's Routing view explains each decision instead of inferring it.
 
 Two provider families then diverge:
 
@@ -278,5 +280,5 @@ list costs and limits.
   and a busy sweep replaces the next deadline with a jittered retry. Upgrades
   still require zero active sessions.
 
-The dashboard's 3D view reads the physical `[level, slot]` address of each
+The Scheduler page draws each level from the physical `[level, slot]` address of each
 job and the `from`/`to` addresses recorded with cascades and expirations.

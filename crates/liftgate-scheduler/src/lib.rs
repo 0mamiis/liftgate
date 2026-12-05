@@ -38,12 +38,51 @@ pub struct Spec {
     pub initial_secs: Option<u32>,
 }
 
+/// Longest reason kept with an outcome, in characters.
+pub const REASON_CHARS: usize = 200;
+
 /// Extra outcome data shown with a completion event.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Details {
-    /// `(target, outcome)` pairs, for example per-target upgrade results.
-    pub targets: Vec<(&'static str, &'static str)>,
+    /// Per-target results, for example of one upgrade sweep.
+    pub targets: Vec<Target>,
+    /// Why the run failed or was deferred.
     pub reason: Option<String>,
+}
+
+/// One target's result within a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Target {
+    pub target: &'static str,
+    pub outcome: &'static str,
+    /// Why this target failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Details {
+    /// Details that only say why.
+    #[must_use]
+    pub fn because(reason: impl Into<String>) -> Self {
+        Self {
+            targets: Vec::new(),
+            reason: Some(reason.into()),
+        }
+    }
+
+    /// Every reason trimmed and cut to [`REASON_CHARS`], so the bounded history stays bounded.
+    fn clipped(mut self) -> Self {
+        let reasons = self.targets.iter_mut().filter_map(|t| t.reason.as_mut());
+        for reason in reasons.chain(self.reason.as_mut()) {
+            let mut chars = reason.trim().chars();
+            let mut kept: String = chars.by_ref().take(REASON_CHARS).collect();
+            if chars.next().is_some() {
+                kept.push('…');
+            }
+            *reason = kept;
+        }
+        self
+    }
 }
 
 /// What an executor reports for one [`Run`].
@@ -61,6 +100,18 @@ impl From<&'static str> for Completion {
         Self {
             status,
             details: None,
+            retry_secs: None,
+        }
+    }
+}
+
+impl Completion {
+    /// A failed run and why.
+    #[must_use]
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self {
+            status: "failed",
+            details: Some(Details::because(reason)),
             retry_secs: None,
         }
     }
@@ -232,6 +283,8 @@ struct Job {
     /// Token of the run in flight.
     running: Option<NonZeroU64>,
     last: Option<&'static str>,
+    /// When `last` arrived, in scheduler milliseconds.
+    last_at: Option<u64>,
     completed: u64,
     details: Option<Arc<Details>>,
 }
@@ -257,6 +310,7 @@ impl Job {
             queued: false,
             running: None,
             last: None,
+            last_at: None,
             completed: 0,
             details: None,
         }
@@ -671,7 +725,8 @@ impl Agenda {
         }
         job.running = None;
         job.last = Some(result.status);
-        let details = result.details.map(Arc::new);
+        job.last_at = Some(now);
+        let details = result.details.map(|details| Arc::new(details.clipped()));
         job.details.clone_from(&details);
         if result.retry_secs.is_none() {
             job.completed += 1;

@@ -35,7 +35,7 @@ use liftgate_types::{
     config::AutoUpdateTarget,
     telemetry::{AutoUpdateLastOutcome, AutoUpdateTargetTelemetry, AutoUpdateTelemetrySummary},
 };
-pub use report::{SweepReport, SweepStatus, TargetOutcome};
+pub use report::{SweepReport, SweepStatus, TargetOutcome, TargetReport};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -558,16 +558,16 @@ impl Fleet {
             {
                 update_probed_version(probed, target, new_ver.clone());
             }
-            if let Ok(updated_ledger) =
-                persist_target_result_file(backend.ledger_file(), &result, now_ms)
-            {
-                cached_ledger = updated_ledger;
-            } else {
-                report.push(target, TargetOutcome::LedgerFailed);
-                report.status = SweepStatus::Target(TargetOutcome::Failed);
+            match persist_target_result_file(backend.ledger_file(), &result, now_ms) {
+                Ok(updated_ledger) => cached_ledger = updated_ledger,
+                Err(err) => {
+                    let note = format!("could not save the update ledger: {err}");
+                    report.push(target, TargetOutcome::LedgerFailed, &note);
+                    report.status = SweepStatus::Target(TargetOutcome::Failed);
+                }
             }
             let outcome = TargetOutcome::of(target, result.status);
-            report.push(target, outcome);
+            report.push(target, outcome, &result.note);
             if outcome == TargetOutcome::DeferredBusy {
                 report.busy(backend.evaluate_idle_gate(opts).busy_reason());
                 break;
@@ -588,6 +588,8 @@ impl Fleet {
                     Ok(()) => return report,
                     Err(err) => {
                         report.status = SweepStatus::HandoffFailed;
+                        report.reason =
+                            Some(format!("the upgraded gateway could not take over: {err}"));
                         tracing::warn!(
                             error = %err,
                             "failed to spawn detached daemon respawn helper after self-upgrade"

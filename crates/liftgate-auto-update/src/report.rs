@@ -109,18 +109,34 @@ impl SweepStatus {
     }
 }
 
+/// One target's result in a sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetReport {
+    pub target: AutoUpdateTarget,
+    pub outcome: TargetOutcome,
+    /// The updater's note when the target failed; `None` for any other outcome.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct SweepReport {
     pub status: SweepStatus,
     /// Targets in sweep order. A target whose ledger write failed appears twice.
-    pub targets: Vec<(AutoUpdateTarget, TargetOutcome)>,
-    /// Why the idle gate was closed, at most 160 characters.
+    pub targets: Vec<TargetReport>,
+    /// Why the sweep stopped early: why the idle gate was closed (at most 160
+    /// characters), or why the upgraded gateway could not take over.
     pub reason: Option<String>,
 }
 
 impl SweepReport {
-    pub(crate) fn push(&mut self, target: AutoUpdateTarget, outcome: TargetOutcome) {
-        self.targets.push((target, outcome));
+    /// Records one target; `note` is kept only for a failure.
+    pub(crate) fn push(&mut self, target: AutoUpdateTarget, outcome: TargetOutcome, note: &str) {
+        let failed = matches!(outcome, TargetOutcome::Failed | TargetOutcome::LedgerFailed);
+        self.targets.push(TargetReport {
+            target,
+            outcome,
+            note: failed.then(|| note.to_owned()),
+        });
         let status = SweepStatus::Target(outcome);
         if status.weight() > self.status.weight() {
             self.status = status;

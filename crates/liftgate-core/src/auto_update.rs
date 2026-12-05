@@ -317,7 +317,7 @@ pub async fn run_manual_single_target(
     res
 }
 
-use liftgate_server::scheduler::{Completion, Details, UpdateJob};
+use liftgate_server::scheduler::{Completion, Details, Target, UpdateJob};
 use std::pin::Pin;
 
 /// The fleet updater as the gateway scheduler's `auto-update` job.
@@ -357,8 +357,12 @@ impl UpdateJob for ScheduledFleet {
                 details: Some(Details {
                     targets: report
                         .targets
-                        .iter()
-                        .map(|(target, outcome)| (target.slug(), outcome.as_str()))
+                        .into_iter()
+                        .map(|t| Target {
+                            target: t.target.slug(),
+                            outcome: t.outcome.as_str(),
+                            reason: t.note,
+                        })
                         .collect(),
                     reason: report.reason,
                 }),

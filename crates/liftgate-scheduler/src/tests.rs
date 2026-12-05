@@ -124,6 +124,20 @@ fn missed_periods_coalesce_and_history_stays_bounded() {
 }
 
 #[test]
+fn results_keep_their_time_and_a_clipped_reason() {
+    let mut w = scheduler();
+    let run = advance(&mut w, 1_000).pop().unwrap();
+    let long = "x".repeat(REASON_CHARS + 50);
+    w.finish(run, Completion::failed(format!("  {long}\n")), 2_000);
+    let state = state(&w);
+    let job = &state.jobs["a"];
+    assert_eq!((job.last, job.last_at), (Some("failed"), Some(2_000)));
+    let reason = job.details.as_ref().and_then(|d| d.reason.as_deref());
+    let expected = format!("{}…", "x".repeat(REASON_CHARS));
+    assert_eq!(reason, Some(expected.as_str()));
+}
+
+#[test]
 fn busy_retry_replaces_the_period_unless_the_policy_changed_meanwhile() {
     let mut w = scheduler();
     let busy = || Completion {
