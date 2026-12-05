@@ -50,15 +50,11 @@ pub(super) async fn probe_one(
         // Without a running gateway there is no `agy acp` process to ask: an instance with a
         // sign-in of its own answers `agy usage` in its home, others are only found.
         let settings = state_paths.read_settings().unwrap_or_default();
-        let home = match liftgate_provider_instances::agy_sign_in(
+        let home = liftgate_provider_instances::agy_home(
             &profile,
             reg.resolved_data_dir(&profile).as_deref(),
             reg.state_root().as_deref(),
-        ) {
-            liftgate_provider_instances::AgySignIn::Own(home) => Some(home),
-            liftgate_provider_instances::AgySignIn::Shared
-            | liftgate_provider_instances::AgySignIn::Unavailable => None,
-        };
+        );
         let proxy = reg.effective_proxy_for(&profile);
         let bin = profile
             .command

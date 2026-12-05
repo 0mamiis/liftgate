@@ -36,6 +36,26 @@ fn optional_id(raw: Option<&str>) -> Result<Option<ProviderId>, Response> {
     }
 }
 
+/// `201` with the new instance's ID, or `409` when the requested ID (or, without one, every free
+/// ID) is taken.
+fn created_response<B: AcpBackend>(
+    state: &AppState<B>,
+    created: Result<Option<ProviderId>, Response>,
+    requested: Option<&ProviderId>,
+) -> Response {
+    match created {
+        Ok(Some(id)) => {
+            state.telemetry.notify_change();
+            (StatusCode::CREATED, Json(json!({"provider_id": id}))).into_response()
+        }
+        Ok(None) => requested.map_or_else(
+            || StatusCode::CONFLICT.into_response(),
+            provider_exists_response,
+        ),
+        Err(response) => response,
+    }
+}
+
 pub(super) async fn handle_add_driver_instance<B: AcpBackend>(
     State(state): State<AppState<B>>,
     req: Request,
@@ -53,17 +73,9 @@ pub(super) async fn handle_add_driver_instance<B: AcpBackend>(
     };
     let (driver, requested) = (payload.driver, id.clone());
     let registry = state.telemetry.provider_registry();
-    match write_off_workers(registry, move |r| r.add_driver_instance(driver, requested)).await {
-        Ok(Some(id)) => {
-            state.telemetry.notify_change();
-            (StatusCode::CREATED, Json(json!({"provider_id": id}))).into_response()
-        }
-        Ok(None) => id.map_or_else(
-            || StatusCode::CONFLICT.into_response(),
-            |id| provider_exists_response(&id),
-        ),
-        Err(response) => response,
-    }
+    let created =
+        write_off_workers(registry, move |r| r.add_driver_instance(driver, requested)).await;
+    created_response(&state, created, id.as_ref())
 }
 
 /// Copies an instance under a new ID that signs in to the same account.
@@ -92,19 +104,11 @@ pub(super) async fn handle_fork_provider<B: AcpBackend>(
         r.fork_provider(&source, requested, payload.display_name.as_deref())
     })
     .await;
-    match forked {
-        Ok(Some(id)) => {
-            let refresh_id = id.clone();
-            tokio::spawn(async move { registry.refresh_http_catalogs(Some(&refresh_id)).await });
-            state.telemetry.notify_change();
-            (StatusCode::CREATED, Json(json!({"provider_id": id}))).into_response()
-        }
-        Ok(None) => id.map_or_else(
-            || StatusCode::CONFLICT.into_response(),
-            |id| provider_exists_response(&id),
-        ),
-        Err(response) => response,
+    if let Ok(Some(new)) = &forked {
+        let new = new.clone();
+        tokio::spawn(async move { registry.refresh_http_catalogs(Some(&new)).await });
     }
+    created_response(&state, forked, id.as_ref())
 }
 
 /// What the dashboard asks the installation's launcher to open in a terminal on the gateway
@@ -113,8 +117,6 @@ pub struct LoginLaunch {
     pub provider_id: ProviderId,
     /// The driver of a new instance, created only once its sign-in succeeds.
     pub new_driver: Option<ProviderDriverKind>,
-    /// The instance signs in through its CLI's own login (`--cli`).
-    pub cli: bool,
     pub session: LoginSessionId,
 }
 
@@ -163,6 +165,41 @@ struct Login {
     driver: Option<ProviderDriverKind>,
 }
 
+/// The instance a sign-in is for and whether it is new, or the response that refuses it.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the finished HTTP response, returned unchanged"
+)]
+fn login_target(
+    registry: &crate::provider_runtime::ProviderRuntimeRegistry,
+    requested: Option<ProviderId>,
+    driver: Option<ProviderDriverKind>,
+) -> Result<(ProviderProfileConfig, bool), Response> {
+    let existing = requested.as_ref().and_then(|id| registry.profile(id));
+    match (existing, driver) {
+        (Some(profile), Some(driver)) if driver != profile.driver => {
+            Err(provider_exists_response(&profile.id))
+        }
+        (Some(profile), _) => Ok((profile, false)),
+        // A free ID needs no second look.
+        (None, Some(driver)) if requested.is_none() => registry
+            .fresh_instance_id(driver)
+            .map(|id| (liftgate_provider_instances::new_instance(id, driver), true))
+            .map_err(|e| GatewayError::from(e).into_openai_response()),
+        (None, Some(driver)) => {
+            let id = requested.ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+            let profile = liftgate_provider_instances::new_instance(id, driver);
+            match registry.can_create(&profile) {
+                Ok(true) => Ok((profile, true)),
+                Ok(false) => Err(provider_exists_response(&profile.id)),
+                Err(e) => Err(GatewayError::from(e).into_openai_response()),
+            }
+        }
+        (None, None) if requested.is_some() => Err(StatusCode::NOT_FOUND.into_response()),
+        (None, None) => Err(StatusCode::BAD_REQUEST.into_response()),
+    }
+}
+
 fn run_the_command_on_the_host() -> Response {
     (
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -195,29 +232,17 @@ pub(super) async fn handle_native_login<B: AcpBackend>(
         Err(response) => return response,
     };
     let registry = state.telemetry.provider_registry();
-    let existing = requested.as_ref().and_then(|id| registry.profile(id));
-    let (profile, new_instance) = match (existing, payload.driver) {
-        (Some(profile), Some(driver)) if driver != profile.driver => {
-            return provider_exists_response(&profile.id);
-        }
-        (Some(profile), _) => (profile, false),
-        (None, Some(driver)) => {
-            let id = match requested {
-                Some(id) => id,
-                None => match registry.fresh_instance_id(driver) {
-                    Ok(id) => id,
-                    Err(e) => return GatewayError::from(e).into_openai_response(),
-                },
-            };
-            let profile = liftgate_provider_instances::new_instance(id, driver);
-            match registry.can_create(&profile) {
-                Ok(true) => (profile, true),
-                Ok(false) => return provider_exists_response(&profile.id),
-                Err(e) => return GatewayError::from(e).into_openai_response(),
-            }
-        }
-        (None, None) if requested.is_some() => return StatusCode::NOT_FOUND.into_response(),
-        (None, None) => return StatusCode::BAD_REQUEST.into_response(),
+    // Off the async workers: picking or checking an ID looks at the login directories on disk.
+    let target = {
+        let registry = Arc::clone(&registry);
+        tokio::task::spawn_blocking(move || {
+            login_target(&registry, requested, payload.driver).map_err(Box::new)
+        })
+    };
+    let (profile, new_instance) = match target.await {
+        Ok(Ok(target)) => target,
+        Ok(Err(response)) => return *response,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let Some(axum::Extension(login)) = login.filter(|_| loopback) else {
         return run_the_command_on_the_host();
@@ -242,7 +267,6 @@ pub(super) async fn handle_native_login<B: AcpBackend>(
     let launch = LoginLaunch {
         provider_id: profile.id.clone(),
         new_driver: new_instance.then_some(profile.driver),
-        cli: profile.driver != ProviderDriverKind::AgyAcp,
         session: session.clone(),
     };
     let (sid, saved) = (session.clone(), status.clone());

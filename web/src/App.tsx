@@ -32,7 +32,7 @@ import { useGateway } from "@/hooks/gateway";
 import { type ViewId, useHashRoute } from "@/hooks/useHashRoute";
 import { useI18n } from "@/lib/i18n";
 import { providerMeta, providerReadiness } from "@/lib/provider";
-import { useProbeRuns } from "@/lib/probes";
+import { useRunningProbes } from "@/lib/probes";
 import { isFailure } from "@/lib/toolcalls";
 import { CacheView } from "@/views/Cache";
 import { CatalogView } from "@/views/Catalog";
@@ -98,8 +98,7 @@ export function App(): React.JSX.Element {
   const [drawer, setDrawer] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [probeOpen, setProbeOpen] = useState(false);
-  const probes = useProbeRuns();
-  const probing = probes.filter((run) => run.status === "running").length;
+  const probing = useRunningProbes();
 
   const acp = snapshot?.acp_process;
   const providers = snapshot?.providers ?? [];

@@ -23,7 +23,6 @@
 //! Nothing here reads, copies or inspects a credential: `agy` saves its own sign-in in the home
 //! it is given. The user's own `agy` keeps its `HOME`, its data and its sign-in.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -36,15 +35,6 @@ pub const ISOLATES_SIGN_IN: bool = cfg!(any(target_os = "macos", target_os = "li
 /// The home's own keychain (macOS), relative to the home.
 pub const KEYCHAIN: &str = "Library/Keychains/liftgate-agy.keychain-db";
 
-/// Variables an isolated `agy` must not inherit: the user's XDG base directories would share
-/// their settings and caches with it.
-#[cfg(target_os = "linux")]
-const INHERITED: &[&str] = &[
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-];
 /// The session bus would hand an isolated `agy` the user's keyring. Unset, its address is
 /// looked up again (`$XDG_RUNTIME_DIR/bus`, X11), so it is set to one that connects nowhere.
 #[cfg(target_os = "linux")]
@@ -64,7 +54,7 @@ const INHERITED: &[&str] = &[
 ];
 /// Variables an isolated `agy` must not inherit: the user's XDG base directories would share
 /// their settings and caches with it.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 const INHERITED: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -76,14 +66,6 @@ const INHERITED: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AgyHome {
     dir: PathBuf,
-}
-
-/// How an isolated `agy` process changes the environment it inherits: `remove` first, then
-/// `set`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HomeEnv {
-    pub remove: &'static [&'static str],
-    pub set: Vec<(&'static str, OsString)>,
 }
 
 /// A home that could not be made ready for `agy`.
@@ -126,14 +108,15 @@ impl AgyHome {
         &self.dir
     }
 
-    /// The environment of every `agy` process of the instance.
-    #[must_use]
-    pub fn env(&self) -> HomeEnv {
-        let home = ("HOME", self.dir.clone().into_os_string());
-        let bus = NO_SESSION_BUS.iter().map(|&(k, v)| (k, OsString::from(v)));
-        HomeEnv {
-            remove: INHERITED,
-            set: std::iter::once(home).chain(bus).collect(),
+    /// Gives `cmd`, an `agy` process of the instance, the home's environment: `HOME`, none of
+    /// the user's own directories, and on Linux no session bus.
+    pub fn apply_env(&self, cmd: &mut std::process::Command) {
+        for key in INHERITED {
+            cmd.env_remove(key);
+        }
+        cmd.env("HOME", &self.dir);
+        for (key, value) in NO_SESSION_BUS {
+            cmd.env(key, value);
         }
     }
 
@@ -178,10 +161,13 @@ mod tests {
 
     #[test]
     fn agy_sees_only_the_home() {
-        let env = AgyHome::new("/state/providers/agy-2").env();
-        assert!(
-            env.set
-                .contains(&("HOME", OsString::from("/state/providers/agy-2")))
+        let mut cmd = std::process::Command::new("agy");
+        AgyHome::new("/state/providers/agy-2").apply_env(&mut cmd);
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        let value = |key: &str| env.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(
+            value("HOME"),
+            Some(Some(std::ffi::OsStr::new("/state/providers/agy-2")))
         );
         for key in [
             "XDG_CONFIG_HOME",
@@ -189,14 +175,13 @@ mod tests {
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
         ] {
-            assert!(env.remove.contains(&key), "{key}");
+            assert_eq!(value(key), Some(None), "{key} is removed");
         }
-        assert!(!env.remove.contains(&"HOME"));
         // Set, not removed: unset, D-Bus libraries would find the user's own bus.
         #[cfg(target_os = "linux")]
-        assert!(
-            env.set
-                .contains(&("DBUS_SESSION_BUS_ADDRESS", OsString::from("disabled:")))
+        assert_eq!(
+            value("DBUS_SESSION_BUS_ADDRESS"),
+            Some(Some(std::ffi::OsStr::new("disabled:")))
         );
     }
 

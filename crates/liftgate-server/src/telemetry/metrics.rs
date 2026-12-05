@@ -1,6 +1,8 @@
 use super::*;
 
-pub(super) fn push_recent(deque: &mut VecDeque<TaskSnapshot>, task: TaskSnapshot) {
+/// Keeps a finished task among the recent ones. Only a running task shows its latest output.
+pub(super) fn push_recent(deque: &mut VecDeque<TaskSnapshot>, mut task: TaskSnapshot) {
+    task.output_tail = None;
     if deque.len() >= MAX_RECENT_TASKS {
         let _ = deque.pop_front();
     }
@@ -110,9 +112,7 @@ pub(super) fn append_tail_bounded(buf: &mut String, delta: &str, max_bytes: usiz
     if excess == 0 {
         return;
     }
-    let cut = (excess..=buf.len())
-        .find(|&at| buf.is_char_boundary(at))
-        .unwrap_or(buf.len());
+    let cut = buf.ceil_char_boundary(excess);
     buf.drain(..cut);
 }
 

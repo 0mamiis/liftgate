@@ -430,7 +430,7 @@ pub async fn run_agy_login(
 
     let mut argv = vec![OsString::from("acp"), OsString::from("--login")];
     argv.extend(target.extra_args.into_iter().map(OsString::from));
-    let exit_code = spawn_interactive_agy(&agy_bin, &argv, target.proxy.as_ref(), None).await?;
+    let exit_code = spawn_interactive_agy(&agy_bin, &argv, target.proxy.as_ref()).await?;
 
     if exit_code == 0 {
         if target.data_dir.is_some() {

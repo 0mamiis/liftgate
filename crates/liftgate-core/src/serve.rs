@@ -489,9 +489,8 @@ async fn serve(
             args.push("--driver".into());
             args.push(driver.as_str().into());
         }
-        if launch.cli {
-            args.push("--cli".into());
-        }
+        // A dashboard sign-in is always the CLI's own (`agy` signs in no other way).
+        args.push("--cli".into());
         if let Some(bin) = &login_agy_bin {
             args.push("--agy-bin".into());
             args.push(bin.clone().into_os_string());

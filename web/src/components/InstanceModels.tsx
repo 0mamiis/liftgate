@@ -8,7 +8,7 @@ import { useGateway } from "@/hooks/gateway";
 import { useResource, useRevisionResource } from "@/hooks/useResource";
 import { formatCompact, formatPrice } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { SIMPLE_PROMPT, dismissProbe, latestProbe, startProbe, useProbeRuns } from "@/lib/probes";
+import { SIMPLE_PROMPT, dismissProbe, latestByModel, startProbe, useProbeRuns } from "@/lib/probes";
 import type { ModelPrice, ModelPricingEntry, ProviderTelemetrySummary } from "@/types/telemetry";
 
 /** Price entry and effective price for every model id the pricing endpoint lists. */
@@ -38,6 +38,7 @@ export function InstanceModels({
   const { m } = useI18n();
   const t = m.infra.models;
   const runs = useProbeRuns();
+  const latest = useMemo(() => latestByModel(runs, provider.id), [runs, provider.id]);
   const models = useResource(
     provider.enabled ? () => client.providerModels(provider.id) : null,
     `${baseUrl}|${client.demo}|provider-models|${provider.id}|${provider.launch_revision ?? ""}`,
@@ -108,7 +109,7 @@ export function InstanceModels({
           </thead>
           <tbody>
             {shown.map((card) => {
-              const run = latestProbe(runs, provider.id, card.id);
+              const run = latest.get(card.id);
               const price = prices.get(card.id);
               const testing = run?.status === "running";
               return (

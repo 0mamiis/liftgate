@@ -19,7 +19,7 @@ import { Button, Card, EmptyState, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { isBuiltinProvider, providerReadiness, sortProviders } from "@/lib/provider";
+import { isBuiltinProvider, providerLoginCommand, providerReadiness, sortProviders } from "@/lib/provider";
 import type { ProviderDriverKind, ProviderTelemetrySummary, RemovedStateDir } from "@/types/telemetry";
 
 type Flash = { tone: "ok" | "err"; text: string; undoTo?: string };
@@ -53,7 +53,6 @@ export function ProvidersView({
   const mounted = useRef(true);
 
   const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
-  const taken = useMemo(() => new Set(providers.map((p) => p.id)), [providers]);
   const routed = useMemo(
     () => traffic(snapshot?.active_tasks ?? [], snapshot?.recent_tasks ?? []),
     [snapshot?.active_tasks, snapshot?.recent_tasks],
@@ -171,7 +170,7 @@ export function ProvidersView({
             {t.defaultNotReady(
               active.id,
               <code>
-                {providerReadiness(active) === "disabled" ? `lg provider enable ${active.id}` : `lg provider login ${active.id}`}
+                {providerReadiness(active) === "disabled" ? `lg provider enable ${active.id}` : providerLoginCommand(active)}
               </code>,
             )}
           </span>
@@ -233,7 +232,6 @@ export function ProvidersView({
       <NewInstanceDialog driver={newDriver} onClose={() => setNewDriver(null)} onCreated={reveal} />
       <ForkDialog
         source={forking}
-        taken={taken}
         onClose={() => setForking(null)}
         onForked={(source, id) => {
           reveal(id);

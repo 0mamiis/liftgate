@@ -10,6 +10,14 @@ const USAGE_OUTPUT_LIMIT: u64 = 1024 * 1024;
 /// How long `agy usage` may take.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The isolated empty directory provider CLIs run in, as in a turn (the system temporary
+/// directory when it cannot be made).
+#[must_use]
+pub fn session_cwd() -> PathBuf {
+    liftgate_server::platform::prepare_isolated_session_cwd(None)
+        .map_or_else(|_| std::env::temp_dir(), |(_, canonical)| canonical)
+}
+
 /// Makes `home` ready off the async workers: on macOS its own keychain, unlocked.
 pub async fn prepare_agy_home(home: &AgyHome) -> Result<(), CliError> {
     let ready = home.clone();
@@ -27,13 +35,7 @@ pub async fn prepare_agy_home(home: &AgyHome) -> Result<(), CliError> {
 pub fn configure_agy_env(cmd: &mut Command, proxy: Option<&ProxyUrl>, home: Option<&AgyHome>) {
     configure_acp_child_env(cmd, proxy);
     if let Some(home) = home {
-        let env = home.env();
-        for key in env.remove {
-            cmd.env_remove(key);
-        }
-        for (key, value) in env.set {
-            cmd.env(key, value);
-        }
+        home.apply_env(cmd.as_std_mut());
     }
 }
 
@@ -50,11 +52,9 @@ pub async fn agy_usage_answers(
     if let Some(home) = home {
         prepare_agy_home(home).await?;
     }
-    let cwd = liftgate_server::platform::prepare_isolated_session_cwd(None)
-        .map_or_else(|_| std::env::temp_dir(), |(_, canonical)| canonical);
     let mut cmd = Command::new(agy_bin);
     cmd.args(liftgate_provider_quota::AGY_USAGE_ARGS)
-        .current_dir(cwd)
+        .current_dir(session_cwd())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

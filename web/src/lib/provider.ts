@@ -155,8 +155,13 @@ export const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
  * clear a stored key, so only CLI logins get it.
  */
 export function providerLoginCommand(p: Pick<ProviderTelemetrySummary, "driver" | "id" | "auth_source">): string {
-  const cliLogin = (p.driver === "codex_app_server" || p.driver === "grok_acp") && p.auth_source === "cli/none";
-  return `lg provider login ${p.id}${cliLogin ? " --cli" : ""}`;
+  return loginCommand(p.id, p.driver, p.auth_source === "cli/none");
+}
+
+/** `lg provider login <id>`, with `--cli` for a Codex or Grok instance that signs in without a key. */
+export function loginCommand(id: string, driver: ProviderDriverKind, withoutKey: boolean): string {
+  const cliLogin = (driver === "codex_app_server" || driver === "grok_acp") && withoutKey;
+  return `lg provider login ${id}${cliLogin ? " --cli" : ""}`;
 }
 
 /** Whether this kind of instance signs in through its CLI's login, which the gateway can open in a terminal. */

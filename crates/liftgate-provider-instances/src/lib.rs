@@ -5,9 +5,7 @@ use liftgate_types::provider::{
 };
 use std::path::{Path, PathBuf};
 
-pub use liftgate_agy_home::{
-    AgyHome, HomeEnv, HomeError, ISOLATES_SIGN_IN, KEYCHAIN as KEYCHAIN_PATH,
-};
+pub use liftgate_agy_home::{AgyHome, HomeError, ISOLATES_SIGN_IN, KEYCHAIN as KEYCHAIN_PATH};
 
 /// Returns the isolated per-instance state directory under `state_root` for `id`.
 #[must_use]

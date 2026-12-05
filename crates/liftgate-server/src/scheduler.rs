@@ -335,10 +335,9 @@ fn specs<B: AcpBackend>(
     let registry = state.telemetry.provider_registry();
     let profiles = registry.profiles_with_effective_proxy();
     registry.forget_removed_quota(&profiles);
-    let state_root = registry.state_root();
     for (profile, proxy) in profiles {
         let eligible = plan_probe(&registry, ctx, &profile, proxy.as_ref())
-            .is_some_and(|(_, probe)| automatic(&profile, &probe, state_root.as_deref()));
+            .is_some_and(|(_, probe)| automatic(&profile, &probe, ctx));
         if eligible {
             let spec = Spec {
                 group: QUOTA.into(),
@@ -383,9 +382,7 @@ async fn refresh_quota<B: AcpBackend>(state: AppState<B>, id: &str, revision: &s
     let Some((driver, probe)) = plan_probe(&registry, &ctx, &profile, proxy.as_ref()) else {
         return "cancelled".into();
     };
-    if !automatic(&profile, &probe, registry.state_root().as_deref())
-        || launch_revision(&profile, proxy.as_ref()) != revision
-    {
+    if !automatic(&profile, &probe, &ctx) || launch_revision(&profile, proxy.as_ref()) != revision {
         return "cancelled".into();
     }
     let deadline = Instant::now() + ctx.limits.timeout;

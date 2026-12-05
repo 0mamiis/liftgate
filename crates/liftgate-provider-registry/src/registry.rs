@@ -47,6 +47,17 @@ enum SignIn {
     Key(u64),
 }
 
+/// How [`ProviderRegistry::write_profile`] treats an ID in use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    /// Inserts or replaces.
+    Upsert,
+    /// Only a free ID that adopts no retained login directory.
+    Create,
+    /// Only a free ID; the login directory its own sign-in just filled is adopted.
+    CreateSignedIn,
+}
+
 #[derive(Debug, Clone)]
 struct RegistryInner {
     config: ProviderRegistryConfig,
@@ -137,10 +148,13 @@ impl RegistryInner {
 
     /// Whether `profile` may be created: no profile or vault entry has its ID, and it would not
     /// adopt a removed instance's retained login directory.
+    /// Whether a profile or vault entry has `id`.
+    fn id_taken(&self, id: &ProviderId) -> bool {
+        self.config.get(id).is_some() || self.credentials.keys.contains_key(id.as_str())
+    }
+
     fn can_create(&self, profile: &ProviderProfileConfig) -> Result<bool, ProviderRegistryError> {
-        if self.config.get(&profile.id).is_some()
-            || self.credentials.keys.contains_key(profile.id.as_str())
-        {
+        if self.id_taken(&profile.id) {
             return Ok(false);
         }
         match self.resolved_data_dir(profile) {
@@ -153,7 +167,8 @@ impl RegistryInner {
         }
     }
 
-    fn sign_in(&self, p: &ProviderProfileConfig) -> Option<SignIn> {
+    /// The account `p` signs in to, its state resolved to `data_dir`.
+    fn sign_in(&self, p: &ProviderProfileConfig, data_dir: Option<&Path>) -> Option<SignIn> {
         match &p.auth {
             ApiKeySource::Env { var } => {
                 let var = var.trim();
@@ -173,7 +188,7 @@ impl RegistryInner {
                         .next()
                         .map(|dir| SignIn::Login(p.driver, Some(clean_lexical_path(dir))))
                 } else {
-                    Some(SignIn::Login(p.driver, self.resolved_data_dir(p)))
+                    Some(SignIn::Login(p.driver, data_dir.map(Path::to_path_buf)))
                 }
             }
             ApiKeySource::None => None,
@@ -711,7 +726,8 @@ impl ProviderRegistry {
         profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<(), ProviderRegistryError> {
-        self.write_profile(profile, secret, false).map(|_| ())
+        self.write_profile(profile, secret, Write::Upsert)
+            .map(|_| ())
     }
 
     /// Returns false if the ID, vault entry or implicit login directory is already occupied.
@@ -721,17 +737,22 @@ impl ProviderRegistry {
         profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<bool, ProviderRegistryError> {
-        self.write_profile(profile, secret, true)
+        self.write_profile(profile, secret, Write::Create)
     }
 
     fn write_profile(
         &self,
         mut profile: ProviderProfileConfig,
         secret: Option<String>,
-        create: bool,
+        mode: Write,
     ) -> Result<bool, ProviderRegistryError> {
         self.commit(|next| {
-            if create && !next.can_create(&profile)? {
+            let free = match mode {
+                Write::Upsert => true,
+                Write::Create => next.can_create(&profile)?,
+                Write::CreateSignedIn => !next.id_taken(&profile.id),
+            };
+            if !free {
                 return Ok(false);
             }
             if !profile.enabled && profile.id == next.config.active_provider {
@@ -773,22 +794,7 @@ impl ProviderRegistry {
         profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<bool, ProviderRegistryError> {
-        self.commit(|next| {
-            if next.config.get(&profile.id).is_some()
-                || next.credentials.keys.contains_key(profile.id.as_str())
-            {
-                return Ok(false);
-            }
-            let id = profile.id.as_str().to_owned();
-            next.config.upsert(profile);
-            if let Some(secret) = secret
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-            {
-                next.credentials.keys.insert(id, secret);
-            }
-            Ok(true)
-        })
+        self.write_profile(profile, secret, Write::CreateSignedIn)
     }
 
     /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
@@ -1098,11 +1104,18 @@ impl ProviderRegistry {
         let guard = self.read_guard();
         let opt_policy = guard.config.optimization.clone();
         let state_root = guard.state_root();
+        let data_dirs: Vec<_> = guard
+            .config
+            .providers
+            .iter()
+            .map(|p| guard.resolved_data_dir(p))
+            .collect();
         let sign_ins: Vec<_> = guard
             .config
             .providers
             .iter()
-            .map(|p| guard.sign_in(p))
+            .zip(&data_dirs)
+            .map(|(p, dir)| guard.sign_in(p, dir.as_deref()))
             .collect();
         let mut by_sign_in: HashMap<&SignIn, Vec<&str>> = HashMap::new();
         for (p, sign_in) in guard.config.providers.iter().zip(&sign_ins) {
@@ -1114,12 +1127,11 @@ impl ProviderRegistry {
             .config
             .providers
             .iter()
-            .zip(&sign_ins)
-            .map(|(p, sign_in)| {
+            .zip(sign_ins.iter().zip(data_dirs))
+            .map(|(p, (sign_in, data_dir))| {
                 let caps = p.capabilities();
                 let eff_opt = p.optimization.as_ref().unwrap_or(&opt_policy);
                 let auth_configured = guard.auth_configured(p);
-                let data_dir = guard.resolved_data_dir(p);
                 let managed_state = state_root
                     .as_deref()
                     .zip(data_dir.as_deref())

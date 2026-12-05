@@ -62,6 +62,8 @@ test("a run takes its events in order and none after it ends", () => {
   const after = applyProbeEvent(run, { kind: "text", delta: " again" }, 50);
   expect(after).toBe(run);
   expect([run.taskId, run.firstTokenAt, run.text, run.status, run.finishedAt]).toEqual(["resp_1", 20, "Hi", "done", 40]);
+  // Characters are counted as they stream, also those clipping drops later.
+  expect(applyProbeEvent({ ...startRunShape() }, { kind: "text", delta: "héllo 👋" }, 1).chars).toBe(7);
 });
 
 /** A client that streams whatever the test hands it. */
@@ -110,6 +112,7 @@ function startRunShape() {
     taskId: null,
     text: "",
     clipped: false,
+    chars: 0,
     thinkingChars: 0,
     error: null,
   };

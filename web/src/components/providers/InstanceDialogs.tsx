@@ -10,10 +10,45 @@ import { ApiError, errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { PROVIDER_ID_PATTERN, driverLabel } from "@/lib/provider";
 import type { ProviderDriverKind, ProviderTelemetrySummary, RemovedStateDir } from "@/types/telemetry";
-import { forkIdFor, removalPlan } from "./model";
+import { removalPlan } from "./model";
 import { SignInProgress, isFinalLogin, useLoginStatus } from "./SignInProgress";
 
 type Step = { kind: "form" } | { kind: "session"; session: string } | { kind: "host"; command: string };
+
+/**
+ * One request at a time from a dialog: `busy` while it runs, and its `error`. Each opening and
+ * closing (`openKey`) starts a new round; a request from an earlier one reports nothing and hands
+ * its result to `stale` instead. `failed` may take an error on itself.
+ */
+function useDialogRequest(openKey: unknown) {
+  const round = useRef(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    round.current += 1;
+    setBusy(false);
+    setError(null);
+  }, [openKey]);
+  const run = async <T,>(
+    request: () => Promise<T>,
+    done: (value: T) => void,
+    { stale, failed }: { stale?: (value: T) => void; failed?: (e: unknown) => boolean } = {},
+  ): Promise<void> => {
+    const mine = round.current;
+    setBusy(true);
+    setError(null);
+    try {
+      const value = await request();
+      if (round.current === mine) done(value);
+      else stale?.(value);
+    } catch (e) {
+      if (round.current === mine && !failed?.(e)) setError(errorMessage(e));
+    } finally {
+      if (round.current === mine) setBusy(false);
+    }
+  };
+  return { busy, error, setError, run };
+}
 
 /**
  * Signs in a new instance of a CLI driver: the gateway opens `lg provider login` in a terminal,
@@ -36,24 +71,18 @@ export function NewInstanceDialog({
   const [id, setId] = useState("");
   const [suggested, setSuggested] = useState("");
   const touched = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, setError, run } = useDialogRequest(driver);
   const [step, setStep] = useState<Step>({ kind: "form" });
   const status = useLoginStatus(step.kind === "session" ? step.session : null);
-  // Each opening (and closing) starts a new round; a request from an earlier one reports nothing.
-  const round = useRef(0);
   const announced = useRef<string | null>(null);
 
   useEffect(() => {
-    round.current += 1;
     if (!driver) return;
     let cancelled = false;
     touched.current = false;
     announced.current = null;
     setId("");
     setSuggested("");
-    setBusy(false);
-    setError(null);
     setStep({ kind: "form" });
     client
       .providerTemplates()
@@ -85,24 +114,20 @@ export function NewInstanceDialog({
       setError(t.editor.invalidId);
       return;
     }
-    const mine = round.current;
-    setBusy(true);
-    setError(null);
-    try {
-      const started = await client.startLogin({ driver, provider_id: wanted || undefined });
-      if (round.current === mine) setStep({ kind: "session", session: started.session });
-      // Closed meanwhile: nothing would follow this sign-in, so it does not go on.
-      else void client.cancelLogin(started.session).catch(() => {});
-    } catch (e) {
-      if (round.current !== mine) return;
-      if (e instanceof ApiError && e.status === 422) {
-        setStep({ kind: "host", command: `lg provider login ${wanted || suggested || "<id>"} --driver ${driver}` });
-      } else {
-        setError(errorMessage(e));
-      }
-    } finally {
-      if (round.current === mine) setBusy(false);
-    }
+    await run(
+      () => client.startLogin({ driver, provider_id: wanted || undefined }),
+      (started) => setStep({ kind: "session", session: started.session }),
+      {
+        // Closed meanwhile: nothing would follow this sign-in, so it does not go on.
+        stale: (started) => void client.cancelLogin(started.session).catch(() => {}),
+        // Without a terminal on the gateway host, the command to run there.
+        failed: (e) => {
+          if (!(e instanceof ApiError && e.status === 422)) return false;
+          setStep({ kind: "host", command: `lg provider login ${wanted || suggested || "<id>"} --driver ${driver}` });
+          return true;
+        },
+      },
+    );
   };
 
   const running = step.kind === "session" && !(status && isFinalLogin(status.state));
@@ -198,13 +223,10 @@ export function NewInstanceDialog({
 /** Copies an instance under a new ID that signs in to the same account. */
 export function ForkDialog({
   source,
-  taken,
   onClose,
   onForked,
 }: {
   source: ProviderTelemetrySummary | null;
-  /** IDs in use, to suggest a free one. */
-  taken: ReadonlySet<string>;
   onClose: () => void;
   onForked: (source: string, id: string) => void;
 }): React.JSX.Element {
@@ -213,19 +235,12 @@ export function ForkDialog({
   const t = m.providers;
   const [id, setId] = useState("");
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const sourceId = source?.id ?? null;
-  const round = useRef(0);
+  const { busy, error, setError, run } = useDialogRequest(sourceId);
 
   useEffect(() => {
-    round.current += 1;
-    if (sourceId === null) return;
-    setId(forkIdFor(sourceId, taken));
+    setId("");
     setName("");
-    setBusy(false);
-    setError(null);
-    // Suggest once per opening; IDs taken meanwhile are rejected by the gateway.
   }, [sourceId]);
 
   const submit = async (): Promise<void> => {
@@ -235,22 +250,17 @@ export function ForkDialog({
       setError(t.editor.invalidId);
       return;
     }
-    const mine = round.current;
-    setBusy(true);
-    setError(null);
-    try {
-      const fork: { new_id?: string; display_name?: string } = {};
-      if (wanted) fork.new_id = wanted;
-      if (name.trim()) fork.display_name = name.trim();
-      const { provider_id } = await client.forkProvider(sourceId, fork);
-      if (round.current !== mine) return;
-      onForked(sourceId, provider_id);
-      onClose();
-    } catch (e) {
-      if (round.current === mine) setError(errorMessage(e));
-    } finally {
-      if (round.current === mine) setBusy(false);
-    }
+    // Without an ID the gateway picks the first free `<source>-fork`, `<source>-fork-2`, …
+    const fork: { new_id?: string; display_name?: string } = {};
+    if (wanted) fork.new_id = wanted;
+    if (name.trim()) fork.display_name = name.trim();
+    await run(
+      () => client.forkProvider(sourceId, fork),
+      ({ provider_id }) => {
+        onForked(sourceId, provider_id);
+        onClose();
+      },
+    );
   };
 
   return (
@@ -278,6 +288,7 @@ export function ForkDialog({
                 id="lg-fork-id"
                 className="lg-input lg-num w-full"
                 value={id}
+                placeholder={`${source.id}-fork`}
                 autoComplete="off"
                 onChange={(ev) => setId(ev.target.value.toLowerCase())}
               />
@@ -330,32 +341,18 @@ export function DeleteInstanceDialog({
   const { client } = useGateway();
   const { m } = useI18n();
   const t = m.providers.removeDialog;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const id = target?.id ?? null;
-  const round = useRef(0);
-
-  useEffect(() => {
-    round.current += 1;
-    setBusy(false);
-    setError(null);
-  }, [id]);
+  const { busy, error, run } = useDialogRequest(id);
 
   const confirm = async (): Promise<void> => {
     if (!target || busy) return;
-    const mine = round.current;
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await client.removeProvider(target.id, true);
-      if (round.current !== mine) return;
-      onDeleted(target, result.state_dir);
-      onClose();
-    } catch (e) {
-      if (round.current === mine) setError(errorMessage(e));
-    } finally {
-      if (round.current === mine) setBusy(false);
-    }
+    await run(
+      () => client.removeProvider(target.id, true),
+      (result) => {
+        onDeleted(target, result.state_dir);
+        onClose();
+      },
+    );
   };
 
   const plan = target ? removalPlan(target) : null;

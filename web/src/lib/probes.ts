@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { type GatewayClient, errorMessage } from "@/lib/api";
 import type { ProbeEvent, ProbeSpec } from "@/types/telemetry";
 
@@ -18,6 +18,8 @@ export interface ProbeRun {
   /** The answer so far; only its last part when `clipped`. */
   text: string;
   clipped: boolean;
+  /** Characters of the whole answer, also those clipped. */
+  chars: number;
   thinkingChars: number;
   error: string | null;
 }
@@ -73,7 +75,8 @@ export function applyProbeEvent(run: ProbeRun, event: ProbeEvent, at: number): P
       const joined = run.text + event.delta;
       const clipped = run.clipped || joined.length > MAX_TEXT_CHARS;
       const text = joined.length > MAX_TEXT_CHARS ? joined.slice(joined.length - MAX_TEXT_CHARS) : joined;
-      return { ...run, text, clipped, firstTokenAt: run.firstTokenAt ?? at };
+      const chars = run.chars + [...event.delta].length;
+      return { ...run, text, clipped, chars, firstTokenAt: run.firstTokenAt ?? at };
     }
     case "thinking":
       return { ...run, thinkingChars: run.thinkingChars + event.chars, firstTokenAt: run.firstTokenAt ?? at };
@@ -100,6 +103,7 @@ export function startProbe(client: GatewayClient, spec: ProbeSpec): string {
     taskId: null,
     text: "",
     clipped: false,
+    chars: 0,
     thinkingChars: 0,
     error: null,
   };
@@ -163,11 +167,61 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** Every run, newest first: a new list with each streamed piece of text. */
 export function useProbeRuns(): readonly ProbeRun[] {
   return useSyncExternalStore(subscribe, probeRuns, probeRuns);
+}
+
+/** One run, which changes only with its own events. */
+export function useProbeRun(id: string | null): ProbeRun | undefined {
+  const get = (): ProbeRun | undefined => (id === null ? undefined : runs.find((r) => r.id === id));
+  return useSyncExternalStore(subscribe, get, get);
+}
+
+const isRunning = (run: ProbeRun): boolean => run.status === "running";
+
+/** How many probes run, for one instance or for all; it changes only when one starts or ends. */
+export function useRunningProbes(providerId?: string): number {
+  const get = (): number =>
+    runs.filter((r) => isRunning(r) && (providerId === undefined || r.spec.providerId === providerId)).length;
+  return useSyncExternalStore(subscribe, get, get);
+}
+
+const runningKey = (): string =>
+  runs
+    .filter(isRunning)
+    .map((r) => r.spec.providerId)
+    .sort()
+    .join("\n");
+
+/** Probes running per instance; a new map only when one starts or ends. */
+export function useRunningByInstance(): ReadonlyMap<string, number> {
+  const key = useSyncExternalStore(subscribe, runningKey, runningKey);
+  return useMemo(() => {
+    const out = new Map<string, number>();
+    for (const id of key ? key.split("\n") : []) out.set(id, (out.get(id) ?? 0) + 1);
+    return out;
+  }, [key]);
+}
+
+const taskKey = (): string => runs.flatMap((r) => (r.taskId ? [r.taskId] : [])).join(" ");
+
+/** The gateway tasks of probe turns; a new set only when a run learns its task. */
+export function useProbeTaskIds(): ReadonlySet<string> {
+  const key = useSyncExternalStore(subscribe, taskKey, taskKey);
+  return useMemo(() => new Set(key ? key.split(" ") : []), [key]);
 }
 
 /** The newest run for an instance, and for one of its models when `model` is given. */
 export function latestProbe(list: readonly ProbeRun[], providerId: string, model?: string): ProbeRun | undefined {
   return list.find((r) => r.spec.providerId === providerId && (model === undefined || r.spec.model === model));
+}
+
+/** The newest run of each of an instance's models. */
+export function latestByModel(list: readonly ProbeRun[], providerId: string): ReadonlyMap<string, ProbeRun> {
+  const out = new Map<string, ProbeRun>();
+  for (const run of list) {
+    if (run.spec.providerId === providerId && !out.has(run.spec.model)) out.set(run.spec.model, run);
+  }
+  return out;
 }

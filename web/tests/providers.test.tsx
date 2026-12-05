@@ -4,7 +4,6 @@ import { HarnessLogo, ProviderLogo, providerBrand } from "../src/components/Bran
 import { InstanceFlow } from "../src/components/providers/InstanceFlow";
 import {
   accountCount,
-  forkIdFor,
   instancesByGroup,
   laneCount,
   laneGroups,
@@ -106,10 +105,6 @@ test("lanes split API instances by endpoint, open on the default and forks get a
   ]);
   // A CLI this build does not know keeps a tab of its own among the sign-in ones.
   expect(laneGroups([profile("kimi", "kimi_acp")])[0]?.lanes).toContain("kimi_acp");
-  expect(forkIdFor("agy", new Set(["agy"]))).toBe("agy-fork");
-  expect(forkIdFor("agy", new Set(["agy-fork", "agy-fork-2"]))).toBe("agy-fork-3");
-  // Too long for a fork ID: leave it to the gateway.
-  expect(forkIdFor("a".repeat(60), new Set())).toBe("");
   const shared = [
     { id: "agy", shares_sign_in_with: ["agy-fast", "agy-slow"] },
     { id: "agy-2" },

@@ -14,7 +14,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { CacheTrendChart } from "@/components/charts";
-import { useProbeRuns } from "@/lib/probes";
+import { useProbeTaskIds } from "@/lib/probes";
 import { Skyline } from "@/components/Skyline";
 import {
   ModelRoute,
@@ -239,13 +239,11 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
     ? (activeTasks.find((task) => task.task_id === arg) ?? recentTasks.find((task) => task.task_id === arg))
     : undefined;
   const [lastSeen, setLastSeen] = useState<TaskSnapshot | null>(null);
-  useEffect(() => {
-    if (found) setLastSeen(found);
-  }, [found]);
+  // Kept while rendering, so a snapshot is not rendered twice.
+  if (found && found !== lastSeen) setLastSeen(found);
   const selectedTask = arg ? (found ?? (lastSeen?.task_id === arg ? lastSeen : null)) : null;
   const openTask = (task: TaskSnapshot): void => navigate("overview", task.task_id);
-  const probeRuns = useProbeRuns();
-  const probeTasks = useMemo(() => new Set(probeRuns.flatMap((run) => (run.taskId ? [run.taskId] : []))), [probeRuns]);
+  const probeTasks = useProbeTaskIds();
   const thresholdBps = cacheSummary?.low_cache_threshold_bps ?? 5000;
   const stats = useMemo(() => cacheStats(cacheSummary, metrics), [cacheSummary, metrics]);
   const reuse = sessionReuseRatio(pool);

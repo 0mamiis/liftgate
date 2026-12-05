@@ -162,12 +162,11 @@ pub fn apply_targets_toggle(
     enabled: bool,
 ) -> Result<Vec<AutoUpdateTarget>, CliError> {
     let targets = parse_target_selection(&args.targets, args.all)?;
-    let mut settings = state_paths.read_settings()?;
-    for &target in &targets {
-        settings.set_auto_update_enabled(target, enabled);
-    }
-    state_paths.write_settings(&settings)?;
-    sync_daemon_state_toggles(state_paths, &settings);
+    let change = FleetChange {
+        targets: targets.iter().map(|&target| (target, enabled)).collect(),
+        ..FleetChange::default()
+    };
+    apply_fleet_change(state_paths, &change)?;
     Ok(targets)
 }
 
@@ -177,19 +176,21 @@ pub fn apply_interval_change(
     args: &AutoUpdateIntervalArgs,
 ) -> Result<AutoUpdateIntervalMins, CliError> {
     let interval = AutoUpdateIntervalMins::try_new(args.minutes)?;
-    let mut settings = state_paths.read_settings()?;
-    settings.auto_update_interval_mins = interval;
-    state_paths.write_settings(&settings)?;
+    let change = FleetChange {
+        interval_mins: Some(interval),
+        ..FleetChange::default()
+    };
+    apply_fleet_change(state_paths, &change)?;
     Ok(interval)
 }
 
 /// Resets auto-update switches in `settings.json` to defaults (`lg` & `agy` ON; harnesses OFF).
 pub fn reset_to_defaults(state_paths: &StatePaths) -> Result<(), CliError> {
-    let mut settings = state_paths.read_settings()?;
-    settings.reset_auto_update_defaults();
-    state_paths.write_settings(&settings)?;
-    sync_daemon_state_toggles(state_paths, &settings);
-    Ok(())
+    let change = FleetChange {
+        reset: true,
+        ..FleetChange::default()
+    };
+    apply_fleet_change(state_paths, &change)
 }
 
 /// Inspects all 8 managed targets, combining live gateway telemetry, `settings.json`,

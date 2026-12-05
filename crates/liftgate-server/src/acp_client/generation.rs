@@ -41,13 +41,7 @@ impl LiveAcpGeneration {
             .stderr(Stdio::piped());
         configure_acp_child_env(&mut cmd, cfg.agy_proxy.as_ref());
         if let Some(home) = &cfg.home {
-            let env = home.env();
-            for key in env.remove {
-                cmd.env_remove(key);
-            }
-            for (key, value) in env.set {
-                cmd.env(key, value);
-            }
+            home.apply_env(cmd.as_std_mut());
         }
         configure_command_group(&mut cmd);
 

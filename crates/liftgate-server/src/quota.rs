@@ -64,12 +64,12 @@ pub(crate) static WARMUP: std::sync::LazyLock<bool> =
 /// sign-in shows only in a session starting).
 pub(crate) async fn check_cli_sign_in<B: crate::acp_client::AcpBackend>(
     state: &crate::routes::AppState<B>,
-    registry: &ProviderRuntimeRegistry,
     profile: &ProviderProfileConfig,
 ) -> Option<Result<bool, liftgate_provider_quota::QuotaError>> {
     let ctx = QuotaContext::for_gateway(state);
+    let registry = state.telemetry.provider_registry();
     let proxy = registry.effective_proxy_for(profile);
-    let (driver, probe) = probe_for(registry, &ctx, profile, proxy.as_ref())?;
+    let (driver, probe) = probe_for(&registry, &ctx, profile, proxy.as_ref())?;
     liftgate_provider_quota::check_sign_in(driver, &probe).await
 }
 
@@ -78,10 +78,10 @@ pub(crate) async fn check_cli_sign_in<B: crate::acp_client::AcpBackend>(
 pub(crate) fn automatic(
     profile: &ProviderProfileConfig,
     probe: &QuotaProbe,
-    state_root: Option<&Path>,
+    ctx: &QuotaContext,
 ) -> bool {
     profile.enabled
-        && liftgate_provider_instances::uses_installation_launch(profile, state_root)
+        && liftgate_provider_instances::uses_installation_launch(profile, ctx.state_root.as_deref())
         && probe.login == ProbeLogin::Cli
 }
 
@@ -140,7 +140,6 @@ pub async fn read_quota_report(
     // Every read is registered with the cache before anything awaits, so a provider removed
     // meanwhile is forgotten below together with its reads.
     let mut pending = Vec::new();
-    let state_root = registry.state_root();
     for (profile, proxy) in profiles {
         if !profile.enabled || only.as_ref().is_some_and(|id| *id != profile.id) {
             continue;
@@ -154,7 +153,7 @@ pub async fn read_quota_report(
         let background = registry
             .scheduler
             .get()
-            .filter(|_| *WARMUP && automatic(&profile, &probe, state_root.as_deref()))
+            .filter(|_| *WARMUP && automatic(&profile, &probe, &ctx))
             .and_then(|service| service.quota_warming(profile.id.as_str()));
         let cache = registry.quota_cache();
         let read = match mode {
@@ -490,7 +489,7 @@ mod tests {
         for p in [builtin, profile("agy-2", ProviderDriverKind::AgyAcp)] {
             let probe = build_probe(QuotaDriver::Agy(AgyUsage), &p, None, None, &ctx(), no_env);
             assert!(matches!(probe.login, ProbeLogin::Unsupported { .. }));
-            assert!(!automatic(&p, &probe, None));
+            assert!(!automatic(&p, &probe, &ctx()));
         }
     }
 

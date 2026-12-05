@@ -41,12 +41,7 @@ pub(crate) fn prepare(home: &Path) -> Result<(), HomeError> {
     security(
         home,
         "unlock-keychain",
-        &[
-            "unlock-keychain".as_ref(),
-            "-p".as_ref(),
-            "".as_ref(),
-            keychain.as_os_str(),
-        ],
+        &["-p".as_ref(), "".as_ref(), keychain.as_os_str()],
     )
 }
 
@@ -59,12 +54,7 @@ fn set_up(home: &Path, keychain: &Path) -> Result<(), HomeError> {
         let made = security(
             home,
             "create-keychain",
-            &[
-                "create-keychain".as_ref(),
-                "-p".as_ref(),
-                "".as_ref(),
-                keychain.as_os_str(),
-            ],
+            &["-p".as_ref(), "".as_ref(), keychain.as_os_str()],
         );
         // Another process may have created it meanwhile.
         if made.is_err() && !keychain.is_file() {
@@ -72,17 +62,12 @@ fn set_up(home: &Path, keychain: &Path) -> Result<(), HomeError> {
         }
     }
     // No lock timeout, no lock on sleep; a restart still locks it.
-    security(
-        home,
-        "set-keychain-settings",
-        &["set-keychain-settings".as_ref(), keychain.as_os_str()],
-    )?;
+    security(home, "set-keychain-settings", &[keychain.as_os_str()])?;
     for action in ["list-keychains", "default-keychain"] {
         security(
             home,
             action,
             &[
-                action.as_ref(),
                 "-d".as_ref(),
                 "user".as_ref(),
                 "-s".as_ref(),
@@ -96,6 +81,7 @@ fn set_up(home: &Path, keychain: &Path) -> Result<(), HomeError> {
 fn security(home: &Path, action: &'static str, args: &[&OsStr]) -> Result<(), HomeError> {
     let failed = |source| HomeError::Security { action, source };
     let mut child = Command::new(SECURITY)
+        .arg(action)
         .args(args)
         .env("HOME", home)
         .env_remove("CFFIXED_USER_HOME")
@@ -168,12 +154,7 @@ mod tests {
         }
         // Locked, as after a restart, it opens again without a password.
         let keychain = dir.join(KEYCHAIN);
-        security(
-            &dir,
-            "lock-keychain",
-            &["lock-keychain".as_ref(), keychain.as_os_str()],
-        )
-        .unwrap();
+        security(&dir, "lock-keychain", &[keychain.as_os_str()]).unwrap();
         home.prepare().unwrap();
         assert_eq!(user(), before);
         let _ = std::fs::remove_dir_all(&dir);

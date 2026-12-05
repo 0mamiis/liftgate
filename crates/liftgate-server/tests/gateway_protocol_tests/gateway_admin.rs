@@ -394,10 +394,10 @@ async fn native_instance_login_requires_local_origin_auth_and_fixed_arguments()
     let origin = format!("http://{addr}");
     // An agy instance signs in on its own only where a home keeps its sign-in apart; a Codex
     // instance does everywhere.
-    let (driver, id, cli) = if liftgate_provider_instances::ISOLATES_SIGN_IN {
-        ("agy_acp", "agy-2", false)
+    let (driver, id) = if liftgate_provider_instances::ISOLATES_SIGN_IN {
+        ("agy_acp", "agy-2")
     } else {
-        ("codex_app_server", "codex-app-server-2", true)
+        ("codex_app_server", "codex-app-server-2")
     };
     let new = format!(r#"{{"driver":"{driver}"}}"#);
     let created = dashboard_call(addr, "POST", "instances", &origin, "test-key", &new).await?;
@@ -442,7 +442,7 @@ async fn native_instance_login_requires_local_origin_auth_and_fixed_arguments()
         .pop()
         .ok_or("nothing launched")?;
     assert_eq!(launch.provider_id.as_str(), id);
-    assert!(launch.new_driver.is_none() && launch.cli == cli);
+    assert!(launch.new_driver.is_none());
     let session = format!("login/{}", launch.session.as_str());
     assert!(accepted.contains(launch.session.as_str()));
 
@@ -488,7 +488,6 @@ async fn a_dashboard_sign_in_creates_a_new_instance_only_through_its_own_run()
         launch.new_driver,
         Some(liftgate_types::provider::ProviderDriverKind::CodexAppServer)
     );
-    assert!(launch.cli);
     // Nothing exists until the terminal's run signs in; a cancel removes the directory that run
     // made once it started signing in.
     let providers = dashboard_call(addr, "GET", "", &origin, "test-key", "").await?;

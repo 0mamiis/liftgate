@@ -1,4 +1,4 @@
-import { PROVIDER_ID_PATTERN, usesVendorEndpoint } from "@/lib/provider";
+import { usesVendorEndpoint } from "@/lib/provider";
 import type { ProviderDriverKind, ProviderTelemetrySummary, TaskSnapshot } from "@/types/telemetry";
 
 /** Which routing rule chose a turn's provider (`TaskSnapshot.route`). */
@@ -144,11 +144,14 @@ export function laneGroups(providers: readonly LaneSubject[]): { group: LaneGrou
 
 /** Instances grouped like the Providers tabs (sign in, official API key, custom), in tab order. */
 export function instancesByGroup<P extends LaneSubject>(providers: readonly P[]): { group: LaneGroup; instances: P[] }[] {
+  // Each instance's lane is worked out once (an API instance's parses its endpoint).
+  const byLane = new Map<Lane, P[]>();
+  for (const p of providers) {
+    const lane = laneOf(p);
+    byLane.set(lane, [...(byLane.get(lane) ?? []), p]);
+  }
   return laneGroups(providers)
-    .map(({ group, lanes }) => ({
-      group,
-      instances: lanes.flatMap((lane) => providers.filter((p) => laneOf(p) === lane)),
-    }))
+    .map(({ group, lanes }) => ({ group, instances: lanes.flatMap((lane) => byLane.get(lane) ?? []) }))
     .filter((g) => g.instances.length > 0);
 }
 
@@ -198,17 +201,6 @@ export function removalPlan(
     shared,
     cli: CLI_COMMANDS[p.driver] ?? null,
   };
-}
-
-/**
- * `<source>-fork`, then `<source>-fork-2` and so on, skipping IDs in `taken`; empty when the
- * source's ID is too long for one, so the gateway picks.
- */
-export function forkIdFor(source: string, taken: ReadonlySet<string>): string {
-  const base = `${source}-fork`;
-  let id = base;
-  for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
-  return PROVIDER_ID_PATTERN.test(id) ? id : "";
 }
 
 /** How many accounts these instances sign in to; instances that share one count once. */

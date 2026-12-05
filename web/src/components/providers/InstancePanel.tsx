@@ -23,7 +23,7 @@ import { Sheet } from "@/components/ui/dialog";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { formatNumber, formatUsd } from "@/lib/format";
-import { useProbeRuns } from "@/lib/probes";
+import { useRunningProbes } from "@/lib/probes";
 import { harnessMeta } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -180,7 +180,7 @@ export function InstancePanel({
   }
   const [quota, setQuota] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
-  const testing = useProbeRuns().filter((run) => run.spec.providerId === p.id && run.status === "running").length;
+  const testing = useRunningProbes(p.id);
 
   const test = async (): Promise<void> => {
     setProbe("running");

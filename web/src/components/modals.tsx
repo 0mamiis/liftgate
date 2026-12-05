@@ -2,13 +2,13 @@ import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { Play, Square } from "lucide-react";
 import { ProbeRunView } from "@/components/ProbeRunView";
-import { instancesByGroup } from "@/components/providers/model";
+import { InstanceSelect } from "@/components/providers/parts";
 import { Modal } from "@/components/ui/dialog";
 import { Button, Field, Segmented } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { useResource } from "@/hooks/useResource";
 import { useI18n } from "@/lib/i18n";
-import { SIMPLE_PROMPT, startProbe, stopProbe, useProbeRuns } from "@/lib/probes";
+import { SIMPLE_PROMPT, startProbe, stopProbe, useProbeRun } from "@/lib/probes";
 import { sortProviders } from "@/lib/provider";
 import type { TaskProtocol } from "@/types/telemetry";
 
@@ -96,16 +96,15 @@ export function ProbeModal({
   const { client, snapshot, baseUrl } = useGateway();
   const { m } = useI18n();
   const t = m.shell.probeModal;
-  const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
-  const groups = useMemo(() => instancesByGroup(providers), [providers]);
+  // Nothing to sort or group while the dialog is closed.
+  const providers = useMemo(() => (open ? sortProviders(snapshot?.providers ?? []) : []), [open, snapshot?.providers]);
   const [picked, setPicked] = useState<string | null>(null);
   const instance = providers.find((p) => p.id === picked) ?? providers.find((p) => p.active) ?? providers[0];
   const [model, setModel] = useState("");
   const [protocol, setProtocol] = useState<TaskProtocol>("openai_responses");
   const [prompt, setPrompt] = useState(SIMPLE_PROMPT);
   const [runId, setRunId] = useState<string | null>(null);
-  const runs = useProbeRuns();
-  const run = runId === null ? undefined : runs.find((r) => r.id === runId);
+  const run = useProbeRun(runId);
   const models = useResource(
     open && instance?.enabled ? () => client.providerModels(instance.id) : null,
     `${baseUrl}|${client.demo}|probe-models|${instance?.id ?? ""}`,
@@ -129,25 +128,16 @@ export function ProbeModal({
       >
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label={t.instance} htmlFor="probe-instance">
-            <select
+            <InstanceSelect
               id="probe-instance"
-              className="lg-input w-full"
+              providers={providers}
               value={instance?.id ?? ""}
-              onChange={(ev) => {
-                setPicked(ev.target.value);
+              disableOff
+              onChange={(id) => {
+                setPicked(id);
                 setModel("");
               }}
-            >
-              {groups.map(({ group, instances }) => (
-                <optgroup key={group} label={m.providers.flow.groups[group]}>
-                  {instances.map((p) => (
-                    <option key={p.id} value={p.id} disabled={!p.enabled}>
-                      {p.id}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
+            />
           </Field>
           <Field label={t.model} htmlFor="probe-model">
             <input

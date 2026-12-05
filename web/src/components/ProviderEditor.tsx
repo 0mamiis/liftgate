@@ -14,7 +14,7 @@ import {
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { PROVIDER_ID_PATTERN } from "@/lib/provider";
+import { PROVIDER_ID_PATTERN, loginCommand } from "@/lib/provider";
 import type {
   OptimizationPolicy,
   ProviderDriverKind,
@@ -186,7 +186,6 @@ export function ProviderEditor({
   /** Resets a built-in provider to its defaults; `null` for other instances and the default one. */
   reset?: (() => void) | null;
   onClose: () => void;
-  /** `failed`: why the test after signing in failed, which disabled the instance. */
   /** `failed`: why its test failed; `disabled`: whether it was then disabled (never the default). */
   onSaved: (id: string, failed?: string, disabled?: boolean) => void;
 }): React.JSX.Element {
@@ -290,18 +289,25 @@ export function ProviderEditor({
     const badLimit = invalidLimitModel(catalog, limitDefaults, limitDrafts);
     if (badLimit) return { tab: "models", text: t.limitsInvalid(badLimit) };
     return null;
-  }, [draft, t, catalog, limitDefaults, limitDrafts, isNew]);
+  }, [draft, t, catalog, limitDefaults, limitDrafts]);
   // A new instance signs in on its own (sharing an account is what Fork is for). Until its key is
   // entered, saving waits quietly: the field and its hint say why.
   const keyMissing = isNew && draft?.authKind === "stored" && !draft.apiKey.trim();
   const validation = issue?.text ?? (keyMissing ? t.needKey : null);
 
-  // The gateway never disables the default provider; it is only reported.
-  const disable = (id: string): Promise<boolean> =>
-    client.setProviderEnabled(id, false).then(
-      () => true,
-      () => false,
-    );
+  // Tests the saved instance. One that has just signed in is disabled when it fails, except the
+  // default provider, which the gateway never disables (`disabled` then stays false).
+  const test = async (id: string, signedIn: boolean) => {
+    const result = await client.testProvider(id);
+    const disabled =
+      !result.ok &&
+      signedIn &&
+      (await client.setProviderEnabled(id, false).then(
+        () => true,
+        () => false,
+      ));
+    return { result, disabled };
+  };
 
   const save = async (andTest: boolean): Promise<void> => {
     if (!draft || !base || validation) return;
@@ -324,24 +330,16 @@ export function ProviderEditor({
       // disabled when the test fails.
       const signedIn = (isNew && draft.authKind !== "none") || (draft.authKind === "stored" && draft.apiKey.trim() !== "");
       if (signedIn && !andTest) {
-        const result = await client.testProvider(profile.id);
-        if (!result.ok) {
-          const disabled = await disable(profile.id);
-          onSaved(profile.id, `${m.providers.testFail(result.kind)} — ${result.error}`, disabled);
-        } else {
-          onSaved(profile.id);
-        }
+        const { result, disabled } = await test(profile.id, true);
+        onSaved(profile.id, result.ok ? undefined : `${m.providers.testFail(result.kind)} — ${result.error}`, disabled);
         onClose();
         return;
       }
       onSaved(profile.id);
       if (andTest) {
-        const result = await client.testProvider(profile.id);
+        const { result, disabled } = await test(profile.id, signedIn);
         setProbe(result);
-        if (!result.ok && signedIn) {
-          const disabled = await disable(profile.id);
-          setError((disabled ? t.testedDisabled : t.testedEnabled)(profile.id, result.error));
-        }
+        if (!result.ok && signedIn) setError((disabled ? t.testedDisabled : t.testedEnabled)(profile.id, result.error));
         const detail = await client.providerDetail(profile.id).catch(() => null);
         if (detail) {
           const defaults = defaultsOf(detail.default_catalog);
@@ -491,7 +489,7 @@ export function ProviderEditor({
                     <span className="[overflow-wrap:anywhere]">
                       {t.isolatedSignInHint(
                         <code>
-                          {`lg provider login ${draft.id.trim() || "<id>"}${draft.driver === "codex_app_server" ? " --cli" : ""}`}
+                          {loginCommand(draft.id.trim() || "<id>", draft.driver, true)}
                         </code>,
                       )}
                     </span>

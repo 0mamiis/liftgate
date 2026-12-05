@@ -773,11 +773,7 @@ impl TelemetryHub {
     /// Whether a turn routed to `provider_id` still runs.
     #[must_use]
     pub fn provider_busy(&self, provider_id: &str) -> bool {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard
+        self.lock_inner()
             .active_tasks
             .values()
             .any(|task| task.provider_id == provider_id)

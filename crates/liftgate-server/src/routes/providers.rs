@@ -122,77 +122,55 @@ pub(super) async fn handle_test_provider<B: AcpBackend>(
         return invalid_provider_id_response();
     };
     let registry = state.telemetry.provider_registry();
-    let probe_res = if let Some(profile) = registry.profile(&id)
-        && profile.driver == ProviderDriverKind::AgyAcp
-    {
-        match state.resolve_agy_backend(&profile).await {
+    let agy = registry
+        .profile(&id)
+        .filter(|profile| profile.driver == ProviderDriverKind::AgyAcp);
+    let probed = match agy {
+        Some(profile) => match state.resolve_agy_backend(&profile).await {
             Ok(agy_backend) => registry.probe_provider(&id, agy_backend.as_ref()).await,
             Err(err) => {
                 tracing::warn!(provider = %id, error = ?err, "failed to start agy instance for probe");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "ok": false,
-                        "provider_id": id.as_str(),
-                        "kind": "spawn_failed",
-                        "error": liftgate_types::error::format_error_chain(&err),
-                    })),
-                )
-                    .into_response();
+                let error = liftgate_types::error::format_error_chain(&err);
+                return probe_failure(&id, "spawn_failed", error);
             }
-        }
-    } else {
-        registry.probe_provider(&id, state.backend.as_ref()).await
-    };
-    // A local CLI must also be signed in: its own status command says so.
-    let probe_res = match probe_res {
-        Ok(report) => match registry.profile(&id) {
-            Some(profile) => {
-                match crate::quota::check_cli_sign_in(&state, &registry, &profile).await {
-                    Some(Ok(false)) => {
-                        return probe_failure(
-                            &id,
-                            "signed_out",
-                            format!("`{id}` is not signed in: run `lg provider login {id} --cli`"),
-                        );
-                    }
-                    Some(Err(err)) => {
-                        use liftgate_types::quota::QuotaFailureKind;
-                        let failure = err.to_failure();
-                        let kind = match failure.kind {
-                            QuotaFailureKind::NotInstalled => "binary_not_found",
-                            QuotaFailureKind::SignedOut => "signed_out",
-                            QuotaFailureKind::Timeout => "timeout",
-                            QuotaFailureKind::Unsupported
-                            | QuotaFailureKind::Upstream
-                            | QuotaFailureKind::Malformed
-                            | QuotaFailureKind::Unknown => "sign_in_check_failed",
-                        };
-                        return probe_failure(&id, kind, failure.message);
-                    }
-                    Some(Ok(true)) | None => Ok(report),
-                }
-            }
-            None => Ok(report),
         },
-        Err(err) => Err(err),
+        None => registry.probe_provider(&id, state.backend.as_ref()).await,
     };
-    match probe_res {
-        Ok(report) => Json(report).into_response(),
+    let report = match probed {
+        Ok(report) => report,
         Err(err) => {
             tracing::warn!(provider = %id, error = ?err, "provider connectivity probe failed");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "ok": false,
-                    "provider_id": id.as_str(),
-                    "kind": err.kind(),
-                    "error": liftgate_types::error::format_error_chain(&err),
-                })),
-            )
-                .into_response()
+            let error = liftgate_types::error::format_error_chain(&err);
+            return probe_failure(&id, err.kind(), error);
+        }
+    };
+    // A local CLI must also be signed in: its own status command says so.
+    if let Some(profile) = registry.profile(&id)
+        && let Some(check) = crate::quota::check_cli_sign_in(&state, &profile).await
+    {
+        match check {
+            Ok(true) => {}
+            Ok(false) => {
+                let error = format!("`{id}` is not signed in: run `lg provider login {id} --cli`");
+                return probe_failure(&id, "signed_out", error);
+            }
+            Err(err) => {
+                use liftgate_types::quota::QuotaFailureKind;
+                let failure = err.to_failure();
+                let kind = match failure.kind {
+                    QuotaFailureKind::NotInstalled => "binary_not_found",
+                    QuotaFailureKind::SignedOut => "signed_out",
+                    QuotaFailureKind::Timeout => "timeout",
+                    QuotaFailureKind::Unsupported
+                    | QuotaFailureKind::Upstream
+                    | QuotaFailureKind::Malformed
+                    | QuotaFailureKind::Unknown => "sign_in_check_failed",
+                };
+                return probe_failure(&id, kind, failure.message);
+            }
         }
     }
+    Json(report).into_response()
 }
 
 pub(super) async fn handle_reload_providers<B: AcpBackend>(
@@ -531,11 +509,13 @@ async fn settle_state_dir(
         if let Some(stopping) = stopping {
             stopped = tokio::time::timeout_at(deadline, stopping).await.is_ok();
         }
-        // A Codex or Grok child lives as long as its turn: wait for those, then drop the
-        // sessions they parked again, with their process groups.
+        // A Codex or Grok child lives as long as its turn: wait for those (a turn that ends
+        // notifies the hub), then drop the sessions they parked again, with their groups.
+        let mut changes = telemetry.subscribe();
         while stopped && telemetry.provider_busy(profile.id.as_str()) {
-            stopped = tokio::time::Instant::now() < deadline;
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            stopped = tokio::time::timeout_at(deadline, changes.recv())
+                .await
+                .is_ok();
         }
         registry.evict_stateful_provider(profile.id.as_str());
     }

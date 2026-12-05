@@ -147,13 +147,7 @@ async fn spawn(
         cmd.env(key, value);
     }
     if let Some(home) = &probe.home {
-        let env = home.env();
-        for key in env.remove {
-            cmd.env_remove(key);
-        }
-        for (key, value) in env.set {
-            cmd.env(key, value);
-        }
+        home.apply_env(cmd.as_std_mut());
     }
     // Own process group (a Job Object on Windows), `kill_on_drop`, no git prompts or pagers.
     configure_command_group(&mut cmd);

@@ -358,7 +358,7 @@ pub async fn run_agy_passthrough(
     let effective_proxy = resolve_effective_agy_proxy(env_proxy.as_deref(), &settings)?;
     let agy_bin = resolve_effective_agy_bin(explicit_agy_bin, &settings)
         .ok_or(CliError::AgyBinaryNotFound)?;
-    spawn_interactive_agy(&agy_bin, argv, effective_proxy.as_ref(), None).await
+    spawn_interactive_agy(&agy_bin, argv, effective_proxy.as_ref()).await
 }
 
 /// Runs `agy` in this terminal, in `home` when given (made ready first) or else in the user's
@@ -367,9 +367,8 @@ pub async fn spawn_interactive_agy(
     agy_bin: &Path,
     argv: &[OsString],
     proxy: Option<&ProxyUrl>,
-    home: Option<&liftgate_provider_instances::AgyHome>,
 ) -> Result<i32, CliError> {
-    Ok(run_interactive_agy(agy_bin, argv, proxy, home, || false)
+    Ok(run_interactive_agy(agy_bin, argv, proxy, None, None)
         .await?
         .unwrap_or(1))
 }
@@ -401,7 +400,7 @@ pub async fn run_interactive_agy(
     argv: &[OsString],
     proxy: Option<&ProxyUrl>,
     home: Option<&liftgate_provider_instances::AgyHome>,
-    stop: impl Fn() -> bool,
+    stop: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Option<i32>, CliError> {
     if let Some(home) = home {
         prepare_agy_home(home).await?;
@@ -426,12 +425,14 @@ pub async fn run_interactive_agy(
     let mut sig_tasks = JoinSet::new();
     sig_tasks.spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
 
-    let status = wait_or_stop(&mut child, stop)
-        .await
-        .map_err(|source| CliError::HarnessSpawn {
-            tool: "agy",
-            path: agy_bin.to_path_buf(),
-            source,
-        })?;
+    let status = match stop {
+        Some(stop) => wait_or_stop(&mut child, stop).await,
+        None => child.wait().await.map(Some),
+    };
+    let status = status.map_err(|source| CliError::HarnessSpawn {
+        tool: "agy",
+        path: agy_bin.to_path_buf(),
+        source,
+    })?;
     Ok(status.map(|status| status.code().unwrap_or(1)))
 }

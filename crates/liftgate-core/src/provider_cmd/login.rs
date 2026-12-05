@@ -4,18 +4,14 @@
 //! run records each step under `<state root>/logins/` for the page to follow.
 
 use std::path::Path;
-use std::process::Stdio;
 
 use liftgate_provider_instances::AgySignIn;
+use liftgate_provider_quota::{
+    CodexRateLimits, GrokUsage, ProbeLogin, QuotaDriver, QuotaLimits, QuotaProbe,
+};
 use liftgate_server::provider_runtime::login::{self, LoginSessionId, LoginState, LoginStatus};
-use tokio::io::AsyncReadExt as _;
 
 use super::*;
-
-/// Cap on what a sign-in status command may print.
-const STATUS_OUTPUT_LIMIT: u64 = 64 * 1024;
-/// How long a sign-in status command may take.
-const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The dashboard session a run reports to, as the gateway opened it; reporting is best effort
 /// and never fails the run.
@@ -354,7 +350,7 @@ impl LoginRun<'_> {
                     &argv,
                     proxy.as_ref(),
                     home.as_ref(),
-                    || self.session.cancelled(),
+                    Some(&|| self.session.cancelled()),
                 )
                 .await?;
                 let Some(code) = code else {
@@ -363,57 +359,40 @@ impl LoginRun<'_> {
                 if code != 0 {
                     return Err(failed(code));
                 }
-                // Still signed out: the new sign-in stayed in its home.
-                if home.is_some() && shared().await? {
+                // An empty home still signed out (the new sign-in stayed in its own home), and the
+                // instance's home signed in: both asked at once.
+                let signed_in =
+                    crate::agy_manager::agy_usage_answers(&agy_bin, proxy.as_ref(), home.as_ref());
+                let (leaked, signed_in) = if home.is_some() {
+                    let (leaked, signed_in) = tokio::join!(shared(), signed_in);
+                    (leaked?, signed_in)
+                } else {
+                    (false, signed_in.await)
+                };
+                if leaked {
                     return Err(CliError::AgySignInLeaked { id });
                 }
-                crate::agy_manager::agy_usage_answers(&agy_bin, proxy.as_ref(), home.as_ref()).await
+                signed_in
             }
-            ProviderDriverKind::CodexAppServer => {
-                let codex = crate::harness::resolve_codex_command(profile.command.as_deref())?;
-                let command = |args: &[&str]| {
-                    cli_command(
-                        &codex.program,
-                        &codex.prefix_args,
-                        args,
-                        profile,
-                        dir,
-                        proxy.as_ref(),
-                    )
+            ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp => {
+                let codex = profile.driver == ProviderDriverKind::CodexAppServer;
+                let (tool, program, lead) = if codex {
+                    let codex = crate::harness::resolve_codex_command(profile.command.as_deref())?;
+                    ("codex", codex.program, codex.prefix_args)
+                } else {
+                    let grok = profile.command.clone();
+                    ("grok", grok.unwrap_or_else(|| "grok".into()), Vec::new())
                 };
+                let env = CliEnv::of(profile, dir, proxy.as_ref());
                 let spawn_failed = |source| CliError::HarnessSpawn {
-                    tool: "codex",
-                    path: codex.program.clone(),
-                    source,
-                };
-                let mut child = command(&["login"]).spawn().map_err(spawn_failed)?;
-                let stopped = || self.session.cancelled();
-                let status = crate::agy_manager::wait_or_stop(&mut child, stopped)
-                    .await
-                    .map_err(spawn_failed)?;
-                let Some(status) = status else {
-                    return Err(CliError::LoginCancelled { id });
-                };
-                if !status.success() {
-                    return Err(failed(status.code().unwrap_or(1)));
-                }
-                Ok(capture(command(&["login", "status"]), STATUS_TIMEOUT)
-                    .await
-                    .is_some_and(|(ok, _)| ok))
-            }
-            ProviderDriverKind::GrokAcp => {
-                let program = profile
-                    .command
-                    .clone()
-                    .unwrap_or_else(|| std::path::PathBuf::from("grok"));
-                let command =
-                    |args: &[&str]| cli_command(&program, &[], args, profile, dir, proxy.as_ref());
-                let spawn_failed = |source| CliError::HarnessSpawn {
-                    tool: "grok",
+                    tool,
                     path: program.clone(),
                     source,
                 };
-                let mut child = command(&["login"]).spawn().map_err(spawn_failed)?;
+                let mut login = tokio::process::Command::new(&program);
+                login.args(&lead).arg("login").kill_on_drop(true);
+                env.apply(&mut login);
+                let mut child = login.spawn().map_err(spawn_failed)?;
                 let stopped = || self.session.cancelled();
                 let status = crate::agy_manager::wait_or_stop(&mut child, stopped)
                     .await
@@ -424,15 +403,29 @@ impl LoginRun<'_> {
                 if !status.success() {
                     return Err(failed(status.code().unwrap_or(1)));
                 }
-                let whoami = capture(
-                    command(&liftgate_provider_quota::GROK_WHOAMI_ARGS),
-                    STATUS_TIMEOUT,
-                )
-                .await;
-                Ok(whoami.is_some_and(|(ok, out)| {
-                    ok && liftgate_provider_quota::parse_grok_whoami(&String::from_utf8_lossy(&out))
-                        .unwrap_or(false)
-                }))
+                // Confirmed as the gateway's **Test** confirms it: `codex login status` (after
+                // what leads the turn's `app-server`) or `grok whoami`.
+                let (driver, turn) = if codex {
+                    (QuotaDriver::Codex(CodexRateLimits), Some("app-server"))
+                } else {
+                    (QuotaDriver::Grok(GrokUsage), None)
+                };
+                let probe = QuotaProbe {
+                    args: lead
+                        .iter()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .chain(turn.map(str::to_owned))
+                        .collect(),
+                    program,
+                    cwd: crate::agy_manager::session_cwd(),
+                    env: env.set,
+                    env_remove: env.remove,
+                    home: None,
+                    login: ProbeLogin::Cli,
+                    limits: QuotaLimits::default(),
+                };
+                let checked = liftgate_provider_quota::check_sign_in(driver, &probe).await;
+                Ok(matches!(checked, Some(Ok(true))))
             }
             ProviderDriverKind::OpenAiResponses
             | ProviderDriverKind::AnthropicMessages
@@ -487,75 +480,44 @@ impl LoginRun<'_> {
     }
 }
 
-/// `program` with the instance's state directory and proxy, in this terminal.
-fn cli_command(
-    program: &Path,
-    prefix: &[std::path::PathBuf],
-    args: &[&str],
-    profile: &ProviderProfileConfig,
-    dir: Option<&Path>,
-    proxy: Option<&ProxyUrl>,
-) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(prefix)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    if let Some(dir) = dir {
-        for var in liftgate_provider_instances::state_dir_vars(profile.driver) {
-            cmd.env(var, dir);
-        }
-    }
-    for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
-        if let Some(proxy) = proxy {
-            cmd.env(key, proxy.as_str());
-        } else if profile.force_direct_proxy {
-            cmd.env_remove(key);
-        }
-    }
-    cmd
+/// The environment a CLI runs with for an instance: its state directory and its proxy.
+struct CliEnv {
+    set: Vec<(String, String)>,
+    remove: Vec<String>,
 }
 
-/// Runs a status command quietly: whether it succeeded and what it printed (bounded). One deadline covers its output and its exit, so one that hangs,
-/// holding its output open or not, is killed (on drop) instead of holding up the sign-in.
-async fn capture(mut cmd: tokio::process::Command, limit: Duration) -> Option<(bool, Vec<u8>)> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take();
-    let finished = tokio::time::timeout(limit, async move {
-        let mut out = Vec::new();
-        if let Some(stdout) = stdout {
-            stdout
-                .take(STATUS_OUTPUT_LIMIT)
-                .read_to_end(&mut out)
-                .await
-                .ok()?;
+impl CliEnv {
+    fn of(profile: &ProviderProfileConfig, dir: Option<&Path>, proxy: Option<&ProxyUrl>) -> Self {
+        let mut set = Vec::new();
+        let mut remove = Vec::new();
+        if let Some(dir) = dir {
+            for var in liftgate_provider_instances::state_dir_vars(profile.driver) {
+                set.push(((*var).to_owned(), dir.display().to_string()));
+            }
         }
-        let status = child.wait().await.ok()?;
-        Some((status.success(), out))
-    });
-    finished.await.ok().flatten()
+        for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
+            if let Some(proxy) = proxy {
+                set.push((key.to_owned(), proxy.as_str().to_owned()));
+            } else if profile.force_direct_proxy {
+                remove.push(key.to_owned());
+            }
+        }
+        Self { set, remove }
+    }
+
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        for key in &self.remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &self.set {
+            cmd.env(key, value);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_status_command_that_hangs_is_given_up_on() {
-        // It answers, then keeps its output open: the read alone would never end.
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", "echo signed-in; exec sleep 30"]);
-        let started = std::time::Instant::now();
-        assert_eq!(capture(cmd, Duration::from_millis(300)).await, None);
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
 
     fn args(id: &str, driver: Option<&str>) -> ProviderLoginArgs {
         ProviderLoginArgs {

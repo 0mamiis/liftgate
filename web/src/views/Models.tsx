@@ -4,11 +4,11 @@ import { ArrowRight, Settings2, Sparkles } from "lucide-react";
 import { ProviderLogo } from "@/components/Brand";
 import { InstanceModels } from "@/components/InstanceModels";
 import { instancesByGroup } from "@/components/providers/model";
-import { READINESS_TONE, titleOf } from "@/components/providers/parts";
+import { InstanceSelect, READINESS_TONE, titleOf } from "@/components/providers/parts";
 import { Button, Card, Dot, EmptyState, Pill } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { useI18n } from "@/lib/i18n";
-import { useProbeRuns } from "@/lib/probes";
+import { useRunningByInstance } from "@/lib/probes";
 import { driverLabel, providerReadiness, sortProviders } from "@/lib/provider";
 import type { ProviderTelemetrySummary } from "@/types/telemetry";
 import type { ViewProps } from "@/views/types";
@@ -31,22 +31,13 @@ function InstanceMenu({
   return (
     <nav aria-label={m.infra.models.menuLabel} className="lg-card min-w-0 p-2">
       {/* Phones pick from one list; wider screens keep the menu open beside the models. */}
-      <select
+      <InstanceSelect
         className="lg-input w-full lg:hidden"
-        aria-label={m.infra.models.menuLabel}
+        ariaLabel={m.infra.models.menuLabel}
+        providers={providers}
         value={selectedId}
-        onChange={(ev) => onSelect(ev.target.value)}
-      >
-        {groups.map(({ group, instances }) => (
-          <optgroup key={group} label={m.providers.flow.groups[group]}>
-            {instances.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id}
-              </option>
-            ))}
-          </optgroup>
-        ))}
-      </select>
+        onChange={onSelect}
+      />
       <div className="hidden flex-col gap-3 lg:flex">
         {groups.map(({ group, instances }) => (
           <div key={group} className="flex flex-col gap-0.5">
@@ -89,12 +80,7 @@ export function ModelsView({ arg, navigate }: ViewProps): React.JSX.Element {
   const { m } = useI18n();
   const t = m.infra.models;
   const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
-  const runs = useProbeRuns();
-  const running = useMemo(() => {
-    const out = new Map<string, number>();
-    for (const run of runs) if (run.status === "running") out.set(run.spec.providerId, (out.get(run.spec.providerId) ?? 0) + 1);
-    return out;
-  }, [runs]);
+  const running = useRunningByInstance();
   const selected = providers.find((p) => p.id === arg) ?? providers.find((p) => p.active) ?? providers[0];
 
   if (!snapshot || !selected) {

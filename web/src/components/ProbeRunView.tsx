@@ -50,7 +50,7 @@ export function ProbeRunView({
           <span className="inline-flex items-center gap-1">
             {t.elapsed} <Latency ms={elapsed} kind="elapsed" pending={running} />
           </span>
-          {run.text && <span className="lg-num">{t.chars(formatNumber([...run.text].length))}</span>}
+          {run.chars > 0 && <span className="lg-num">{t.chars(formatNumber(run.chars))}</span>}
         </span>
         <span className="flex flex-wrap items-center gap-1.5">
           {running ? (
