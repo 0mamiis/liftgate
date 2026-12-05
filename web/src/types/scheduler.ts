@@ -8,7 +8,10 @@ export type Edit =
   | ({ type: "wheel" } & Geometry)
   | { type: "task" | "group"; id: string; policy: Policy }
   | { type: "reset"; id: string };
-export type Details = { reason: string | null; targets: [string, string][] };
+/** One target's result within a run; `reason` says why it failed. */
+export type Target = { target: string; outcome: string; reason?: string };
+/** Why a run failed or was deferred, and its per-target results. */
+export type Details = { reason: string | null; targets: Target[] };
 export type Address = [level: number, bucket: number];
 export interface SchedulerReport {
   demo?: boolean;
@@ -38,6 +41,8 @@ export interface SchedulerReport {
         delay_secs?: number;
         running: number | null;
         last: string | null;
+        /** When `last` arrived, in scheduler milliseconds. */
+        last_at?: number | null;
         completed: number;
         details?: Details | null;
       }

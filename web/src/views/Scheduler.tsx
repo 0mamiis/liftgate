@@ -1,187 +1,224 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Settings2 } from "lucide-react";
-import { SchedulerDial } from "@/components/scheduler/Dial";
-import { EventList } from "@/components/scheduler/EventList";
-import { JobList } from "@/components/scheduler/JobList";
-import { SettingsDialog } from "@/components/scheduler/SettingsDialog";
-import { button, type Draft, type JobRow } from "@/components/scheduler/shared";
-import { markReplaced } from "@/components/wheel/status";
+import type * as React from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CircleAlert, Settings2 } from "lucide-react";
+import { Activity } from "@/components/scheduler/Activity";
+import { JobList, useJobLabel } from "@/components/scheduler/JobList";
+import { groupColor, isProblem, type JobRow, outcomeTone, reasonsOf, type SchedulerEvent } from "@/components/scheduler/model";
+import { type Replay, WheelBars } from "@/components/scheduler/WheelBars";
+import { WheelSettings } from "@/components/scheduler/WheelSettings";
+import { Button, Card, Loading, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
 import type { Edit, SchedulerReport } from "@/types/scheduler";
 
-const Wheel3D = lazy(() => import("@/components/wheel/Wheel3D").then((m) => ({ default: m.Wheel3D })));
-
-/** A report, when it arrived (`performance.now()`), and the wall clock at gateway time 0. */
+/** A report, when it arrived (`performance.now()`), and the wall clock at scheduler time 0. */
 type Sample = { report: SchedulerReport; received: number; base: number };
 
-export function SchedulerView() {
+const POLL_MS = 2500;
+/** Between polls the clock runs on locally, but never further than this past the last report. */
+const MAX_EXTRAPOLATION_MS = 3500;
+
+export function SchedulerView(): React.JSX.Element {
   const { client } = useGateway();
   const { m, locale } = useI18n();
   const t = m.scheduler;
-  const formatter = useMemo(() => new Intl.DateTimeFormat(locale, { timeStyle: "medium", hour12: false }), [locale]);
+  const labelOf = useJobLabel();
   const [sample, setSample] = useState<Sample | null>(null);
   const [error, setError] = useState("");
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState("");
-  const base = sample?.base ?? 0;
-  const timeOf = useCallback(
-    (ms: number) => (Math.abs(base + ms) <= 8.64e15 ? formatter.format(base + ms) : "—"),
-    [formatter, base],
-  );
-  const [three, setThree] = useState(false);
-  const [focus, setFocus] = useState("");
   const [clock, setClock] = useState(0);
+  const [focus, setFocus] = useState("");
+  const [replay, setReplay] = useState<Replay | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Bumped by every save, so a poll that started earlier cannot overwrite its answer. */
   const serial = useRef(0);
-  const dialog = useRef<HTMLDialogElement>(null);
-  function publish(report: SchedulerReport) {
+
+  const publish = useCallback((report: SchedulerReport) => {
     const received = performance.now();
-    setSample({
-      report: {
-        ...report,
-        wheel: { ...report.wheel, events: markReplaced(report.wheel.events) },
-      },
-      received,
-      base: Date.now() - report.now,
-    });
+    setSample({ report, received, base: Date.now() - report.now });
     setClock(received);
     setError("");
-  }
+  }, []);
+
   useEffect(() => {
     setSample(null);
-    setDraft(null);
-    setSaving(false);
     setFocus("");
     let pending = false;
-    async function poll() {
+    const poll = async () => {
       if (document.hidden || pending) return;
       pending = true;
       const version = serial.current;
       try {
-        const r = await client.scheduler();
-        if (version === serial.current) publish(r);
+        const report = await client.scheduler();
+        if (version === serial.current) publish(report);
       } catch (e) {
         if (version === serial.current) setError(errorMessage(e));
       } finally {
         pending = false;
       }
-    }
+    };
     void poll();
-    const timer = window.setInterval(poll, 2500);
-    const animation = window.setInterval(() => {
+    const timer = window.setInterval(poll, POLL_MS);
+    const frame = window.setInterval(() => {
       if (!document.hidden) setClock(performance.now());
     }, 250);
     document.addEventListener("visibilitychange", poll);
     return () => {
       serial.current++;
-      clearInterval(timer);
-      clearInterval(animation);
+      window.clearInterval(timer);
+      window.clearInterval(frame);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [client]);
-  function open(d: Draft) {
-    setSaveError("");
-    setDraft(d);
-    dialog.current?.showModal();
+  }, [client, publish]);
+
+  const save = useCallback(
+    async (edit: Edit) => {
+      const version = ++serial.current;
+      const report = await client.scheduler(edit);
+      if (version === serial.current) publish(report);
+    },
+    [client, publish],
+  );
+
+  const formatter = useMemo(
+    () => new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
+    [locale],
+  );
+  const base = sample?.base ?? 0;
+  const timeOf = useCallback(
+    (ms: number) => (Number.isFinite(base + ms) && Math.abs(base + ms) <= 8.64e15 ? formatter.format(base + ms) : "—"),
+    [formatter, base],
+  );
+
+  if (!sample) {
+    return <Card>{error ? <Note tone="err" icon={<CircleAlert />}>{error}</Note> : <Loading label={t.connecting} />}</Card>;
   }
-  async function save(edit: Edit) {
-    setSaving(true);
-    const version = ++serial.current;
-    try {
-      const r = await client.scheduler(edit);
-      if (version !== serial.current) return;
-      publish(r);
-      dialog.current?.close();
-    } catch (e) {
-      if (version === serial.current) setSaveError(errorMessage(e));
-    } finally {
-      if (version === serial.current) {
-        serial.current++;
-        setSaving(false);
-      }
-    }
-  }
-  if (!sample) return <div className="lg-page">{error || t.connecting}</div>;
+
   const { report } = sample;
-  const { wheel, now, invalid, warmup, demo } = report;
+  const { wheel, invalid, warmup, demo } = report;
   const { tick_ms, slots, concurrency } = wheel.config;
-  // Advance between polls, but never more than 3.5 s past the last report or while disconnected.
-  const time = now + (error ? 0 : Math.min(Math.max(clock - sample.received, 0), 3500));
+  const readOnly = invalid || demo === true;
+  const time = report.now + (error ? 0 : Math.min(Math.max(clock - sample.received, 0), MAX_EXTRAPOLATION_MS));
   const tick = Math.max(wheel.cursor, time / tick_ms);
-  const rows: JobRow[] = Object.entries(wheel.jobs).sort((a, b) => (a[1].due ?? Infinity) - (b[1].due ?? Infinity));
+  const rows: JobRow[] = Object.entries(wheel.jobs).sort(
+    ([a, x], [b, y]) => (x.due ?? Infinity) - (y.due ?? Infinity) || a.localeCompare(b),
+  );
+  const focused = wheel.jobs[focus];
+  const focusWhy = focused && isProblem(focused.last) ? reasonsOf(focused.details) : [];
+  const groups = [...new Set(rows.map(([, j]) => j.group))];
+  const failing = rows.some(([, j]) => outcomeTone(j.last) === "err");
+
+  const select = (event: SchedulerEvent) => {
+    if (event.id && wheel.jobs[event.id]) setFocus(event.id);
+    if (event.from || event.to) setReplay({ key: event.seq, id: event.id, from: event.from, to: event.to });
+  };
+
   return (
-    <main className="lg-page space-y-4">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold">{m.shell.views.scheduler}</h1>
-          <p className="text-sm text-fg-3">{t.subtitle}</p>
-        </div>
-        <button
-          disabled={invalid || demo}
-          className={button}
-          onClick={() => open({ type: "wheel", tick_ms, slots, concurrency })}
-        >
-          <Settings2 size={16} />
-          {t.wheelSettings}
-        </button>
-      </header>
+    <>
       {error && (
-        <p role="alert">
-          {t.disconnected} · {error}
-        </p>
+        <Note tone="warn" icon={<CircleAlert />}>
+          {t.disconnected} {error}
+        </Note>
       )}
-      {demo && <p className="text-sm text-fg-3">{t.demo}</p>}
-      {invalid && <p role="alert">{t.invalid}</p>}
-      {!warmup && <p>LIFTGATE_QUOTA_WARMUP=0</p>}
-      <div
-        role="group"
-        aria-label={t.viewMode}
-        className="inline-flex w-fit gap-1 rounded-xl border border-line bg-surface p-1"
-      >
-        {[false, true].map((mode) => (
-          <button
-            key={String(mode)}
-            aria-pressed={mode === three}
-            onClick={() => setThree(mode)}
-            className={"rounded-lg px-4 py-1.5 text-sm " + (mode === three ? "bg-line font-semibold" : "text-fg-3")}
+      {invalid && (
+        <Note tone="err" icon={<CircleAlert />}>
+          {t.invalid}
+        </Note>
+      )}
+      {!warmup && <Note>{t.warmupOff}</Note>}
+
+      <Card
+        title={t.wheel.title}
+        sub={t.wheel.sub(wheel.levels ?? 0, slots, t.span(tick_ms), concurrency)}
+        actions={
+          <Button
+            icon
+            size="sm"
+            variant="ghost"
+            aria-label={t.wheel.settings}
+            title={readOnly ? t.readOnly : t.wheel.settings}
+            disabled={readOnly}
+            onClick={() => setSettingsOpen(true)}
           >
-            {mode ? t.layered3d : t.simpleDial}
-          </button>
-        ))}
-      </div>
-      {three &&
-        (wheel.levels === undefined ? (
-          <p>{t.needsLevels}</p>
+            <Settings2 />
+          </Button>
+        }
+      >
+        {wheel.levels === undefined ? (
+          <p className="lg-hint m-0">{t.wheel.upgrade}</p>
         ) : (
-          <Suspense fallback={<p>{t.loadingView}</p>}>
-            <Wheel3D key={wheel.geometry_seq ?? 0} wheel={wheel} focus={focus} setFocus={setFocus} timeOf={timeOf} />
-          </Suspense>
-        ))}
-      <div className={three ? "grid gap-4" : "grid gap-4 lg:grid-cols-[minmax(280px,1fr)_minmax(0,2fr)]"}>
-        {!three && <SchedulerDial config={wheel.config} rows={rows} focus={focus} time={time} tick={tick} />}
+          <WheelBars
+            wheel={wheel}
+            tick={tick}
+            focus={focus}
+            onFocus={setFocus}
+            replay={replay}
+            labelOf={labelOf}
+          />
+        )}
+        <div className="mt-2 flex min-h-5 flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-fg-3">
+          {focused ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg-2">
+                <span className="size-2 rounded-full" style={{ background: groupColor(focused.group) }} />
+                {labelOf(focus)}
+              </span>
+              {focused.bucket && focused.due !== null && (
+                <span className="lg-num">
+                  {t.wheel.focus(`L${focused.bucket[0]} #${focused.bucket[1]}`, t.jobs.in(t.span(focused.due - time)))}
+                </span>
+              )}
+              {focused.last && isProblem(focused.last) && (
+                <span className={cn("min-w-0", outcomeTone(focused.last) === "err" ? "text-err" : "text-warn")}>
+                  {t.term(focused.last)}
+                  {focusWhy[0] && ` · ${t.reason(focusWhy[0])}`}
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              {groups.map((group) => (
+                <span key={group} className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full" style={{ background: groupColor(group) }} />
+                  {t.term(group)}
+                </span>
+              ))}
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2.5 rounded-[2px] border border-accent-solid bg-accent-soft" />
+                {t.wheel.cursor}
+              </span>
+              {failing && (
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-err-solid" />
+                  {t.wheel.failing}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      </Card>
+
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
         <JobList
           report={report}
           rows={rows}
+          time={time}
           focus={focus}
           setFocus={setFocus}
-          three={three}
-          time={time}
           timeOf={timeOf}
-          onEdit={open}
+          readOnly={readOnly}
+          onSave={save}
         />
+        <Activity wheel={wheel} focus={focus} onSelect={select} labelOf={labelOf} timeOf={timeOf} />
       </div>
-      <EventList events={wheel.events} focus={focus} setFocus={setFocus} timeOf={timeOf} />
-      <SettingsDialog
-        dialogRef={dialog}
-        draft={draft}
-        setDraft={setDraft}
-        saving={saving}
-        error={saveError}
-        overrides={wheel.config.overrides}
-        onSave={(edit) => void save(edit)}
+
+      <WheelSettings
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        geometry={{ tick_ms, slots, concurrency }}
+        onSave={save}
       />
-    </main>
+    </>
   );
 }

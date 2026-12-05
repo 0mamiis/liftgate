@@ -1,4 +1,11 @@
-# Liftgate docs
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../packaging/icons/app_icon_dark.svg">
+    <img src="../packaging/icons/app_icon.svg" width="64" alt="Liftgate icon">
+  </picture>
+</p>
+
+<h1 align="center">Liftgate docs</h1>
 
 Each page covers one topic: what it does, its limits and the rules a change
 must keep. Start with the [usage guide](usage.md); contributor rules are in

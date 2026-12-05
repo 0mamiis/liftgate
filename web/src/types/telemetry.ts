@@ -247,6 +247,8 @@ export interface AcpUsage {
 export interface TaskSnapshot {
   task_id: string;
   provider_id?: string;
+  /** Which routing rule chose `provider_id`; absent before routing and on older gateways. */
+  route?: "path" | "header" | "session_pin" | "default" | "unknown";
   optimization_mode?: OptimizationMode | null;
   protocol: TaskProtocol;
   stream: boolean;

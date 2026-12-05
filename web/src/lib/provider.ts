@@ -81,6 +81,11 @@ export function sortProviderIds(ids: readonly string[]): string[] {
   });
 }
 
+/** Built-in profiles can be reset to their defaults but never removed. */
+export function isBuiltinProvider(p: Pick<ProviderTelemetrySummary, "id" | "is_builtin" | "builtin">): boolean {
+  return p.is_builtin ?? p.builtin ?? BUILTIN_IDS.has(p.id);
+}
+
 export function sortProviders(providers: readonly ProviderTelemetrySummary[]): ProviderTelemetrySummary[] {
   return [...providers].sort((a, b) => {
     const da = CANONICAL_DRIVER_ORDER.indexOf(a.driver);
@@ -90,8 +95,8 @@ export function sortProviders(providers: readonly ProviderTelemetrySummary[]): P
     if (da === -1 && db !== -1) return 1;
     if (da === -1 && db === -1 && a.driver !== b.driver) return a.driver.localeCompare(b.driver);
 
-    const aBuiltin = a.is_builtin ?? a.builtin ?? BUILTIN_IDS.has(a.id);
-    const bBuiltin = b.is_builtin ?? b.builtin ?? BUILTIN_IDS.has(b.id);
+    const aBuiltin = isBuiltinProvider(a);
+    const bBuiltin = isBuiltinProvider(b);
     if (aBuiltin !== bBuiltin) return aBuiltin ? -1 : 1;
     if (a.active !== b.active) return a.active ? -1 : 1;
     return a.id.localeCompare(b.id);
@@ -99,7 +104,9 @@ export function sortProviders(providers: readonly ProviderTelemetrySummary[]): P
 }
 
 /** Readiness reported by the gateway, derived for gateways that predate the `status` field. */
-export function providerReadiness(p: ProviderTelemetrySummary): ProviderReadiness {
+export function providerReadiness(
+  p: Pick<ProviderTelemetrySummary, "status" | "enabled" | "auth_configured">,
+): ProviderReadiness {
   if (p.status) return p.status;
   if (!p.enabled) return "disabled";
   return p.auth_configured ? "ready" : "missing_credentials";
@@ -107,13 +114,6 @@ export function providerReadiness(p: ProviderTelemetrySummary): ProviderReadines
 
 export function isStatefulProvider(p: ProviderTelemetrySummary): boolean {
   return p.family === "stateful_session";
-}
-
-/** An explicit link must never expose another instance's login or mutation controls. */
-export function selectedProvider<T extends Pick<ProviderTelemetrySummary, "id" | "active">>(
-  providers: readonly T[], id: string | null,
-): T | undefined {
-  return id === null ? providers.find(p => p.active) ?? providers[0] : providers.find(p => p.id === id);
 }
 
 /** Codex --cli opts out of API-key auth and can clear a stored key. Only suggest it for CLI logins. */

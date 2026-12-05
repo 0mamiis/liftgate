@@ -1,4 +1,14 @@
-import type { Address, SchedulerReport } from "@/types/scheduler";
+import type { Address, Details, SchedulerReport } from "@/types/scheduler";
+
+const because = (reason: string): Details => ({ reason, targets: [] });
+
+/** The result of one demo run: a busy deferral, a signed-out CLI, an occasional crash, or success. */
+function outcome(id: string, cycle: number): { kind: string; details?: Details } {
+  if (id === "auto-update") return { kind: "deferred_busy", details: because("1 active HTTP turn(s) in flight") };
+  if (id === "quota/grok") return { kind: "signed_out", details: because("the provider CLI is not signed in") };
+  if (id === "quota/codex-app-server" && cycle % 3 === 2) return { kind: "failed", details: because("`codex` exited with status 1") };
+  return { kind: "ok" };
+}
 
 // Read-only simulated history. No real account or gateway operations.
 export function demoScheduler(start: number): SchedulerReport {
@@ -44,30 +54,26 @@ export function demoScheduler(start: number): SchedulerReport {
     const at = round * interval;
     const due = at + interval;
     const running = now - at < 3000;
-    const details =
-      id === "auto-update"
-        ? { reason: "1 active HTTP turn(s) in flight", targets: [] }
-        : undefined;
-    const result = details
-      ? "deferred_busy"
-      : id === "quota/grok"
-        ? "signed_out"
-        : "ok";
+    const deferred = id === "auto-update";
+    // The newest cycle with a result; a running cycle has none yet.
+    const finished = running ? round - 1 : round;
+    const latest = finished >= 0 ? outcome(id, finished) : null;
     const attempts = round + (running ? 0 : 1);
-    if (details)
+    if (deferred)
       report.updates = { attempts, deferred: attempts, updated_targets: 0 };
     jobs[id] = {
       group,
-      retry: !!details,
-      delay_secs: details ? 60 : policy.period_secs,
-      details,
+      retry: deferred,
+      delay_secs: deferred ? 60 : policy.period_secs,
+      details: latest?.details,
       policy,
       due,
       jitter,
       running: running ? 1 : null,
       queued: false,
-      completed: details ? 0 : attempts,
-      last: running && !round ? null : result,
+      completed: deferred ? 0 : attempts,
+      last: latest?.kind ?? null,
+      last_at: finished >= 0 ? finished * interval + 3000 : null,
     };
     // Reconstruct the small demonstration timeline with stable event IDs.
     // Live mode consumes addresses from the Rust wheel directly.
@@ -87,13 +93,14 @@ export function demoScheduler(start: number): SchedulerReport {
     for (let cycle = Math.max(0, round - 20); cycle <= round; cycle++) {
       const start = cycle * interval,
         end = start + interval;
+      const result = outcome(id, cycle);
       const push = (kind: string, at: number, from?: Address, to?: Address) => {
         if (at > now) return;
         events.push({
           seq: 0,
           id,
           kind,
-          details: kind === result ? details : undefined,
+          details: kind === result.kind ? result.details : undefined,
           jitter,
           due: end,
           at,
@@ -103,9 +110,9 @@ export function demoScheduler(start: number): SchedulerReport {
       };
       if (cycle) push("queued", start, address(start - 1, start));
       let bin = address(start, end);
-      push(details ? "retry" : "scheduled", start, undefined, bin);
+      push(deferred ? "retry" : "scheduled", start, undefined, bin);
       push("running", start);
-      push(result, start + 3000);
+      push(result.kind, start + 3000);
       while (bin[0] > 1) {
         const stride = 1000 * 64 ** (bin[0] - 1);
         const step = Math.floor(end / stride) * stride;

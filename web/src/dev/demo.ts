@@ -1338,6 +1338,19 @@ function buildUsageHistory(): DemoUsageEvent[] {
   return events;
 }
 
+/** Demo routing: each harness reaches its instance the way a real setup might. */
+const DEMO_ROUTES: Readonly<Record<string, Pick<TaskSnapshot, "provider_id" | "route">>> = {
+  codex: { provider_id: "codex-app-server", route: "path" },
+  "claude-code": { provider_id: "agy", route: "session_pin" },
+  opencode: { provider_id: "agy", route: "default" },
+  omp: { provider_id: "grok-acp", route: "header" },
+};
+
+function demoRouted(task: TaskSnapshot): TaskSnapshot {
+  if (task.provider_id === "unresolved") return task;
+  return { ...task, ...(DEMO_ROUTES[task.harness_profile ?? ""] ?? { route: "default" }) };
+}
+
 const HOUR = 3_600_000;
 
 /** Plan quota as the three stateful providers report it (shapes from real CLI answers). */
@@ -2112,8 +2125,8 @@ export function createDemoClient(): GatewayClient {
       tool_call_telemetry: { ...toolSummary },
       context_capture: { ...contextSummary },
       usage: usageReport().summary,
-      active_tasks: active,
-      recent_tasks: done.slice(0, 100).map((task) => ({ ...task, cost_usd: taskCost(task) })),
+      active_tasks: active.map(demoRouted),
+      recent_tasks: done.slice(0, 100).map((task) => demoRouted({ ...task, cost_usd: taskCost(task) })),
       available_models: MODELS,
     };
   };

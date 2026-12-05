@@ -1,32 +1,29 @@
-import * as React from "react";
+import type * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CircleAlert, CircleCheck, Plus } from "lucide-react";
 import { type EditorTarget, ProviderEditor, type RemovalAction } from "@/components/ProviderEditor";
-import { ProviderInspector } from "@/components/ProviderInspector";
-import { ProviderFlow } from "@/components/ProviderFlow";
+import { AddProviderSheet } from "@/components/providers/AddProviderSheet";
+import { clientsByProvider, liveRequests, traffic } from "@/components/providers/model";
+import { ProviderRows } from "@/components/providers/ProviderRows";
+import { ProviderSheet } from "@/components/providers/ProviderSheet";
 import { Button, Card, EmptyState, Note } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { providerReadiness, selectedProvider, sortProviders } from "@/lib/provider";
-
-const BUILTIN_IDS: ReadonlySet<string> = new Set([
-  "agy",
-  "openai",
-  "anthropic",
-  "gemini",
-  "codex-app-server",
-  "grok-acp",
-]);
+import { isBuiltinProvider, providerReadiness, sortProviders } from "@/lib/provider";
+import type { ProviderDriverKind } from "@/types/telemetry";
 
 type Flash = { tone: "ok" | "err"; text: string; undoTo?: string };
 
 export function ProvidersView({
   selectedId,
-  select,
+  open,
+  close,
 }: {
+  /** Instance named in the URL (`#/providers/<id>`); its sheet is open. */
   selectedId: string | null;
-  select: (id: string) => void;
+  open: (id: string) => void;
+  close: () => void;
 }): React.JSX.Element {
   const { client, snapshot, refresh } = useGateway();
   const { m } = useI18n();
@@ -34,25 +31,18 @@ export function ProvidersView({
   const [flash, setFlash] = useState<Flash | null>(null);
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState<EditorTarget | null>(null);
+  const [adding, setAdding] = useState(false);
   const flashTimer = useRef<number | null>(null);
 
   const providers = useMemo(() => sortProviders(snapshot?.providers ?? []), [snapshot?.providers]);
+  const routed = useMemo(
+    () => traffic(snapshot?.active_tasks ?? [], snapshot?.recent_tasks ?? []),
+    [snapshot?.active_tasks, snapshot?.recent_tasks],
+  );
+  const live = useMemo(() => liveRequests(routed), [routed]);
+  const clients = useMemo(() => clientsByProvider(routed), [routed]);
   const active = providers.find((p) => p.active) ?? null;
-  const selected = selectedProvider(providers, selectedId);
-  const addInstance = async () => {
-    if (busy || !selected) return;
-    setBusy(true);
-    try {
-      const result = await client.addDriverInstance(selected.driver);
-      await refresh();
-      select(result.provider_id);
-      showFlash({ tone: "ok", text: t.saved(result.provider_id) });
-    } catch (e) {
-      showFlash({ tone: "err", text: t.failed(errorMessage(e)) });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const selected = selectedId ? providers.find((p) => p.id === selectedId) : undefined;
 
   useEffect(
     () => () => {
@@ -67,32 +57,29 @@ export function ProvidersView({
     flashTimer.current = window.setTimeout(() => setFlash(null), next.undoTo ? 9000 : 5000);
   };
 
-  const makeDefault = (id: string, undoTo?: string): void => {
-    if (busy) return;
-    setBusy(true);
-    client
-      .setActiveProvider(id)
-      .then(() => {
-        refresh();
-        showFlash({ tone: "ok", text: t.switched(id), undoTo });
-      })
-      .catch((err: unknown) => showFlash({ tone: "err", text: t.failed(errorMessage(err)) }))
-      .finally(() => setBusy(false));
-  };
-
-  const mutate = (action: () => Promise<unknown>, success: string): void => {
+  /** Runs one change at a time, then refreshes and reports it. */
+  const run = (action: () => Promise<string>, undoTo?: string): void => {
     if (busy) return;
     setBusy(true);
     action()
-      .then(() => {
+      .then((text) => {
         refresh();
-        showFlash({ tone: "ok", text: success });
+        showFlash({ tone: "ok", text, undoTo });
       })
       .catch((err: unknown) => showFlash({ tone: "err", text: t.failed(errorMessage(err)) }))
       .finally(() => setBusy(false));
   };
 
-  const usageByProvider = new Map((snapshot?.usage?.by_provider ?? []).map((u) => [u.provider_id, u]));
+  const makeDefault = (id: string, undoTo?: string) =>
+    run(() => client.setActiveProvider(id).then(() => t.switched(id)), undoTo);
+  const addInstance = (driver: ProviderDriverKind) =>
+    run(async () => {
+      const { provider_id } = await client.addDriverInstance(driver);
+      await refresh();
+      setAdding(false);
+      open(provider_id);
+      return t.saved(provider_id);
+    });
 
   if (!snapshot || providers.length === 0) {
     return (
@@ -102,23 +89,18 @@ export function ProvidersView({
     );
   }
 
-  if (!selected) {
-    const fallback = active ?? providers[0];
-    return <Card>
-      <EmptyState title={t.instanceUnavailable(selectedId ?? "")} hint={t.selectExisting} />
-      {fallback && <Button onClick={() => select(fallback.id)}>{t.viewInstance(fallback.id)}</Button>}
-    </Card>;
-  }
-
+  const usage = new Map((snapshot.usage?.by_provider ?? []).map((u) => [u.provider_id, u]));
   const editing = editor?.kind === "edit" ? providers.find((p) => p.id === editor.id) : undefined;
-  const editRemoval: RemovalAction | null =
+  const removal: RemovalAction | null =
     editing && !editing.active
       ? {
-          kind: BUILTIN_IDS.has(editing.id) ? "reset" : "remove",
+          kind: isBuiltinProvider(editing) ? "reset" : "remove",
           onConfirm: () => {
-            const id = editing.id;
+            const { id } = editing;
+            const builtin = isBuiltinProvider(editing);
             setEditor(null);
-            mutate(() => client.removeProvider(id), BUILTIN_IDS.has(id) ? t.resetDone(id) : t.removed(id));
+            if (!builtin) close();
+            run(() => client.removeProvider(id).then(() => (builtin ? t.resetDone(id) : t.removed(id))));
           },
         }
       : null;
@@ -130,68 +112,76 @@ export function ProvidersView({
           <span className="inline-flex flex-wrap items-center gap-2">
             {flash.text}
             {flash.undoTo && (
-              <Button size="sm" variant="ghost" disabled={busy} onClick={() => makeDefault(flash.undoTo ?? "agy")}>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => flash.undoTo && makeDefault(flash.undoTo)}>
                 {t.undo}
               </Button>
             )}
           </span>
         </Note>
       )}
-
       {active && providerReadiness(active) !== "ready" && (
         <Note tone="warn" icon={<CircleAlert />}>
           <span className="[overflow-wrap:anywhere]">
             {t.defaultNotReady(
               active.id,
               <code>
-                {providerReadiness(active) === "disabled"
-                  ? `lg provider enable ${active.id}`
-                  : `lg provider login ${active.id}`}
+                {providerReadiness(active) === "disabled" ? `lg provider enable ${active.id}` : `lg provider login ${active.id}`}
               </code>,
             )}
           </span>
         </Note>
       )}
+      {selectedId && !selected && (
+        <Note tone="warn" icon={<CircleAlert />}>
+          {t.instanceUnavailable(selectedId)} · {t.selectExisting}
+        </Note>
+      )}
 
-      <div>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-0.5">
-          <div className="min-w-0">
-            <h2 className="m-0 text-[13px] font-semibold text-fg">{t.map}</h2>
-            <p className="lg-hint m-0">{t.mapHint}</p>
-          </div>
-          <Button variant="primary" disabled={busy} onClick={() => setEditor({ kind: "new" })}>
-            <Plus />
-            {t.addProvider}
-          </Button>
-        </div>
-        <ProviderFlow
-          providers={providers}
-          tasks={snapshot.active_tasks}
-          selected={selected}
-          onSelect={select}
-          onAdd={() => void addInstance()}
-          busy={busy}
-        />
-        <div className="mt-4">
-          <ProviderInspector
-            key={selected.id + (selected.launch_revision ?? "")}
-            p={selected}
-            origin={client.origin}
-            busy={busy}
-            usage={usageByProvider.get(selected.id)}
-            onMakeDefault={() => makeDefault(selected.id, active?.id)}
-            onEdit={() => setEditor({ kind: "edit", id: selected.id })}
-            onToggle={(enabled) => mutate(() => client.setProviderEnabled(selected.id, enabled), t.saved(selected.id))}
-          />
-        </div>
+      <div className="flex flex-col gap-2.5">
+        <p className="lg-hint m-0 px-1">{t.page.hint}</p>
+        <ProviderRows providers={providers} live={live} clients={clients} openId={selected?.id ?? null} onOpen={open} />
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setAdding(true)}
+          className="inline-flex w-fit items-center gap-1.5 px-1 py-1 text-[13px] text-fg-3 transition-colors hover:text-fg disabled:opacity-50"
+        >
+          <Plus className="size-4" aria-hidden="true" />
+          {t.page.add}
+        </button>
       </div>
 
+      <ProviderSheet
+        p={selected}
+        onClose={close}
+        origin={client.origin}
+        busy={busy}
+        usage={selected && usage.get(selected.id)}
+        clients={(selected && clients.get(selected.id)) ?? []}
+        onMakeDefault={() => selected && makeDefault(selected.id, active?.id)}
+        onEdit={() => selected && setEditor({ kind: "edit", id: selected.id })}
+        onToggle={(enabled) =>
+          selected && run(() => client.setProviderEnabled(selected.id, enabled).then(() => t.saved(selected.id)))
+        }
+        onAddAnother={() => selected && addInstance(selected.driver)}
+      />
+      <AddProviderSheet
+        open={adding}
+        onOpenChange={setAdding}
+        providers={providers}
+        busy={busy}
+        onQuickAdd={addInstance}
+        onForm={(driver) => {
+          setAdding(false);
+          setEditor({ kind: "new", initialDriver: driver });
+        }}
+      />
       <ProviderEditor
         target={editor}
-        removal={editRemoval}
+        removal={removal}
         onClose={() => setEditor(null)}
         onSaved={(id) => {
-          select(id);
+          open(id);
           refresh();
           showFlash({ tone: "ok", text: t.saved(id) });
         }}
