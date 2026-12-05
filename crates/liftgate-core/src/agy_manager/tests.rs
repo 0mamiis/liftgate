@@ -267,6 +267,7 @@ async fn proxy_injection_rollback_and_idle_auto_update_hot_swap_end_to_end() {
         limits,
         agy_proxy: None,
         auto_update_enabled: true,
+        home: None,
     })
     .await
     .unwrap();
@@ -287,6 +288,7 @@ async fn proxy_injection_rollback_and_idle_auto_update_hot_swap_end_to_end() {
             limits,
             agy_proxy: Some(forced_proxy),
             auto_update_enabled: true,
+            home: None,
         })
         .await
         .unwrap(),
@@ -314,6 +316,7 @@ async fn proxy_injection_rollback_and_idle_auto_update_hot_swap_end_to_end() {
             limits,
             agy_proxy: None,
             auto_update_enabled: true,
+            home: None,
         })
         .await
         .unwrap(),
@@ -518,7 +521,28 @@ fn bare_agy_login_target_honors_builtin_agy_profile_and_cli_proxy_precedence() {
     agy_profile.command = Some(fake_bin.clone());
     agy_profile.command_args = vec!["--custom-flag".to_owned()];
     agy_profile.proxy = Some(ProxyUrl::try_new("http://127.0.0.1:9123").unwrap());
-    reg.upsert_provider(agy_profile, None).unwrap();
+    reg.upsert_provider(agy_profile.clone(), None).unwrap();
+
+    // With a directory of its own, the built-in instance keeps its own sign-in there where a
+    // home isolates one, and signs in through `lg provider login` instead.
+    if liftgate_provider_instances::ISOLATES_SIGN_IN {
+        let own = resolve_agy_login_target(
+            &state_paths,
+            None,
+            &crate::cli::AgyLoginArgs {
+                install: false,
+                proxy: None,
+                no_restart: false,
+                provider: None,
+            },
+        );
+        assert!(
+            matches!(own, Err(CliError::AgySignsInOnItsOwn { ref id }) if id == "agy"),
+            "{own:?}"
+        );
+        agy_profile.data_dir = None;
+        reg.upsert_provider(agy_profile, None).unwrap();
+    }
 
     let profile_target = resolve_agy_login_target(
         &state_paths,
@@ -532,19 +556,24 @@ fn bare_agy_login_target_honors_builtin_agy_profile_and_cli_proxy_precedence() {
     )
     .unwrap();
     assert_eq!(profile_target.provider_id, "agy");
-    assert_eq!(
-        profile_target.data_dir.as_deref(),
-        Some(custom_data_dir.as_path())
-    );
-    assert!(custom_data_dir.exists());
-    assert_eq!(
-        profile_target.extra_args,
-        vec![
-            "--gemini-dir".to_owned(),
-            custom_data_dir.to_string_lossy().into_owned(),
-            "--custom-flag".to_owned(),
-        ]
-    );
+    if liftgate_provider_instances::ISOLATES_SIGN_IN {
+        assert!(profile_target.data_dir.is_none());
+        assert_eq!(profile_target.extra_args, vec!["--custom-flag".to_owned()]);
+    } else {
+        assert_eq!(
+            profile_target.data_dir.as_deref(),
+            Some(custom_data_dir.as_path())
+        );
+        assert!(custom_data_dir.exists());
+        assert_eq!(
+            profile_target.extra_args,
+            vec![
+                "--gemini-dir".to_owned(),
+                custom_data_dir.to_string_lossy().into_owned(),
+                "--custom-flag".to_owned(),
+            ]
+        );
+    }
     assert_eq!(
         profile_target.proxy.as_ref().map(ProxyUrl::as_str),
         Some("http://127.0.0.1:9123")

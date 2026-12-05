@@ -246,7 +246,7 @@ pub async fn inspect_auto_update_status_cached(
     let targets = build_target_telemetry_rows(
         settings.auto_update_switches(),
         &ledger,
-        probed,
+        Some(probed),
         AutoUpdateCliOverrides::default(),
     );
 
@@ -317,7 +317,7 @@ pub async fn run_manual_single_target(
     res
 }
 
-use liftgate_server::scheduler::{Completion, Details, Target, UpdateJob};
+use liftgate_server::scheduler::{Completion, Details, FleetChange, Target, UpdateJob};
 use std::pin::Pin;
 
 /// The fleet updater as the gateway scheduler's `auto-update` job.
@@ -369,6 +369,29 @@ impl UpdateJob for ScheduledFleet {
             }
         })
     }
+
+    fn configure(&self, change: &FleetChange) -> Result<(), String> {
+        let paths = &self.backend.state_paths;
+        apply_fleet_change(paths, change).map_err(|err| err.display_chain())
+    }
+}
+
+/// Saves a dashboard change to the fleet switches and interval in `settings.json`, as
+/// `lg auto-update enable|disable|interval|reset` do.
+fn apply_fleet_change(state_paths: &StatePaths, change: &FleetChange) -> Result<(), CliError> {
+    let mut settings = state_paths.read_settings()?;
+    if change.reset {
+        settings.reset_auto_update_defaults();
+    }
+    for (&target, &enabled) in &change.targets {
+        settings.set_auto_update_enabled(target, enabled);
+    }
+    if let Some(interval) = change.interval_mins {
+        settings.auto_update_interval_mins = interval;
+    }
+    state_paths.write_settings(&settings)?;
+    sync_daemon_state_toggles(state_paths, &settings);
+    Ok(())
 }
 
 pub(crate) fn scheduled_fleet(

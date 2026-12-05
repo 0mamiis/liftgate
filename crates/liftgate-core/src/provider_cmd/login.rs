@@ -1,0 +1,729 @@
+//! `lg provider login`: signs an instance in, through its CLI's own login or with a key, then
+//! tests it and keeps it enabled only when the test passes. A new instance (`--driver`) is
+//! created only once its sign-in has completed. Started from the dashboard (`--session`), the
+//! run records each step under `<state root>/logins/` for the page to follow.
+
+use std::path::Path;
+use std::process::Stdio;
+
+use liftgate_provider_instances::AgySignIn;
+use liftgate_server::provider_runtime::login::{self, LoginSessionId, LoginState, LoginStatus};
+use tokio::io::AsyncReadExt as _;
+
+use super::*;
+
+/// Cap on what a sign-in status command may print.
+const STATUS_OUTPUT_LIMIT: u64 = 64 * 1024;
+/// How long a sign-in status command may take.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The dashboard session a run reports to, as the gateway opened it; reporting is best effort
+/// and never fails the run.
+struct Session {
+    root: std::path::PathBuf,
+    opened: Option<(LoginSessionId, LoginStatus)>,
+}
+
+impl Session {
+    fn open(state_paths: &StatePaths, raw: Option<&str>) -> Self {
+        let root = state_paths.root().to_path_buf();
+        let opened = raw
+            .and_then(LoginSessionId::parse)
+            .and_then(|id| login::load(&root, &id).map(|status| (id, status)));
+        Self { root, opened }
+    }
+
+    /// Records `state`, unless the dashboard has cancelled the session meanwhile.
+    fn record(&self, state: LoginState, message: Option<String>) {
+        let Some((id, base)) = &self.opened else {
+            return;
+        };
+        if !self.cancelled() {
+            let _ = login::save(&self.root, id, &base.clone().at(state, message));
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.opened
+            .as_ref()
+            .and_then(|(id, _)| login::load(&self.root, id))
+            .is_some_and(|s| s.state == LoginState::Cancelled)
+    }
+}
+
+pub(super) async fn login_provider(
+    state_paths: &StatePaths,
+    link: &GatewayLink,
+    args: ProviderLoginArgs,
+    secret: SecretInput,
+) -> Result<ProviderLoginReport, CliError> {
+    let session = Session::open(state_paths, args.session.as_deref());
+    let outcome = sign_in(state_paths, link, &args, secret, &session).await;
+    if let Err(err) = &outcome {
+        let state = if matches!(err, CliError::LoginCancelled { .. }) {
+            LoginState::Cancelled
+        } else {
+            LoginState::Failed
+        };
+        session.record(state, Some(err.to_string()));
+    }
+    outcome
+}
+
+async fn sign_in(
+    state_paths: &StatePaths,
+    link: &GatewayLink,
+    args: &ProviderLoginArgs,
+    secret: SecretInput,
+    session: &Session,
+) -> Result<ProviderLoginReport, CliError> {
+    link.require_local()?;
+    let id = parse_provider_id(&args.id)?;
+    let reg = load_local_registry(state_paths)?;
+    let wanted = args
+        .driver
+        .as_deref()
+        .map(|raw| {
+            ProviderDriverKind::from_slug(raw.trim()).ok_or_else(|| {
+                CliError::UnknownProviderDriver {
+                    raw: raw.to_owned(),
+                }
+            })
+        })
+        .transpose()?;
+    let existing = reg.profile(&id);
+    let new_instance = existing.is_none();
+    let profile = match (existing, wanted) {
+        (Some(profile), Some(driver)) if profile.driver != driver => {
+            return Err(CliError::ProviderExists { id: id.to_string() });
+        }
+        (Some(profile), _) => profile,
+        (None, Some(driver)) => liftgate_provider_instances::new_instance(id.clone(), driver),
+        (None, None) => return Err(unknown_provider(&id)),
+    };
+    LoginRun {
+        state_paths,
+        link,
+        reg: &reg,
+        args,
+        session,
+        new_instance,
+    }
+    .run(profile, secret)
+    .await
+}
+
+struct LoginRun<'a> {
+    state_paths: &'a StatePaths,
+    link: &'a GatewayLink,
+    reg: &'a liftgate_server::provider_runtime::ProviderRuntimeRegistry,
+    args: &'a ProviderLoginArgs,
+    session: &'a Session,
+    new_instance: bool,
+}
+
+impl LoginRun<'_> {
+    async fn run(
+        &self,
+        mut profile: ProviderProfileConfig,
+        secret: SecretInput,
+    ) -> Result<ProviderLoginReport, CliError> {
+        let id = profile.id.clone();
+        if self.new_instance && !self.reg.can_create(&profile).map_err(registry_error)? {
+            return Err(CliError::ProviderExists { id: id.to_string() });
+        }
+        let cli_login = self.uses_cli_login(&profile)?;
+        self.session.record(LoginState::SigningIn, None);
+        let dir = self.reg.resolved_data_dir(&profile);
+        let mut secret_to_store = None;
+        let auth_source = if cli_login {
+            if let Some(dir) = &dir {
+                liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
+                    CliError::StateIo {
+                        path: dir.clone(),
+                        source,
+                    }
+                })?;
+            }
+            match self.cli_sign_in(&profile, dir.as_deref()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.discard(&profile, dir.as_deref());
+                    return Err(CliError::ProviderNotSignedIn { id: id.to_string() });
+                }
+                Err(err) => {
+                    self.discard(&profile, dir.as_deref());
+                    return Err(err);
+                }
+            }
+            if profile.driver == ProviderDriverKind::CodexAppServer && !self.new_instance {
+                select_codex_cli_auth(self.reg, profile.clone())?;
+            }
+            format!(
+                "{}{} login",
+                if dir.is_some() { "isolated " } else { "" },
+                profile.driver.default_binary_name().unwrap_or("CLI")
+            )
+        } else {
+            match self
+                .args
+                .env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(var) => {
+                    profile.auth = ApiKeySource::Env {
+                        var: var.to_owned(),
+                    };
+                }
+                None => {
+                    profile.auth = ApiKeySource::Stored;
+                    secret_to_store = Some(read_secret(secret)?);
+                }
+            }
+            profile.auth.summary_label()
+        };
+        if self.session.cancelled() {
+            self.discard(&profile, dir.as_deref());
+            return Err(CliError::LoginCancelled { id: id.to_string() });
+        }
+        if self.new_instance {
+            if !self
+                .reg
+                .create_signed_in(profile.clone(), secret_to_store)
+                .map_err(registry_error)?
+            {
+                self.discard(&profile, dir.as_deref());
+                return Err(CliError::ProviderExists { id: id.to_string() });
+            }
+        } else if !cli_login {
+            self.reg
+                .upsert_provider(profile.clone(), secret_to_store)
+                .map_err(registry_error)?;
+        }
+        let mut sync = self.link.sync_local_change().await;
+        let mut note = None;
+        let test = if self.args.no_test {
+            self.session
+                .record(LoginState::Ready, Some("not tested".to_owned()));
+            None
+        } else {
+            self.session.record(LoginState::Testing, None);
+            let row = probe_one(self.link, Some(self.reg), self.state_paths, &id).await;
+            let (state, message) = self.settle(&id, &row)?;
+            sync = self.link.sync_local_change().await;
+            if state == LoginState::Failed {
+                note.clone_from(&message);
+            }
+            self.session.record(state, message);
+            Some(row)
+        };
+        Ok(ProviderLoginReport {
+            provider_id: id.as_str().to_owned(),
+            auth_source,
+            sync,
+            test,
+            created: self.new_instance,
+            enabled: self.reg.profile(&id).is_some_and(|p| p.enabled),
+            note,
+        })
+    }
+
+    /// agy always signs in through its CLI; Codex and Grok do with `--cli` and, as new instances,
+    /// unless a key variable is named; API providers take a key.
+    fn uses_cli_login(&self, profile: &ProviderProfileConfig) -> Result<bool, CliError> {
+        match profile.driver {
+            ProviderDriverKind::AgyAcp => Ok(true),
+            ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp => {
+                Ok(self.args.cli || (self.new_instance && self.args.env.is_none()))
+            }
+            ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini => {
+                if self.args.cli {
+                    return Err(CliError::ProviderCliLoginUnsupported {
+                        id: profile.id.as_str().to_owned(),
+                        driver: profile.driver.as_str(),
+                    });
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Runs the CLI's own sign-in in this terminal, then asks the CLI whether it is signed in:
+    /// `codex login status`, `grok whoami`, or for agy, which has no such command, `agy usage`.
+    async fn cli_sign_in(
+        &self,
+        profile: &ProviderProfileConfig,
+        dir: Option<&Path>,
+    ) -> Result<bool, CliError> {
+        let id = profile.id.as_str().to_owned();
+        let proxy = self.reg.effective_proxy_for(profile);
+        let failed = |exit_code: i32| CliError::ProviderCliLoginFailed {
+            id: id.clone(),
+            exit_code,
+        };
+        match profile.driver {
+            ProviderDriverKind::AgyAcp => {
+                let settings = self.state_paths.read_settings()?;
+                let agy_bin = profile
+                    .command
+                    .as_ref()
+                    .and_then(|p| resolve_effective_agy_bin(Some(p.clone()), &settings))
+                    .or_else(|| resolve_effective_agy_bin(None, &settings))
+                    .ok_or(CliError::AgyBinaryNotFound)?;
+                // An instance signs in in a home of its own, never where the user's `agy`
+                // keeps its sign-in.
+                let home = match liftgate_provider_instances::agy_sign_in(profile, dir) {
+                    AgySignIn::Shared => None,
+                    AgySignIn::Own(home) => Some(home),
+                    AgySignIn::Unavailable => return Err(CliError::AgySignInUnavailable { id }),
+                };
+                // A new, empty home must start signed out: proof that agy keeps a sign-in in
+                // the home it runs in here, so this one cannot reach the user's own.
+                let shared = || {
+                    crate::agy_manager::a_new_agy_home_is_signed_in(
+                        self.state_paths,
+                        &agy_bin,
+                        proxy.as_ref(),
+                    )
+                };
+                if home.is_some() && shared().await? {
+                    return Err(CliError::AgySignInShared { id });
+                }
+                let mut argv = vec![
+                    std::ffi::OsString::from("acp"),
+                    std::ffi::OsString::from("--login"),
+                ];
+                argv.extend(
+                    liftgate_provider_instances::build_agy_extra_args(profile, dir)
+                        .into_iter()
+                        .map(std::ffi::OsString::from),
+                );
+                let code = crate::agy_manager::spawn_interactive_agy(
+                    &agy_bin,
+                    &argv,
+                    proxy.as_ref(),
+                    home.as_ref(),
+                )
+                .await?;
+                if code != 0 {
+                    return Err(failed(code));
+                }
+                // Still signed out: the new sign-in stayed in its home.
+                if home.is_some() && shared().await? {
+                    return Err(CliError::AgySignInLeaked { id });
+                }
+                crate::agy_manager::agy_usage_answers(&agy_bin, proxy.as_ref(), home.as_ref()).await
+            }
+            ProviderDriverKind::CodexAppServer => {
+                let codex = crate::harness::resolve_codex_command(profile.command.as_deref())?;
+                let command = |args: &[&str]| {
+                    cli_command(
+                        &codex.program,
+                        &codex.prefix_args,
+                        args,
+                        profile,
+                        dir,
+                        proxy.as_ref(),
+                    )
+                };
+                let status = command(&["login"]).status().await.map_err(|source| {
+                    CliError::HarnessSpawn {
+                        tool: "codex",
+                        path: codex.program.clone(),
+                        source,
+                    }
+                })?;
+                if !status.success() {
+                    return Err(failed(status.code().unwrap_or(1)));
+                }
+                Ok(capture(command(&["login", "status"]))
+                    .await
+                    .is_some_and(|(ok, _)| ok))
+            }
+            ProviderDriverKind::GrokAcp => {
+                let program = profile
+                    .command
+                    .clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from("grok"));
+                let command =
+                    |args: &[&str]| cli_command(&program, &[], args, profile, dir, proxy.as_ref());
+                let status = command(&["login"]).status().await.map_err(|source| {
+                    CliError::HarnessSpawn {
+                        tool: "grok",
+                        path: program.clone(),
+                        source,
+                    }
+                })?;
+                if !status.success() {
+                    return Err(failed(status.code().unwrap_or(1)));
+                }
+                let whoami = capture(command(&liftgate_provider_quota::GROK_WHOAMI_ARGS)).await;
+                Ok(whoami.is_some_and(|(ok, out)| {
+                    ok && liftgate_provider_quota::parse_grok_whoami(&String::from_utf8_lossy(&out))
+                        .unwrap_or(false)
+                }))
+            }
+            ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini => Err(CliError::ProviderCliLoginUnsupported {
+                id,
+                driver: profile.driver.as_str(),
+            }),
+        }
+    }
+
+    /// A passing test enables the instance; a failing one disables it, except the default
+    /// provider, which cannot be disabled and is reported instead.
+    fn settle(
+        &self,
+        id: &ProviderId,
+        row: &ProviderTestRow,
+    ) -> Result<(LoginState, Option<String>), CliError> {
+        if row.ok {
+            if self.reg.profile(id).is_some_and(|p| !p.enabled) {
+                self.reg
+                    .set_provider_enabled(id, true)
+                    .map_err(registry_error)?;
+            }
+            return Ok((LoginState::Ready, None));
+        }
+        let why = row
+            .error
+            .clone()
+            .unwrap_or_else(|| "the test failed".to_owned());
+        match self.reg.set_provider_enabled(id, false) {
+            Ok(()) => Ok((LoginState::Disabled, Some(why))),
+            Err(ProviderRegistryError::ActiveProviderCannotBeDisabled { .. }) => Ok((
+                LoginState::Failed,
+                Some(format!(
+                    "{why}; it stays enabled because it is the default provider"
+                )),
+            )),
+            Err(err) => Err(registry_error(err)),
+        }
+    }
+
+    /// A new instance whose sign-in did not complete leaves nothing behind: no profile and no
+    /// login directory that a later instance could adopt.
+    fn discard(&self, profile: &ProviderProfileConfig, dir: Option<&Path>) {
+        if self.new_instance
+            && profile.uses_default_isolated_dir()
+            && self.reg.profile(&profile.id).is_none()
+            && let Some(dir) = dir
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// `program` with the instance's state directory and proxy, in this terminal.
+fn cli_command(
+    program: &Path,
+    prefix: &[std::path::PathBuf],
+    args: &[&str],
+    profile: &ProviderProfileConfig,
+    dir: Option<&Path>,
+    proxy: Option<&ProxyUrl>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(prefix)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(dir) = dir {
+        match profile.driver {
+            ProviderDriverKind::CodexAppServer => {
+                cmd.env("CODEX_HOME", dir);
+            }
+            ProviderDriverKind::GrokAcp => {
+                cmd.env("GROK_HOME", dir);
+            }
+            ProviderDriverKind::AgyAcp
+            | ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini => {}
+        }
+    }
+    for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
+        if let Some(proxy) = proxy {
+            cmd.env(key, proxy.as_str());
+        } else if profile.force_direct_proxy {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+/// Runs a status command quietly: whether it succeeded and what it printed (bounded).
+async fn capture(mut cmd: tokio::process::Command) -> Option<(bool, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(STATUS_OUTPUT_LIMIT)
+            .read_to_end(&mut out)
+            .await
+            .ok()?;
+    }
+    let status = tokio::time::timeout(STATUS_TIMEOUT, child.wait())
+        .await
+        .ok()?
+        .ok()?;
+    Some((status.success(), out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(id: &str, driver: Option<&str>) -> ProviderLoginArgs {
+        ProviderLoginArgs {
+            id: id.to_owned(),
+            driver: driver.map(str::to_owned),
+            env: None,
+            cli: false,
+            no_test: true,
+            session: None,
+        }
+    }
+
+    fn state(label: &str) -> StatePaths {
+        let root = std::env::temp_dir().join(format!("lg-login-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        StatePaths::resolve(Some(root)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_key_sign_in_creates_a_new_instance_only_with_its_key() {
+        let paths = state("key");
+        let report = login_provider(
+            &paths,
+            &GatewayLink::Offline,
+            args("openai-9", Some("openai")),
+            SecretInput::Provided("test-only".into()),
+        )
+        .await
+        .unwrap();
+        assert!(report.created && report.enabled);
+        let reg = load_local_registry(&paths).unwrap();
+        let id = ProviderId::try_new("openai-9").unwrap();
+        assert!(reg.has_stored_key(&id));
+        assert_eq!(reg.profile(&id).unwrap().auth, ApiKeySource::Stored);
+        // An ID another driver uses is refused; one nobody uses needs a driver.
+        for (id, driver) in [("openai-9", Some("anthropic")), ("nobody", None)] {
+            let err = login_provider(
+                &paths,
+                &GatewayLink::Offline,
+                args(id, driver),
+                SecretInput::Provided("test-only".into()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CliError::ProviderExists { .. }
+                        | CliError::ProviderRegistry {
+                            source: ProviderRegistryError::UnknownProvider { .. }
+                        }
+                ),
+                "{err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[tokio::test]
+    async fn a_failing_test_disables_the_instance_except_the_default() {
+        let paths = state("settle");
+        let reg = load_local_registry(&paths).unwrap();
+        let work = ProviderId::try_new("agy-2").unwrap();
+        reg.upsert_provider(
+            liftgate_provider_instances::new_instance(work.clone(), ProviderDriverKind::AgyAcp),
+            None,
+        )
+        .unwrap();
+        let login_args = args("agy-2", None);
+        let session = Session::open(&paths, None);
+        let run = LoginRun {
+            state_paths: &paths,
+            link: &GatewayLink::Offline,
+            reg: &reg,
+            args: &login_args,
+            session: &session,
+            new_instance: false,
+        };
+        let row = |ok: bool| ProviderTestRow {
+            provider_id: "x".into(),
+            ok,
+            report: None,
+            error_kind: (!ok).then(|| "session_failed".into()),
+            error: (!ok).then(|| "no session".into()),
+        };
+        assert_eq!(
+            run.settle(&work, &row(false)).unwrap().0,
+            LoginState::Disabled
+        );
+        assert!(!reg.profile(&work).unwrap().enabled);
+        assert_eq!(run.settle(&work, &row(true)).unwrap().0, LoginState::Ready);
+        assert!(reg.profile(&work).unwrap().enabled);
+        let (state, note) = run.settle(&reg.active_provider(), &row(false)).unwrap();
+        assert_eq!(state, LoginState::Failed);
+        assert!(note.unwrap().contains("default provider"));
+        assert!(reg.profile(&reg.active_provider()).unwrap().enabled);
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    /// A stand-in `agy`: `acp --login` runs `login` (and refuses `--gemini-dir`), and `usage
+    /// --json` answers only while `signed_in` holds.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fake_agy(dir: &Path, name: &str, login: &str, signed_in: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "acp --login")
+    for arg in "$@"; do [ "$arg" = --gemini-dir ] && exit 8; done
+    {login}
+    exit 0 ;;
+  "usage --json")
+    {signed_in} || exit 1
+    echo '{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"G","buckets":[{{"id":"w","window":"weekly","remaining_fraction":1}}]}}]}}}}}}'
+    exit 0 ;;
+esac
+exit 7
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn agy_login(
+        paths: &StatePaths,
+        id: &str,
+        agy: std::path::PathBuf,
+    ) -> Result<ProviderLoginReport, CliError> {
+        let reg = load_local_registry(paths).unwrap();
+        let mut profile = liftgate_provider_instances::new_instance(
+            ProviderId::try_new(id).unwrap(),
+            ProviderDriverKind::AgyAcp,
+        );
+        profile.command = Some(agy);
+        let login_args = args(id, Some("agy_acp"));
+        let session = Session::open(paths, None);
+        LoginRun {
+            state_paths: paths,
+            link: &GatewayLink::Offline,
+            reg: &reg,
+            args: &login_args,
+            session: &session,
+            new_instance: true,
+        }
+        .run(profile, SecretInput::Stdin)
+        .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn an_agy_instance_signs_in_only_in_a_home_of_its_own() {
+        let paths = state("agy-home");
+        let bin = paths.root().join("bin");
+        let shared = paths.root().join("shared");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let own = r#"[ -f "$HOME/.signed-in" ]"#;
+        let instance_dir = |id: &str| paths.root().join("providers").join(id);
+        let gone = |id: &str| {
+            let reg = load_local_registry(&paths).unwrap();
+            reg.profile(&ProviderId::try_new(id).unwrap()).is_none() && !instance_dir(id).exists()
+        };
+
+        // agy keeps the sign-in in the home it runs in: the instance is created, signed in there.
+        let private = fake_agy(&bin, "private", r#"touch "$HOME/.signed-in""#, own);
+        let report = agy_login(&paths, "agy-2", private).await.unwrap();
+        assert!(report.created && report.enabled);
+        assert!(instance_dir("agy-2").join(".signed-in").is_file());
+        #[cfg(target_os = "macos")]
+        assert!(
+            instance_dir("agy-2")
+                .join(liftgate_provider_instances::KEYCHAIN_PATH)
+                .is_file()
+        );
+
+        // A new, empty home that is already signed in shows agy shares one sign-in here:
+        // nothing signs in and nothing is created.
+        let everywhere = fake_agy(&bin, "shared", "exit 9", "true");
+        let err = agy_login(&paths, "agy-3", everywhere).await.unwrap_err();
+        assert!(matches!(err, CliError::AgySignInShared { .. }), "{err:?}");
+        assert!(gone("agy-3"));
+
+        // A sign-in saved outside the home is caught afterwards.
+        let leaky = fake_agy(
+            &bin,
+            "leaky",
+            &format!(r#"touch "{}/marker""#, shared.display()),
+            &format!(r#"{{ {own} || [ -f "{}/marker" ]; }}"#, shared.display()),
+        );
+        let err = agy_login(&paths, "agy-4", leaky).await.unwrap_err();
+        assert!(matches!(err, CliError::AgySignInLeaked { .. }), "{err:?}");
+        assert!(gone("agy-4"));
+
+        // A sign-in `agy usage` cannot confirm creates nothing either.
+        let unconfirmed = fake_agy(&bin, "unconfirmed", ":", own);
+        let err = agy_login(&paths, "agy-5", unconfirmed).await.unwrap_err();
+        assert!(
+            matches!(err, CliError::ProviderNotSignedIn { .. }),
+            "{err:?}"
+        );
+        assert!(gone("agy-5"));
+
+        // The empty homes of the checks are gone too.
+        let leftovers = std::fs::read_dir(paths.root().join("tmp"))
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_session_learns_why_a_sign_in_failed() {
+        let paths = state("session");
+        let id = LoginSessionId::new();
+        let opened = LoginStatus::waiting(
+            &ProviderId::try_new("grok-9").unwrap(),
+            ProviderDriverKind::GrokAcp,
+            true,
+        );
+        login::save(paths.root(), &id, &opened).unwrap();
+        let mut login_args = args("grok-9", Some("not-a-driver"));
+        login_args.session = Some(id.as_str().to_owned());
+        let err = login_provider(
+            &paths,
+            &GatewayLink::Offline,
+            login_args,
+            SecretInput::Stdin,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::UnknownProviderDriver { .. }));
+        let recorded = login::load(paths.root(), &id).unwrap();
+        assert_eq!(recorded.state, LoginState::Failed);
+        assert!(recorded.message.unwrap().contains("not-a-driver"));
+        let _ = std::fs::remove_dir_all(paths.root());
+    }
+}

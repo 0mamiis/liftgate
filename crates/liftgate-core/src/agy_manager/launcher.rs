@@ -19,6 +19,18 @@ fn build_agy_login_target_from_profile(
     explicit_cli_proxy: Option<Option<ProxyUrl>>,
 ) -> Result<AgyProviderLoginTarget, CliError> {
     let data_dir = reg.resolved_data_dir(profile);
+    // `agy acp --login` here signs in the user's own `agy`: an instance with a sign-in of its
+    // own signs in through `lg provider login`, and one without would replace the user's.
+    let id = profile.id.as_str().to_owned();
+    match liftgate_provider_instances::agy_sign_in(profile, data_dir.as_deref()) {
+        liftgate_provider_instances::AgySignIn::Shared => {}
+        liftgate_provider_instances::AgySignIn::Own(_) => {
+            return Err(CliError::AgySignsInOnItsOwn { id });
+        }
+        liftgate_provider_instances::AgySignIn::Unavailable => {
+            return Err(CliError::AgySignInUnavailable { id });
+        }
+    }
     if let Some(ref dir) = data_dir {
         liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
             CliError::StateIo {
@@ -342,14 +354,20 @@ pub async fn run_agy_passthrough(
     let effective_proxy = resolve_effective_agy_proxy(env_proxy.as_deref(), &settings)?;
     let agy_bin = resolve_effective_agy_bin(explicit_agy_bin, &settings)
         .ok_or(CliError::AgyBinaryNotFound)?;
-    spawn_interactive_agy(&agy_bin, argv, effective_proxy.as_ref()).await
+    spawn_interactive_agy(&agy_bin, argv, effective_proxy.as_ref(), None).await
 }
 
+/// Runs `agy` in this terminal, in `home` when given (made ready first) or else in the user's
+/// own state.
 pub async fn spawn_interactive_agy(
     agy_bin: &Path,
     argv: &[OsString],
     proxy: Option<&ProxyUrl>,
+    home: Option<&liftgate_provider_instances::AgyHome>,
 ) -> Result<i32, CliError> {
+    if let Some(home) = home {
+        prepare_agy_home(home).await?;
+    }
     let mut cmd = Command::new(agy_bin);
     cmd.args(argv)
         .stdin(Stdio::inherit())
@@ -358,7 +376,7 @@ pub async fn spawn_interactive_agy(
     if let Ok(cwd) = std::env::current_dir() {
         cmd.current_dir(cwd);
     }
-    configure_acp_child_env(&mut cmd, proxy);
+    configure_agy_env(&mut cmd, proxy, home);
 
     let mut child = cmd.spawn().map_err(|source| CliError::HarnessSpawn {
         tool: "agy",

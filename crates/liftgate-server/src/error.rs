@@ -232,6 +232,7 @@ impl From<ProviderRegistryError> for GatewayError {
             source @ (ProviderRegistryError::InstanceLimit
             | ProviderRegistryError::CorruptStateFile { .. }
             | ProviderRegistryError::ReadStateFile { .. }
+            | ProviderRegistryError::DeleteStateDir { .. }
             | ProviderRegistryError::Persist(_)) => Self::ProviderState { source },
         }
     }

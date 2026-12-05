@@ -78,7 +78,21 @@ function initialConnection(): ConnectionConfig {
 function providersKey(snapshot: GatewayTelemetrySnapshot): string {
   return (snapshot.providers ?? [])
     .map((p) =>
-      [p.id, p.enabled, p.active, p.status, p.driver, p.auth_source, p.endpoint, p.launch_revision].join("|"),
+      [
+        p.id,
+        p.enabled,
+        p.active,
+        p.status,
+        p.driver,
+        p.auth_source,
+        p.endpoint,
+        p.launch_revision,
+        p.display_name,
+        p.default_model,
+        p.data_dir,
+        p.native_login,
+        (p.shares_sign_in_with ?? []).join(","),
+      ].join("|"),
     )
     .join("\n");
 }

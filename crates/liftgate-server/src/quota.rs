@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use liftgate_provider_instances::AgySignIn;
 use liftgate_provider_quota::{
     LastGood, ProbeLogin, QuotaDriver, QuotaFailed, QuotaLimits, QuotaProbe, QuotaReading,
     QuotaSource,
@@ -53,11 +54,29 @@ impl QuotaContext {
 pub(crate) static WARMUP: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("LIFTGATE_QUOTA_WARMUP").as_deref() != Ok("0"));
 
-/// Whether the scheduler may read this quota unattended: never with a command or
-/// arguments taken from an editable profile, and only under the CLI's own login.
-pub(crate) fn automatic(profile: &ProviderProfileConfig, probe: &QuotaProbe) -> bool {
+/// Asks a local CLI whether it is signed in (`codex login status`, `grok whoami`), started like a
+/// turn of `profile`. `None` when there is nothing to ask: an API-key login, an HTTP provider,
+/// a disabled profile, or agy (whose sign-in shows only in a session starting).
+pub(crate) async fn check_cli_sign_in<B: crate::acp_client::AcpBackend>(
+    state: &crate::routes::AppState<B>,
+    registry: &ProviderRuntimeRegistry,
+    profile: &ProviderProfileConfig,
+) -> Option<Result<bool, liftgate_provider_quota::QuotaError>> {
+    let ctx = QuotaContext::for_gateway(state);
+    let proxy = registry.effective_proxy_for(profile);
+    let (driver, probe) = plan_probe(registry, &ctx, profile, proxy.as_ref())?;
+    liftgate_provider_quota::check_sign_in(driver, &probe).await
+}
+
+/// Whether the scheduler may read this quota unattended: never with a command, arguments or a
+/// state directory taken from an editable profile, and only under the CLI's own login.
+pub(crate) fn automatic(
+    profile: &ProviderProfileConfig,
+    probe: &QuotaProbe,
+    state_root: Option<&Path>,
+) -> bool {
     profile.enabled
-        && liftgate_provider_instances::uses_installation_launch(profile)
+        && liftgate_provider_instances::uses_installation_launch(profile, state_root)
         && probe.login == ProbeLogin::Cli
 }
 
@@ -106,6 +125,7 @@ pub async fn read_quota_report(
     // Every read is registered with the cache before anything awaits, so a provider removed
     // meanwhile is forgotten below together with its reads.
     let mut pending = Vec::new();
+    let state_root = registry.state_root();
     for (profile, proxy) in profiles {
         if !profile.enabled || only.as_ref().is_some_and(|id| *id != profile.id) {
             continue;
@@ -119,7 +139,7 @@ pub async fn read_quota_report(
         let background = registry
             .scheduler
             .get()
-            .filter(|_| *WARMUP && automatic(&profile, &probe))
+            .filter(|_| *WARMUP && automatic(&profile, &probe, state_root.as_deref()))
             .and_then(|service| service.quota_warming(profile.id.as_str()));
         let cache = registry.quota_cache();
         let read = match mode {
@@ -275,20 +295,27 @@ fn build_probe(
             Vec::new(),
         ),
     };
-    let login = if matches!(driver, QuotaDriver::Agy(_))
-        && (data_dir.is_some()
-            || profile.uses_default_isolated_dir()
-            || liftgate_provider_instances::has_agy_state_dir_arg(profile))
-    {
-        ProbeLogin::Unsupported {
-            reason: "isolated agy instances do not support /usage quota probing yet",
-        }
-    } else if profile.uses_default_isolated_dir() && data_dir.is_none() {
+    // An isolated agy instance reads the quota of its own sign-in, in its own home. Where it
+    // has none, or its arguments choose a directory `agy usage` cannot be pointed at, the read
+    // could only answer for the user's own state, which need not be this instance's.
+    let agy_sign_in = matches!(driver, QuotaDriver::Agy(_))
+        .then(|| liftgate_provider_instances::agy_sign_in(profile, data_dir));
+    let unreadable = agy_sign_in == Some(AgySignIn::Unavailable)
+        || (agy_sign_in.is_some() && liftgate_provider_instances::has_agy_state_dir_arg(profile));
+    let login = if profile.uses_default_isolated_dir() && data_dir.is_none() {
         ProbeLogin::Unsupported {
             reason: "isolated login directory is unavailable",
         }
+    } else if unreadable {
+        ProbeLogin::Unsupported {
+            reason: "`agy usage` cannot read this instance's own sign-in",
+        }
     } else {
         probe_login(driver, profile, env)
+    };
+    let home = match agy_sign_in {
+        Some(AgySignIn::Own(home)) => Some(home),
+        Some(AgySignIn::Shared | AgySignIn::Unavailable) | None => None,
     };
     QuotaProbe {
         login,
@@ -297,13 +324,14 @@ fn build_probe(
         cwd: ctx.cwd.clone(),
         env: env_set,
         env_remove,
+        home,
         limits: ctx.limits,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use liftgate_provider_quota::{AgyUsage, CodexRateLimits, GrokBilling};
+    use liftgate_provider_quota::{AgyUsage, CodexRateLimits, GrokUsage};
     use liftgate_types::provider::ProviderDriverKind;
 
     use super::*;
@@ -333,7 +361,11 @@ mod tests {
         agy.command_args = vec!["acp".to_owned()];
         let probe = build_probe(QuotaDriver::Agy(AgyUsage), &agy, None, None, &ctx(), no_env);
         assert_eq!(probe.program, PathBuf::from("/opt/agy"));
-        assert_eq!(probe.args, ["-p", "/usage", "--output-format", "json"]);
+        assert_eq!(probe.args, ["usage", "--json"]);
+        assert_eq!(
+            probe.home, None,
+            "the built-in instance keeps the user's own home"
+        );
         assert!(probe.env_remove.iter().any(|k| k == "OPENAI_API_KEY"));
         assert!(probe.env_remove.iter().any(|k| k == "HTTPS_PROXY"));
         assert_eq!(probe.cwd, PathBuf::from("/tmp/iso"));
@@ -422,15 +454,14 @@ mod tests {
         env_auth.auth = ApiKeySource::Env {
             var: "UNSET_FOR_TEST".to_owned(),
         };
-        let grok = QuotaDriver::Grok(GrokBilling);
+        let grok = QuotaDriver::Grok(GrokUsage);
         assert_eq!(probe_login(grok, &env_auth, no_env), ProbeLogin::ApiKey);
 
+        // Grok Build prefers its own sign-in to an inherited `XAI_API_KEY`, and Codex reads no
+        // key variable on its own: an inherited key leaves both on their login.
         let cli = profile("grok-acp", ProviderDriverKind::GrokAcp);
         let xai = |k: &str| (k == "XAI_API_KEY").then(|| "xai-test".to_owned());
-        let blank = |k: &str| (k == "XAI_API_KEY").then(|| " ".to_owned());
-        assert_eq!(probe_login(grok, &cli, xai), ProbeLogin::ApiKey);
-        assert_eq!(probe_login(grok, &cli, blank), ProbeLogin::Cli);
-        // Codex reads no key variable on its own, so the same env leaves it on its login.
+        assert_eq!(probe_login(grok, &cli, xai), ProbeLogin::Cli);
         let codex_cli = profile("codex-app-server", ProviderDriverKind::CodexAppServer);
         assert_eq!(probe_login(codex, &codex_cli, xai), ProbeLogin::Cli);
     }
@@ -442,12 +473,12 @@ mod tests {
         for p in [builtin, profile("agy-2", ProviderDriverKind::AgyAcp)] {
             let probe = build_probe(QuotaDriver::Agy(AgyUsage), &p, None, None, &ctx(), no_env);
             assert!(matches!(probe.login, ProbeLogin::Unsupported { .. }));
-            assert!(!automatic(&p, &probe));
+            assert!(!automatic(&p, &probe, None));
         }
     }
 
     #[test]
-    fn isolated_agy_returns_unsupported_and_stateful_sets_home_env() {
+    fn isolated_instances_read_quota_in_their_own_home() {
         let agy2 = profile("agy-2", ProviderDriverKind::AgyAcp);
         let agy_dir = PathBuf::from("/tmp/agy-2");
         let agy_probe = build_probe(
@@ -458,12 +489,18 @@ mod tests {
             &ctx(),
             no_env,
         );
-        assert_eq!(
-            agy_probe.login,
-            ProbeLogin::Unsupported {
-                reason: "isolated agy instances do not support /usage quota probing yet"
-            }
-        );
+        if liftgate_provider_instances::ISOLATES_SIGN_IN {
+            // Its own sign-in, read in its own home with `agy usage`.
+            assert_eq!(agy_probe.login, ProbeLogin::Cli);
+            assert_eq!(
+                agy_probe.home,
+                Some(liftgate_provider_instances::AgyHome::new(&agy_dir))
+            );
+            assert_eq!(agy_probe.args, ["usage", "--json"]);
+        } else {
+            assert!(matches!(agy_probe.login, ProbeLogin::Unsupported { .. }));
+            assert_eq!(agy_probe.home, None);
+        }
 
         let codex2 = profile("codex-app-server-2", ProviderDriverKind::CodexAppServer);
         let codex_dir = PathBuf::from("/tmp/codex-2");
@@ -485,7 +522,7 @@ mod tests {
         let grok2 = profile("grok-acp-2", ProviderDriverKind::GrokAcp);
         let grok_dir = PathBuf::from("/tmp/grok-2");
         let grok_probe = build_probe(
-            QuotaDriver::Grok(GrokBilling),
+            QuotaDriver::Grok(GrokUsage),
             &grok2,
             Some(&grok_dir),
             None,
@@ -496,7 +533,7 @@ mod tests {
             grok_probe
                 .env
                 .iter()
-                .any(|(k, v)| k == "XDG_CONFIG_HOME" && v == "/tmp/grok-2")
+                .any(|(k, v)| k == "GROK_HOME" && v == "/tmp/grok-2")
         );
     }
 }

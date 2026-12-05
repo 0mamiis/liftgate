@@ -866,3 +866,67 @@ async fn telemetry_snapshot_does_not_borrow_default_agy_models_for_unspawned_ins
         "spawned agy-work instance should expose its own live models: {after_models:?}"
     );
 }
+
+#[tokio::test]
+async fn removing_an_instance_with_purge_deletes_only_its_own_sign_in() {
+    let dir = std::env::temp_dir().join(format!("lg-remove-purge-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let MultiInstanceFixture { state, .. } =
+        build_multi_instance_state(ProviderRegistryConfig::default(), Some(&dir));
+    let registry = state.telemetry.provider_registry();
+    let add = |id: &str, data_dir: Option<std::path::PathBuf>| {
+        let mut profile = ProviderProfileConfig::builtin(
+            ProviderId::try_new(id).unwrap(),
+            ProviderDriverKind::AgyAcp,
+        );
+        profile.data_dir = data_dir;
+        let home = registry.resolved_data_dir(&profile).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("token"), b"t").unwrap();
+        registry.upsert_provider(profile, None).unwrap();
+        home
+    };
+    let own = add("agy-gone", None);
+    let shared = add("agy-src", None);
+    add("agy-src-fork", Some(shared.clone()));
+    let app = build_router(state.clone());
+    let remove = |id: &'static str, purge: bool| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/telemetry/providers/remove")
+                        .header("host", "127.0.0.1:8787")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "provider_id": id, "purge": purge }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            body["state_dir"].clone()
+        }
+    };
+
+    let gone = remove("agy-gone", true).await;
+    assert_eq!(gone["outcome"], "deleted");
+    assert!(!own.exists());
+    // The fork still signs in there, so the source's directory stays.
+    let source = remove("agy-src", true).await;
+    assert_eq!(source["outcome"], "shared");
+    assert_eq!(source["shared_with"], "agy-src-fork");
+    assert!(shared.join("token").exists());
+    // Without `purge`, the last user's directory stays where it is.
+    assert_eq!(remove("agy-src-fork", false).await["outcome"], "kept");
+    assert!(shared.join("token").exists());
+    // A built-in is reset; it has no directory of its own to settle.
+    assert_eq!(remove("openai", true).await, Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}

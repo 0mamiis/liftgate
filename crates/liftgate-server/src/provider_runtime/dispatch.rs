@@ -30,8 +30,9 @@ pub(crate) fn stateful_child_env(
             ProviderDriverKind::CodexAppServer => {
                 env.push(("CODEX_HOME".to_owned(), dir.display().to_string()));
             }
+            // Grok Build keeps its login, config and sessions under `GROK_HOME` (`~/.grok`).
             ProviderDriverKind::GrokAcp => {
-                env.push(("XDG_CONFIG_HOME".to_owned(), dir.display().to_string()));
+                env.push(("GROK_HOME".to_owned(), dir.display().to_string()));
             }
             ProviderDriverKind::AgyAcp
             | ProviderDriverKind::OpenAiResponses

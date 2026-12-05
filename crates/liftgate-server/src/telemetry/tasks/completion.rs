@@ -138,6 +138,7 @@ impl ActiveTaskGuard {
                 }
                 let elapsed_ms = now_ms.saturating_sub(task.started_at_unix_ms);
                 task.phase = TaskPhase::Completed;
+                task.output_tail = None;
                 task.finished_at_unix_ms = Some(now_ms);
                 task.elapsed_ms = elapsed_ms;
                 task.stop_reason = Some(stop_reason);
@@ -589,6 +590,7 @@ impl ActiveTaskGuard {
             };
             if let Some(mut task) = guard.active_tasks.remove(&self.task_id) {
                 task.phase = TaskPhase::Failed;
+                task.output_tail = None;
                 task.finished_at_unix_ms = Some(now_ms);
                 task.elapsed_ms = now_ms.saturating_sub(task.started_at_unix_ms);
                 task.error_message = Some(error_message);

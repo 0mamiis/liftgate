@@ -102,6 +102,20 @@ pub(super) fn append_preview_bounded(buf: &mut String, delta: &str, max_chars: u
     }
 }
 
+/// Appends `delta` to `buf`, keeping only its last `max_bytes` bytes, cut at a character
+/// boundary: a running turn's latest output stays visible at a bounded size.
+pub(super) fn append_tail_bounded(buf: &mut String, delta: &str, max_bytes: usize) {
+    buf.push_str(delta);
+    let excess = buf.len().saturating_sub(max_bytes);
+    if excess == 0 {
+        return;
+    }
+    let cut = (excess..=buf.len())
+        .find(|&at| buf.is_char_boundary(at))
+        .unwrap_or(buf.len());
+    buf.drain(..cut);
+}
+
 #[must_use]
 pub fn unix_timestamp_ms() -> u64 {
     SystemTime::now()

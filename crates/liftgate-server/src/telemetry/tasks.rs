@@ -351,6 +351,11 @@ impl ActiveTaskGuard {
                 task.phase = TaskPhase::StreamingText;
                 task.output_chars = task.output_chars.saturating_add(delta.chars().count());
                 append_preview_bounded(&mut task.output_preview, delta, MAX_OUTPUT_PREVIEW_CHARS);
+                append_tail_bounded(
+                    task.output_tail.get_or_insert_with(String::new),
+                    delta,
+                    MAX_OUTPUT_TAIL_BYTES,
+                );
                 phase_changed || first_ttft
             } else {
                 false
@@ -581,6 +586,7 @@ impl Drop for ActiveTaskGuard {
             };
             if let Some(mut task) = guard.active_tasks.remove(&self.task_id) {
                 task.phase = TaskPhase::Cancelled;
+                task.output_tail = None;
                 task.finished_at_unix_ms = Some(now_ms);
                 task.elapsed_ms = now_ms.saturating_sub(task.started_at_unix_ms);
                 task.error_message = Some("client disconnected or turn cancelled".to_owned());

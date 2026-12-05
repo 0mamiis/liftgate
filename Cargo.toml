@@ -20,6 +20,7 @@ members = [
     "crates/liftgate-provider-stateful",
     "crates/liftgate-provider-http",
     "crates/liftgate-provider-registry",
+    "crates/liftgate-agy-home",
     "crates/liftgate-provider-instances",
     "crates/liftgate-agy-instances",
     "crates/liftgate-provider-quota",
@@ -72,6 +73,7 @@ liftgate-context-capture = { path = "crates/liftgate-context-capture", default-f
 liftgate-provider-stateful = { path = "crates/liftgate-provider-stateful", default-features = false }
 liftgate-provider-http = { path = "crates/liftgate-provider-http", default-features = false }
 liftgate-provider-registry = { path = "crates/liftgate-provider-registry", default-features = false }
+liftgate-agy-home = { path = "crates/liftgate-agy-home" }
 liftgate-provider-instances = { path = "crates/liftgate-provider-instances" }
 liftgate-agy-instances = { path = "crates/liftgate-agy-instances", default-features = false }
 liftgate-provider-quota = { path = "crates/liftgate-provider-quota", default-features = false }

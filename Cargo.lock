@@ -905,6 +905,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-agy-home"
+version = "0.3.19"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "liftgate-agy-instances"
 version = "0.3.19"
 dependencies = [
@@ -987,6 +994,7 @@ dependencies = [
  "liftgate-harness",
  "liftgate-launcher-history",
  "liftgate-provider-instances",
+ "liftgate-provider-quota",
  "liftgate-proxy-env",
  "liftgate-server",
  "liftgate-transfer-progress",
@@ -1113,6 +1121,7 @@ dependencies = [
 name = "liftgate-provider-instances"
 version = "0.3.19"
 dependencies = [
+ "liftgate-agy-home",
  "liftgate-types",
 ]
 
@@ -1120,6 +1129,7 @@ dependencies = [
 name = "liftgate-provider-quota"
 version = "0.3.19"
 dependencies = [
+ "liftgate-agy-home",
  "liftgate-provider-stateful",
  "liftgate-types",
  "serde",
@@ -1134,6 +1144,7 @@ dependencies = [
 name = "liftgate-provider-registry"
 version = "0.3.19"
 dependencies = [
+ "dunce",
  "liftgate-provider-instances",
  "liftgate-types",
  "serde",

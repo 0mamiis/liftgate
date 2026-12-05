@@ -318,6 +318,7 @@ impl TelemetryHub {
             spilled_tool_results: 0,
             prompt_preview,
             output_preview: String::new(),
+            output_tail: None,
             stop_reason: None,
             error_message: None,
             usage: None,

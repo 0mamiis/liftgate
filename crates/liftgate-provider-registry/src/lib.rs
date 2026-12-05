@@ -18,6 +18,7 @@ pub mod affinity;
 pub mod continuation;
 pub mod conversation;
 pub mod error;
+pub mod login;
 pub mod persist;
 pub mod registry;
 
@@ -30,8 +31,9 @@ pub use conversation::ConversationTurn;
 pub use error::ProviderRegistryError;
 pub use persist::PersistError;
 pub use registry::{
-    ProviderRegistry, ProviderSnapshot, ResolvedProvider, RouteHints, launch_revision,
-    provider_instance_dir, resolve_api_key, resolve_data_dir_against, which_in_path,
+    ProviderRegistry, ProviderSnapshot, RemovedStateDir, ResolvedProvider, RouteHints,
+    launch_revision, provider_instance_dir, resolve_api_key, resolve_data_dir_against,
+    which_in_path,
 };
 
 /// File names inside the Liftgate state directory (`~/.liftgate`).
