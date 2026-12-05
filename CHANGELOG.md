@@ -20,8 +20,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Provider changes from the dashboard and `lg provider` start from the files on disk, so an edit saved by the other one meanwhile is kept. A `providers.json` or `credentials.json` that no longer parses is reported and never overwritten, and a failed write changes nothing.
 - Automatic instance IDs and dashboard suggestions skip retained login directories, and a stale dashboard create can no longer overwrite an existing instance or its key.
-- On-demand quota inspectors refresh after completed turns and quota resets, show the age of the last reading and offer a manual refresh. A link to a deleted instance no longer opens another provider's controls.
+- On-demand quota panels refresh after completed turns and quota resets, show the age of the last reading and offer a manual refresh. A link to a deleted instance no longer opens another provider's controls.
 - Codex key-based profiles keep their authentication mode in the suggested login command.
 
 ## [0.3.18] - 2026-12-04

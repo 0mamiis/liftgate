@@ -31,6 +31,9 @@ const UPDATE: &str = "auto-update";
 const CLEANUP: &str = "session-cleanup";
 /// Shortest auto-update period a task override may set.
 const MIN_UPDATE_SECS: u32 = 300;
+/// Longest session-cleanup period. Cleanup frees the idle sessions upgrades wait for, so it is
+/// never paused either.
+const MAX_CLEANUP_SECS: u32 = 3600;
 /// Random delay added to the inherited auto-update period.
 const UPDATE_JITTER_SECS: u32 = 30;
 /// How often the job list is rebuilt from providers and update settings.
@@ -75,6 +78,10 @@ pub(crate) enum EditError {
     Disabled,
     #[error("unknown job or group, or a setting out of range")]
     Rejected,
+    #[error(
+        "session cleanup frees the idle sessions upgrades wait for, so it stays on and runs at least hourly"
+    )]
+    Essential,
     #[error("cannot save scheduler.json")]
     Persist(#[from] PersistError),
 }
@@ -95,6 +102,22 @@ fn load(path: &Path) -> Result<Config, LoadError> {
     if let Some(update) = defaults().defaults.get(UPDATE) {
         config.defaults.entry(UPDATE.into()).or_insert(*update);
     }
+    // A file that paused or slowed session cleanup gets the default back.
+    if config
+        .overrides
+        .get(CLEANUP)
+        .is_some_and(|p| !keeps_cleanup(p))
+    {
+        config.overrides.remove(CLEANUP);
+    }
+    if let Some(cleanup) = defaults().defaults.get(CLEANUP)
+        && config
+            .defaults
+            .get(CLEANUP)
+            .is_some_and(|p| !keeps_cleanup(p))
+    {
+        config.defaults.insert(CLEANUP.into(), *cleanup);
+    }
     let too_short = |p: &Policy| p.period_secs < MIN_UPDATE_SECS;
     if !config.is_valid()
         || !config.defaults.keys().eq(defaults().defaults.keys())
@@ -103,6 +126,11 @@ fn load(path: &Path) -> Result<Config, LoadError> {
         return Err(LoadError::Invalid);
     }
     Ok(config)
+}
+
+/// Session cleanup must stay on and run at least hourly.
+fn keeps_cleanup(policy: &Policy) -> bool {
+    policy.enabled && policy.period_secs <= MAX_CLEANUP_SECS
 }
 
 /// Gateway-lifetime upgrade counters, independent of the bounded event log.
@@ -194,6 +222,12 @@ impl Service {
         };
         if refused {
             return Err(EditError::Rejected);
+        }
+        if let Edit::Group { id, policy } | Edit::Task { id, policy } = &edit
+            && id == CLEANUP
+            && !keeps_cleanup(policy)
+        {
+            return Err(EditError::Essential);
         }
         let config = self
             .state()
@@ -314,7 +348,7 @@ async fn refresh_quota<B: AcpBackend>(state: AppState<B>, id: &str, revision: &s
     let deadline = Instant::now() + ctx.limits.timeout;
     let pending = registry
         .quota_cache()
-        .begin(profile.id.as_str(), driver, probe, true, deadline);
+        .begin(profile.id.as_str(), driver, probe, false, deadline);
     registry.forget_removed_quota(&registry.profiles_with_effective_proxy());
     let answer = pending.wait().await;
     let failure = match answer.outcome {

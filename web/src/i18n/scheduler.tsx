@@ -178,6 +178,7 @@ const zh = {
     resetFleet: "恢复跟随升级设置",
     range: (min: number, max: number) => `周期需在 ${min}–${max} 秒之间，随机延迟不超过周期和 3600 秒。`,
     note: "执行中的任务会先完成。",
+    essential: "会话清理负责释放升级要等待的空闲会话，因此不能暂停，周期最长 1 小时。",
   },
   activity: {
     title: "最近活动",
@@ -258,6 +259,7 @@ const en: SchedulerMessages = {
     resetFleet: "Follow update settings",
     range: (min, max) => `Use a period of ${min}–${max} s and a random delay no longer than the period or 3600 s.`,
     note: "A running job finishes first.",
+    essential: "Session cleanup frees the idle sessions upgrades wait for, so it stays on and runs at least hourly.",
   },
   activity: {
     title: "Recent activity",

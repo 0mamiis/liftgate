@@ -122,7 +122,7 @@ L2 #21 → ID → routes[ID] = (Occurrence, Arc<Task>, serial)
 | 修改策略或暂停 | 撤下旧排期，策略版本 `epoch` 加一，从现在起按新策略排期；从暂停恢复时重新使用首次延迟 |
 | 执行中改了策略 | 旧执行的重试请求按 `epoch` 判定作废，不覆盖新排期 |
 | 删除实例或启动参数变化 | 撤下旧排期和排队项。仍在执行的旧任务占着名额，完成后结果不写给同名的新任务；新任务等旧执行结束才会派发 |
-| worker panic | Runner 记为 failed 并归还名额，常规排期不受影响 |
+| worker panic | Runner 记为 failed（原因为 the job panicked）并归还名额，常规排期不受影响 |
 | 网关重启 | 从 `scheduler.json` 恢复设置并重新排期。游标、队列和最近 128 条事件只存在内存里 |
 | `scheduler.json` 损坏 | 记录原因，停用自动升级、额度预热和设置修改，直到修复并重启 |
 
@@ -135,7 +135,7 @@ L2 #21 → ID → routes[ID] = (Occurrence, Arc<Task>, serial)
 | cascade | 只是跨层下移，不执行任务 |
 | queued / skipped | 到期后排队；或已在排队、执行，被合并 |
 | running | 已派发给 worker |
-| ok、failed、deferred_busy 等 | 执行结果，由各任务组自定义 |
+| ok、failed、deferred_busy 等 | 执行结果，由各任务组自定义。失败或暂缓时 `details.reason` 写明原因，升级的每个失败目标另带自己的原因；原因最多保留 200 字 |
 | paused / configured | 暂停，或设置变更 |
 
 默认策略：会话清理 60 秒加 0–5 秒；额度预热首次尽快执行，之后 300 秒加 0–30 秒；[自动升级](../crates/liftgate-core/src/auto_update.rs)继承升级器周期（默认 1,800 秒）加 0–30 秒，首次空闲检查 45 秒，忙碌重试 60 秒，二者也加随机延迟。
@@ -148,7 +148,7 @@ L2 #21 → ID → routes[ID] = (Occurrence, Arc<Task>, serial)
 
 1. 在 `defaults` 中给新组一个默认 `Policy`。`load` 会核对组名集合，旧文件缺少新组时要像 auto-update 一样补上默认值，否则会被判为无效。
 2. 在 `specs` 中列出任务的稳定 ID、组名和 `revision`。任何影响执行的输入都应体现在 `revision` 里。首次尽快执行用 `Some(0)`，等满一个周期用 `None`。
-3. 在 `scheduler::run` 中注册闭包。闭包只描述一次执行，返回 `Completion`；下一次由调度器安排。
+3. 在 `scheduler::run` 中注册闭包。闭包只描述一次执行，返回 `Completion`；下一次由调度器安排。失败时返回 `Completion::failed(原因)` 或在 `details.reason` 写明原因。额度读取只写网关自己知道的事实，不带 CLI 输出；升级目标沿用升级器的说明，与升级记录里保存的一致。
 
    ```rust,ignore
    let cleanup_state = state.clone();
@@ -158,7 +158,7 @@ L2 #21 → ID → routes[ID] = (Occurrence, Arc<Task>, serial)
    });
    ```
 
-4. 访问外部进程或网络时设置截止时间和取消路径；有副作用的任务在执行前重查条件。需要暂缓时返回 `retry_secs` 和可公开的原因，不要把凭证或 CLI 原始输出写进事件。
+4. 访问外部进程或网络时设置截止时间和取消路径；有副作用的任务在执行前重查条件。需要暂缓时返回 `retry_secs` 和可公开的原因，不要把凭证写进事件。
 5. 用注入时钟测试首次排期、合并、重试和执行中删除。时间轮本身无需修改。
 
 ## 验证

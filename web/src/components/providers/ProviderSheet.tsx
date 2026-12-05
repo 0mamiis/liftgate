@@ -254,10 +254,13 @@ function Body({
 /** One instance in a side sheet, opened from its row or a `#/providers/<id>` link. */
 export function ProviderSheet({
   p,
+  notice,
   onClose,
   ...rest
 }: Omit<React.ComponentProps<typeof Body>, "p"> & {
   p: ProviderTelemetrySummary | undefined;
+  /** The page's latest result, repeated here so the sheet does not hide it. */
+  notice?: React.ReactNode;
   onClose: () => void;
 }): React.JSX.Element {
   const { m } = useI18n();
@@ -288,7 +291,12 @@ export function ProviderSheet({
         )
       }
     >
-      {p && <Body key={p.id + (p.launch_revision ?? "")} p={p} {...rest} />}
+      {p && (
+        <>
+          {notice && <div className="mb-4">{notice}</div>}
+          <Body key={p.id + (p.launch_revision ?? "")} p={p} {...rest} />
+        </>
+      )}
     </Sheet>
   );
 }

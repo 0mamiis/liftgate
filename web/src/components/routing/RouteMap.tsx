@@ -50,7 +50,7 @@ export function RouteMap({
     }
     return counts;
   }, [tasks]);
-  const layoutKey = [clients.join(","), providers.map((p) => p.id).join(","), wiring.map((l) => `${l.client}>${l.provider}:${l.live}`).join(",")].join("|");
+  const layoutKey = [clients.join(","), providers.map((p) => `${p.id}:${p.enabled}`).join(","), wiring.map((l) => `${l.client}>${l.provider}:${l.live}`).join(",")].join("|");
 
   useLayoutEffect(() => {
     const root = box.current;

@@ -51,8 +51,6 @@ export interface SchedulerReport {
       from?: Address;
       to?: Address;
       initial?: boolean;
-      /** Derived from transitions within the visible history. */
-      replaced?: boolean;
       seq: number;
       at: number;
       id: string;

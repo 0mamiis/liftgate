@@ -66,7 +66,6 @@ export function WheelSettings({
             inputMode="numeric"
             min={250}
             max={5000}
-            step={250}
             value={tick}
             onChange={(e) => setTick(e.target.value)}
           />

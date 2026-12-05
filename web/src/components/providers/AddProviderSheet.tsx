@@ -42,6 +42,7 @@ function Tile({
  */
 export function AddProviderSheet({
   open,
+  notice,
   onOpenChange,
   providers,
   busy,
@@ -49,6 +50,8 @@ export function AddProviderSheet({
   onForm,
 }: {
   open: boolean;
+  /** The page's latest result, such as a failed quick add, shown above the tiles. */
+  notice?: React.ReactNode;
   onOpenChange: (open: boolean) => void;
   providers: readonly Pick<ProviderTelemetrySummary, "driver">[];
   busy: boolean;
@@ -70,6 +73,7 @@ export function AddProviderSheet({
   return (
     <Sheet open={open} onOpenChange={onOpenChange} title={t.title} description={t.description} size="wide">
       <div className="flex flex-col gap-6">
+        {notice}
         {group(t.cli, CLI_DRIVERS, onQuickAdd)}
         {group(t.api, API_DRIVERS, onForm)}
         <section>

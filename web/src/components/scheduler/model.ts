@@ -1,4 +1,4 @@
-import type { Address, Details, Policy, SchedulerReport } from "@/types/scheduler";
+import type { Address, Details, SchedulerReport } from "@/types/scheduler";
 
 export type Wheel = SchedulerReport["wheel"];
 export type Job = Wheel["jobs"][string];
@@ -168,7 +168,7 @@ export function barLayout(levels: readonly Pick<Ring, "level" | "slots">[], widt
   const depth = [step[0] * 0.6, step[1] * 0.6] as const;
   const left = 30;
   const right = 62;
-  const top = 10 + unit * Math.min(4, Math.max(1, tallest));
+  const top = 10 + unit * Math.max(1, tallest);
   const bottom = 8;
   const length = Math.max(64, width - left - right - (count - 1) * step[0] - depth[0]);
   const height = Math.round(top + (count - 1) * -step[1] - depth[1] + bottom);
@@ -193,13 +193,4 @@ export function barLayout(levels: readonly Pick<Ring, "level" | "slots">[], widt
     },
     strip,
   };
-}
-
-/** Group default unless the job has an override. */
-export function policySource(config: Wheel["config"], id: string): "task" | "group" {
-  return config.overrides[id] ? "task" : "group";
-}
-
-export function samePolicy(a: Policy, b: Policy): boolean {
-  return a.enabled === b.enabled && a.period_secs === b.period_secs && a.jitter_secs === b.jitter_secs;
 }

@@ -79,11 +79,11 @@ pub(super) async fn handle_native_login<B: AcpBackend>(
     login: Option<axum::Extension<DashboardLogin>>,
     req: Request,
 ) -> Response {
-    if !local.is_some_and(|axum::Extension(LocalDashboard(local))| local)
-        || !local_login_origin(req.headers())
-    {
+    if !local_login_origin(req.headers()) {
         return forbidden_origin_response();
     }
+    // The page is the dashboard's own, but only a loopback listener opens a terminal.
+    let loopback = local.is_some_and(|axum::Extension(LocalDashboard(local))| local);
     let payload: Login = match read_authenticated_json_body(&state, req).await {
         Ok(p) => p,
         Err(e) => return e.into_openai_response(),
@@ -104,7 +104,7 @@ pub(super) async fn handle_native_login<B: AcpBackend>(
         )
             .into_response()
     };
-    let Some(axum::Extension(login)) = login else {
+    let Some(axum::Extension(login)) = login.filter(|_| loopback) else {
         return fallback();
     };
     if !liftgate_provider_instances::supports_native_login(&profile) {

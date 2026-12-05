@@ -30,6 +30,11 @@ export function SchedulerView(): React.JSX.Element {
   const [clock, setClock] = useState(0);
   const [focus, setFocus] = useState("");
   const [replay, setReplay] = useState<Replay | null>(null);
+  useEffect(() => {
+    if (!replay) return;
+    const timer = window.setTimeout(() => setReplay(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [replay]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** Bumped by every save, so a poll that started earlier cannot overwrite its answer. */
   const serial = useRef(0);
@@ -98,7 +103,8 @@ export function SchedulerView(): React.JSX.Element {
   const { report } = sample;
   const { wheel, invalid, warmup, demo } = report;
   const { tick_ms, slots, concurrency } = wheel.config;
-  const readOnly = invalid || demo === true;
+  // Why edits are off, if they are.
+  const readOnly = invalid ? t.invalid : demo === true ? t.readOnly : null;
   const time = report.now + (error ? 0 : Math.min(Math.max(clock - sample.received, 0), MAX_EXTRAPOLATION_MS));
   const tick = Math.max(wheel.cursor, time / tick_ms);
   const rows: JobRow[] = Object.entries(wheel.jobs).sort(
@@ -111,7 +117,9 @@ export function SchedulerView(): React.JSX.Element {
 
   const select = (event: SchedulerEvent) => {
     if (event.id && wheel.jobs[event.id]) setFocus(event.id);
-    if (event.from || event.to) setReplay({ key: event.seq, id: event.id, from: event.from, to: event.to });
+    // Events from before a tick or slot change point at slots that no longer exist.
+    const current = event.seq >= (wheel.geometry_seq ?? 0);
+    if (current && (event.from || event.to)) setReplay({ key: event.seq, id: event.id, from: event.from, to: event.to });
   };
 
   return (
@@ -137,8 +145,8 @@ export function SchedulerView(): React.JSX.Element {
             size="sm"
             variant="ghost"
             aria-label={t.wheel.settings}
-            title={readOnly ? t.readOnly : t.wheel.settings}
-            disabled={readOnly}
+            title={readOnly ?? t.wheel.settings}
+            disabled={readOnly !== null}
             onClick={() => setSettingsOpen(true)}
           >
             <Settings2 />

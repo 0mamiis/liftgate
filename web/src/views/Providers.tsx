@@ -105,20 +105,23 @@ export function ProvidersView({
         }
       : null;
 
+  // Shown on the page and inside an open sheet, which would otherwise cover it.
+  const notice = flash && (
+    <Note tone={flash.tone} icon={flash.tone === "ok" ? <CircleCheck /> : <CircleAlert />}>
+      <span className="inline-flex flex-wrap items-center gap-2">
+        {flash.text}
+        {flash.undoTo && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => flash.undoTo && makeDefault(flash.undoTo)}>
+            {t.undo}
+          </Button>
+        )}
+      </span>
+    </Note>
+  );
+
   return (
     <>
-      {flash && (
-        <Note tone={flash.tone} icon={flash.tone === "ok" ? <CircleCheck /> : <CircleAlert />}>
-          <span className="inline-flex flex-wrap items-center gap-2">
-            {flash.text}
-            {flash.undoTo && (
-              <Button size="sm" variant="ghost" disabled={busy} onClick={() => flash.undoTo && makeDefault(flash.undoTo)}>
-                {t.undo}
-              </Button>
-            )}
-          </span>
-        </Note>
-      )}
+      {notice}
       {active && providerReadiness(active) !== "ready" && (
         <Note tone="warn" icon={<CircleAlert />}>
           <span className="[overflow-wrap:anywhere]">
@@ -153,6 +156,7 @@ export function ProvidersView({
 
       <ProviderSheet
         p={selected}
+        notice={notice}
         onClose={close}
         origin={client.origin}
         busy={busy}
@@ -167,6 +171,7 @@ export function ProvidersView({
       />
       <AddProviderSheet
         open={adding}
+        notice={notice}
         onOpenChange={setAdding}
         providers={providers}
         busy={busy}

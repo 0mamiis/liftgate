@@ -201,6 +201,8 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string, w
             (report) => {
               if (!owns()) return;
               const quota = report.providers.find((p) => p.provider_id === id) ?? null;
+              // A cold cache has no answer yet; the row keeps what it showed.
+              if (cacheOnly && quota === null) return;
               if (quota?.launch_revision && revision && quota.launch_revision !== revision) {
                 // Read with a profile this snapshot does not show: a new snapshot reads again,
                 // and so does a recheck shortly after, in case the profile changed back.
@@ -295,17 +297,22 @@ function useProviderQuotas(targets: readonly Target[], gatewayVersion: string, w
     };
   }, [watching, warmIds, unsupported, targets, read]);
 
+  // Instances the gateway refreshes on its own; the rest are re-read after turns and resets.
+  const backgroundIds = targets
+    .filter(({ id, account }) => rows[id]?.account === account && rows[id]?.quota?.background_refresh === true)
+    .map(({ id }) => id).join("\n");
+
   const refresh = useCallback(() => {
     if (targets.length > 0) read(targets, true, true);
   }, [targets, read]);
   /** A background re-read of `ids` (every provider when absent). */
   const refreshQuietly = useCallback(
     (ids?: ReadonlySet<string>) => {
-      const scheduled = new Set(warmIds.split("\n"));
+      const scheduled = new Set(backgroundIds.split("\n"));
       const list = targets.filter(({id}) => !scheduled.has(id) && (!ids || ids.has(id)));
       if (list.length > 0) read(list, true, false);
     },
-    [targets, read, warmIds],
+    [targets, read, backgroundIds],
   );
 
   return { rows, unsupported, forcing: forcing > 0, refresh, refreshQuietly };
@@ -348,7 +355,8 @@ function turnsOf(client: GatewayClient): ClientTurns {
 
 /**
  * Reads a provider again after turns on it finish (its call count moves), so a balance never
- * stays at its pre-turn value while the other CLIs are left alone. Each provider is read
+ * stays at its pre-turn value while the other CLIs are left alone. Instances the gateway refreshes
+ * in the background are left to it. Each provider is read
  * after a short grace period, at most once a minute while turns keep coming. A turn too recent for
  * the read that fires stays unread for the next one. The bookkeeping outlives the panel, so
  * turns that finish while another view is open are read when the panel comes back.

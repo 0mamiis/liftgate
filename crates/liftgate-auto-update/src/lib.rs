@@ -485,6 +485,24 @@ impl Fleet {
             report.status = SweepStatus::Cancelled;
             return report;
         }
+        if !self.initialized {
+            // Installed versions are read once, even while the gateway is busy, so the
+            // dashboard shows them before the first idle sweep.
+            let (lg, agy) = backend.probe_lg_and_agy(switches).await;
+            self.probed =
+                probe_all_targets_concurrently(lg, async { agy }, backend.child_supervisor()).await;
+            self.initialized = true;
+            publish_backend_summary(
+                backend,
+                switches,
+                &cached_ledger,
+                &self.probed,
+                cli_overrides,
+                opts,
+                false,
+                None,
+            );
+        }
         if !AutoUpdateTarget::ALL
             .into_iter()
             .any(|t| cli_overrides.effective_enabled(t, switches))
@@ -495,12 +513,6 @@ impl Fleet {
         if !gate.is_idle() {
             report.busy(gate.busy_reason());
             return report;
-        }
-        if !self.initialized {
-            let (lg, agy) = backend.probe_lg_and_agy(switches).await;
-            self.probed =
-                probe_all_targets_concurrently(lg, async { agy }, backend.child_supervisor()).await;
-            self.initialized = true;
         }
         let probed = &mut self.probed;
 

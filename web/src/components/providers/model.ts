@@ -47,8 +47,8 @@ export function traffic(active: readonly TaskSnapshot[], recent: readonly TaskSn
 
 export const isLive = (task: Pick<TaskSnapshot, "finished_at_unix_ms">): boolean => task.finished_at_unix_ms === null;
 
-/** The client a turn came from; turns not yet attributed count as `unknown`. */
-export const clientOf = (task: Pick<TaskSnapshot, "harness_profile">): string => task.harness_profile ?? "unknown";
+/** The client a turn came from; turns with no detected client share the empty id, shown as Unknown. */
+export const clientOf = (task: Pick<TaskSnapshot, "harness_profile">): string => task.harness_profile ?? "";
 
 export function liveRequests(tasks: ReadonlyArray<Pick<TaskSnapshot, "provider_id" | "finished_at_unix_ms">>): Map<string, number> {
   const counts = new Map<string, number>();

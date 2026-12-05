@@ -391,6 +391,9 @@ pub enum CliError {
     #[error("provider `{id}` signs in through its own CLI, not an API key")]
     ProviderUsesCliLogin { id: String, command: &'static str },
 
+    #[error("provider `{id}` was created elsewhere while this command ran; run it again")]
+    ProviderIdTaken { id: String },
+
     #[error("provider connectivity test failed")]
     ProviderProbe {
         #[source]

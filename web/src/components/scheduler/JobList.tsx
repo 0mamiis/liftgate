@@ -80,15 +80,18 @@ function PolicyEditor({
   job: Job;
   /** Schedule in words, shown beside the enable switch. */
   summary: React.ReactNode;
-  /** Jobs sharing this job's group, itself included. */
+  /** Jobs that follow their group's default, this one included. */
   siblings: number;
   overridden: boolean;
-  readOnly: boolean;
+  /** Why edits are off, if they are. */
+  readOnly: string | null;
   onSave: (edit: Edit) => Promise<void>;
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.scheduler;
   const fleet = id === "auto-update";
+  // Session cleanup frees the idle sessions upgrades wait for: always on, at least hourly.
+  const essential = id === "session-cleanup";
   const policy = job.policy;
   const [scope, setScope] = useState<"task" | "group">(fleet || overridden ? "task" : "group");
   const [period, setPeriod] = useState(String(policy.period_secs));
@@ -101,9 +104,10 @@ function PolicyEditor({
   }, [policy.period_secs, policy.jitter_secs]);
 
   const min = fleet ? 300 : 15;
+  const max = essential ? 3600 : 86400;
   const p = Number(period);
   const j = Number(jitter);
-  const valid = Number.isInteger(p) && p >= min && p <= 86400 && Number.isInteger(j) && j >= 0 && j <= Math.min(p, 3600);
+  const valid = Number.isInteger(p) && p >= min && p <= max && Number.isInteger(j) && j >= 0 && j <= Math.min(p, 3600);
   const dirty = p !== policy.period_secs || j !== policy.jitter_secs;
   const submit = async (edit: Edit) => {
     setSaving(true);
@@ -118,11 +122,11 @@ function PolicyEditor({
   };
   const apply = (next: Policy) =>
     submit(scope === "group" ? { type: "group", id: job.group, policy: next } : { type: "task", id, policy: next });
-  const locked = readOnly || saving;
+  const locked = readOnly !== null || saving;
   return (
     <form
       className="flex flex-col gap-3"
-      title={readOnly ? t.readOnly : undefined}
+      title={readOnly ?? undefined}
       onSubmit={(e) => {
         e.preventDefault();
         if (valid && dirty) void apply({ ...policy, period_secs: p, jitter_secs: j });
@@ -132,12 +136,12 @@ function PolicyEditor({
         <div className="min-w-0">{summary}</div>
         <Switch
           checked={policy.enabled}
-          disabled={locked}
+          disabled={locked || essential}
           label={t.editor.enabled}
           onChange={(enabled) => void apply({ ...policy, enabled })}
         />
       </div>
-      {!fleet && siblings > 1 && (
+      {!fleet && !overridden && siblings > 1 && (
         <Segmented
           value={scope}
           onChange={setScope}
@@ -156,7 +160,7 @@ function PolicyEditor({
             type="number"
             inputMode="numeric"
             min={min}
-            max={86400}
+            max={max}
             value={period}
             disabled={locked}
             onChange={(e) => setPeriod(e.target.value)}
@@ -184,7 +188,8 @@ function PolicyEditor({
           </Button>
         )}
       </div>
-      {dirty && !valid && <p className="lg-hint m-0 text-warn">{t.editor.range(min, 86400)}</p>}
+      {essential && <p className="lg-hint m-0">{t.editor.essential}</p>}
+      {dirty && !valid && <p className="lg-hint m-0 text-warn">{t.editor.range(min, max)}</p>}
       {error && (
         <p className="m-0 text-[12px] text-err" role="alert">
           {error}
@@ -252,7 +257,8 @@ function JobPanel({
   job: Job;
   report: SchedulerReport;
   timeOf: (ms: number) => string;
-  readOnly: boolean;
+  /** Why edits are off, if they are. */
+  readOnly: string | null;
   onSave: (edit: Edit) => Promise<void>;
 }): React.JSX.Element {
   const { m } = useI18n();
@@ -260,7 +266,7 @@ function JobPanel({
   const { config, jobs } = report.wheel;
   const fleet = id === "auto-update";
   const overridden = config.overrides[id] !== undefined;
-  const siblings = Object.values(jobs).filter((j) => j.group === job.group).length;
+  const siblings = Object.entries(jobs).filter(([other, j]) => j.group === job.group && config.overrides[other] === undefined).length;
   const { period_secs, jitter_secs } = job.policy;
   const tone = outcomeTone(job.last);
   const why = isProblem(job.last) ? reasonsOf(job.details) : [];
@@ -332,7 +338,8 @@ export function JobList({
   focus: string;
   setFocus: (id: string) => void;
   timeOf: (ms: number) => string;
-  readOnly: boolean;
+  /** Why edits are off, if they are. */
+  readOnly: string | null;
   onSave: (edit: Edit) => Promise<void>;
 }): React.JSX.Element {
   const { m } = useI18n();

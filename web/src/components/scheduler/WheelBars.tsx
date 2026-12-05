@@ -77,6 +77,14 @@ export function WheelBars({
   const width = Math.max(MIN_WIDTH, useWidth(box, 720));
   const [animate, setAnimate] = useState(false);
   useEffect(() => setAnimate(!reducedMotion()), []);
+  // SMIL times count from when the svg was created, so a replay starts its animations itself.
+  const replayGroup = useRef<SVGGElement>(null);
+  useEffect(() => {
+    if (!animate) return;
+    for (const el of replayGroup.current?.querySelectorAll<SVGAnimationElement>("animate, animateMotion") ?? []) {
+      el.beginElementAt(Number(el.dataset.delay ?? 0));
+    }
+  }, [animate, replay?.key]);
 
   const drawn = rings(wheel, tick);
   const bins = occupancy(wheel, drawn.length);
@@ -231,21 +239,21 @@ export function WheelBars({
           </g>
         )}
         {replay && (
-          <g key={replay.key} fill="none" stroke="var(--lg-accent)">
+          <g key={replay.key} ref={replayGroup} fill="none" stroke="var(--lg-accent)">
             {move && <path d={move} strokeWidth={1.5} markerEnd="url(#lg-bar-arrow)" />}
             {pulse && (
               <circle cx={pulse[0]} cy={pulse[1]} r={8} strokeWidth={1.5}>
                 {animate && (
                   <>
-                    <animate attributeName="r" from="4" to="12" dur="0.9s" begin="0.4s" repeatCount="2" fill="freeze" />
-                    <animate attributeName="opacity" from="1" to="0" dur="0.9s" begin="0.4s" repeatCount="2" fill="freeze" />
+                    <animate attributeName="r" from="4" to="12" dur="0.9s" begin="indefinite" data-delay="0.4" repeatCount="2" fill="freeze" />
+                    <animate attributeName="opacity" from="1" to="0" dur="0.9s" begin="indefinite" data-delay="0.4" repeatCount="2" fill="freeze" />
                   </>
                 )}
               </circle>
             )}
             {move && animate && (
               <circle r={3.5} fill="var(--lg-accent)" stroke="none">
-                <animateMotion dur="0.8s" repeatCount="1" fill="freeze" path={move} />
+                <animateMotion dur="0.8s" begin="indefinite" repeatCount="1" fill="freeze" path={move} />
               </circle>
             )}
           </g>

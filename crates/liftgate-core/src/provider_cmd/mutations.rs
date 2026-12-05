@@ -141,7 +141,8 @@ pub(super) async fn add_provider(
         })
         .transpose()?;
 
-    let id = match args.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_id = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id = match explicit_id {
         Some(raw) => parse_provider_id(raw)?,
         None => {
             let driver = explicit_driver
@@ -248,8 +249,18 @@ pub(super) async fn add_provider(
     };
 
     let saved_profile = profile.clone();
-    reg.upsert_provider(profile, secret_to_store)
-        .map_err(registry_error)?;
+    if explicit_id.is_none() {
+        // The dashboard may have taken the chosen ID while a key was being typed: never overwrite.
+        if !reg
+            .create_provider(profile, secret_to_store)
+            .map_err(registry_error)?
+        {
+            return Err(CliError::ProviderIdTaken { id: id.to_string() });
+        }
+    } else {
+        reg.upsert_provider(profile, secret_to_store)
+            .map_err(registry_error)?;
+    }
     if args.make_active {
         reg.set_active_provider(&id).map_err(registry_error)?;
     }

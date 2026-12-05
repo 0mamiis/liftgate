@@ -631,21 +631,28 @@ pub(super) async fn handle_scheduler<B: AcpBackend>(
     };
     tokio::task::spawn_blocking(move || {
         let Some(service) = registry.scheduler.get() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            let message = "the scheduler has not started".to_owned();
+            return telemetry_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scheduler_unavailable",
+                message,
+            );
         };
         if let Some(edit) = edit
             && let Err(err) = service.edit(edit)
         {
             use crate::scheduler::EditError;
-            let status = match &err {
-                EditError::Disabled => StatusCode::CONFLICT,
-                EditError::Rejected => StatusCode::BAD_REQUEST,
+            let (status, kind) = match &err {
+                EditError::Disabled => (StatusCode::CONFLICT, "scheduler_disabled"),
+                EditError::Rejected | EditError::Essential => {
+                    (StatusCode::BAD_REQUEST, "invalid_scheduler_edit")
+                }
                 EditError::Persist(cause) => {
                     tracing::error!(error = ?cause, "cannot save scheduler.json");
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    (StatusCode::INTERNAL_SERVER_ERROR, "scheduler_save_failed")
                 }
             };
-            return (status, err.to_string()).into_response();
+            return telemetry_error(status, kind, err.to_string());
         }
         Json(service.snapshot()).into_response()
     })

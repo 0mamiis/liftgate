@@ -294,7 +294,10 @@ async fn scheduler_strictly_skips_checks_while_busy_then_sweeps_and_respawns_whe
     let busy = fleet.sweep(&backend, overrides, &stop, &opts).await;
     assert_eq!(busy.status, SweepStatus::DeferredBusy);
     assert!(busy.reason.is_some());
-    assert!(!fleet.initialized);
+    assert!(
+        fleet.initialized,
+        "the first sweep reads versions even while busy"
+    );
     assert_eq!(backend.agy_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.lg_checks.load(Ordering::SeqCst), 0);
     assert_eq!(backend.handoffs.load(Ordering::SeqCst), 0);

@@ -37,9 +37,9 @@ function useReason(): (task: Routed) => string {
 
 function Stat({ value, label }: { value: number; label: string }): React.JSX.Element {
   return (
-    <div className="min-w-12">
+    <div className="flex min-w-12 flex-col-reverse gap-1">
+      <dt className="text-[11.5px] text-fg-3">{label}</dt>
       <dd className="lg-num m-0 text-[22px] leading-none font-semibold text-fg">{value}</dd>
-      <dt className="mt-1 text-[11.5px] text-fg-3">{label}</dt>
     </div>
   );
 }

@@ -83,7 +83,7 @@ test("traffic keeps each routed turn once, newest first, and wires clients to in
   expect(routed.map((t) => t.task_id)).toEqual(["5", "2", "1"]);
   expect(links(routed).map((l) => [l.client, l.provider, l.count, l.live])).toEqual([
     ["codex", "agy", 2, true],
-    ["unknown", "openai", 1, false],
+    ["", "openai", 1, false],
   ]);
   expect(routeCounts(routed)).toEqual({ explicit: 1, session_pin: 1, default: 1 });
   expect(routeCounts([task("9", "agy")])).toBeNull();
