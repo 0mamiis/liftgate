@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-06
+
 ### Added
 
 - The Providers dashboard is an instance flow. Its tabs are grouped by how instances sign in: **Sign in** (Antigravity, Codex, Grok), **Official API key** (OpenAI, Anthropic, Gemini at their own endpoints) and **Custom** (instances on a URL of your choosing, which used to sit under the vendor whose API they speak). Each tab draws the gateway, the kind and each of its instances, with dots moving along the wire of an instance while it answers a request, the default marked and a details panel for the selected instance. **Add instance** ends each list, and **Add provider** offers the same three groups; a custom URL starts from an empty endpoint.
