@@ -22,6 +22,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 struct Session {
     root: std::path::PathBuf,
     opened: Option<(LoginSessionId, LoginStatus)>,
+    /// Set once the instance exists: from then on a cancel no longer stops the sign-in.
+    committed: std::sync::atomic::AtomicBool,
 }
 
 impl Session {
@@ -30,24 +32,36 @@ impl Session {
         let opened = raw
             .and_then(LoginSessionId::parse)
             .and_then(|id| login::load(&root, &id).map(|status| (id, status)));
-        Self { root, opened }
+        Self {
+            root,
+            opened,
+            committed: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    /// Records `state`, unless the dashboard has cancelled the session meanwhile.
+    /// Records `state`; a cancelled sign-in reports nothing but that.
     fn record(&self, state: LoginState, message: Option<String>) {
         let Some((id, base)) = &self.opened else {
             return;
         };
-        if !self.cancelled() {
+        if state == LoginState::Cancelled || !self.cancelled() {
             let _ = login::save(&self.root, id, &base.clone().at(state, message));
         }
     }
 
+    /// Whether the dashboard has cancelled the sign-in while it can still stop.
     fn cancelled(&self) -> bool {
-        self.opened
-            .as_ref()
-            .and_then(|(id, _)| login::load(&self.root, id))
-            .is_some_and(|s| s.state == LoginState::Cancelled)
+        !self.committed.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .opened
+                .as_ref()
+                .is_some_and(|(id, _)| login::is_cancelled(&self.root, id))
+    }
+
+    /// The instance exists, signed in: a cancel no longer undoes that.
+    fn commit(&self) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -130,6 +144,10 @@ impl LoginRun<'_> {
         secret: SecretInput,
     ) -> Result<ProviderLoginReport, CliError> {
         let id = profile.id.clone();
+        // Cancelled before its terminal ran it: nothing has started yet.
+        if self.session.cancelled() {
+            return Err(CliError::LoginCancelled { id: id.to_string() });
+        }
         if self.new_instance && !self.reg.can_create(&profile).map_err(registry_error)? {
             return Err(CliError::ProviderExists { id: id.to_string() });
         }
@@ -169,8 +187,12 @@ impl LoginRun<'_> {
                     return Err(err);
                 }
             }
-            if profile.driver == ProviderDriverKind::CodexAppServer && !self.new_instance {
-                select_codex_cli_auth(self.reg, profile.clone())?;
+            if matches!(
+                profile.driver,
+                ProviderDriverKind::CodexAppServer | ProviderDriverKind::GrokAcp
+            ) && !self.new_instance
+            {
+                select_cli_auth(self.reg, profile.clone())?;
             }
             format!(
                 "{}{} login",
@@ -202,11 +224,12 @@ impl LoginRun<'_> {
             return Err(CliError::LoginCancelled { id: id.to_string() });
         }
         if self.new_instance {
-            if !self
+            let created = self
                 .reg
                 .create_signed_in(profile.clone(), secret_to_store)
-                .map_err(registry_error)?
-            {
+                .inspect_err(|_| self.discard(&profile, dir.as_deref()))
+                .map_err(registry_error)?;
+            if !created {
                 self.discard(&profile, dir.as_deref());
                 return Err(CliError::ProviderExists { id: id.to_string() });
             }
@@ -223,6 +246,7 @@ impl LoginRun<'_> {
                 .upsert_provider(profile.clone(), secret_to_store)
                 .map_err(registry_error)?;
         }
+        self.session.commit();
         let mut sync = self.link.sync_local_change().await;
         let mut note = None;
         let test = if self.args.no_test {

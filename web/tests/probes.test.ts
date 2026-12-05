@@ -17,6 +17,14 @@ test("SSE frames split across reads come out whole, once", () => {
   expect(second.rest).toBe('data: {"partial"');
 });
 
+test("a CRLF split between two reads still ends one line, not a frame", () => {
+  const first = splitSseFrames("event: response.output_text.delta\r");
+  expect(first.frames).toEqual([]);
+  const second = splitSseFrames(`${first.rest}\ndata: {"delta":"Hi"}\r\n\r\n`);
+  expect(second.frames).toEqual([{ event: "response.output_text.delta", data: '{"delta":"Hi"}' }]);
+  expect(second.rest).toBe("");
+});
+
 test("a Responses stream names its task, streams text and reasoning, then ends", () => {
   const events = (data: object): ProbeEvent[] =>
     probeEvents("openai_responses", { event: "message", data: JSON.stringify(data) });

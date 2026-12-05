@@ -18,7 +18,6 @@ pub mod affinity;
 pub mod continuation;
 pub mod conversation;
 pub mod error;
-pub mod login;
 pub mod persist;
 pub mod registry;
 

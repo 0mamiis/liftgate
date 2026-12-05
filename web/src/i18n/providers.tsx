@@ -88,7 +88,7 @@ const zh = {
     signIn: "它自己的登录与数据目录",
     key: "保存的 API Key",
     shared: (ids: string) => `与它共用账号的 ${ids}，仍保持登录`,
-    customDir: "你指定的登录目录",
+    customDir: "它所用的登录目录（不是它自己的）",
     own: (cli: string) => `你本机 ${cli} 自己的登录，以及其他实例`,
     others: "其他实例",
     clients: (id: string) =>
@@ -99,7 +99,7 @@ const zh = {
   removedWith: {
     deleted: (id: string) => `已删除 ${id} 和它的登录数据。`,
     shared: (id: string, by: string) => `已删除 ${id}；它的登录目录还在被 ${by} 使用，已保留。`,
-    custom: (id: string, path: string) => `已删除 ${id}；你指定的目录 ${path} 已保留。`,
+    custom: (id: string, path: string) => `已删除 ${id}；${path} 不是它自己的目录，已保留。`,
     kept: (id: string, path: string) => `已删除 ${id}；登录数据保留在 ${path}。`,
     failed: (id: string, path: string) => `已删除 ${id}，但没能删除它的登录数据 ${path}，可以手动删除。`,
   },
@@ -424,7 +424,7 @@ const en: ProvidersMessages = {
     signIn: "Its own sign-in and data directory",
     key: "Its stored API key",
     shared: (ids) => `${ids}, on the same account, signed in`,
-    customDir: "The sign-in directory you chose",
+    customDir: "The sign-in directory it uses, not its own",
     own: (cli) => `Your own ${cli} sign-in and every other instance`,
     others: "Every other instance",
     clients: (id) =>
@@ -435,7 +435,7 @@ const en: ProvidersMessages = {
   removedWith: {
     deleted: (id) => `Deleted ${id} and its sign-in.`,
     shared: (id, by) => `Deleted ${id}; ${by} still signs in with its directory, so it was kept.`,
-    custom: (id, path) => `Deleted ${id}; the directory you chose, ${path}, was kept.`,
+    custom: (id, path) => `Deleted ${id}; ${path} is not its own directory, so it was kept.`,
     kept: (id, path) => `Deleted ${id}; its sign-in stays in ${path}.`,
     failed: (id, path) => `Deleted ${id}, but its sign-in in ${path} could not be deleted; delete it by hand.`,
   },

@@ -296,7 +296,7 @@ pub(super) async fn handle_login_status<B: AcpBackend>(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match tokio::task::spawn_blocking(move || login::load(&root, &id)).await {
+    match tokio::task::spawn_blocking(move || login::status(&root, &id)).await {
         Ok(Some(status)) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(status),
@@ -325,8 +325,12 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
         return StatusCode::NOT_FOUND.into_response();
     };
     let cancelled = tokio::task::spawn_blocking(move || {
-        let status = login::load(&root, &id)?;
-        if status.state.is_final() {
+        let status = login::status(&root, &id)?;
+        // Done, or past the point where its instance exists: too late to cancel.
+        if status.state.is_final() || status.state == LoginState::Testing {
+            return Some(status);
+        }
+        if login::cancel(&root, &id).is_err() {
             return Some(status);
         }
         // Only a sign-in under way has made its new instance's directory: one still waiting has
@@ -334,11 +338,6 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
         let made_dir = status.new_instance
             && status.driver.uses_isolated_state_dir()
             && status.state != LoginState::Waiting;
-        let status = status.at(
-            LoginState::Cancelled,
-            Some("cancelled from the dashboard".to_owned()),
-        );
-        let _ = login::save(&root, &id, &status);
         // Read from disk: the sign-in may have saved the instance a moment ago, before this
         // gateway reloaded, and then takes it out again itself once it sees the cancel.
         if made_dir
@@ -348,7 +347,7 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
             let dir = liftgate_provider_instances::provider_instance_dir(&root, &provider);
             let _ = std::fs::remove_dir_all(dir);
         }
-        Some(status)
+        login::status(&root, &id)
     })
     .await;
     match cancelled {

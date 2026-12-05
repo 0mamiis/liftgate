@@ -956,6 +956,7 @@ async fn removing_an_instance_with_purge_deletes_only_its_own_sign_in() {
     let own = add("agy-gone", None);
     let shared = add("agy-src", None);
     add("agy-src-fork", Some(shared.clone()));
+    let kept = add("agy-keep", None);
     let app = build_router(state.clone());
     let remove = |id: &'static str, purge: bool| {
         let app = app.clone();
@@ -990,9 +991,12 @@ async fn removing_an_instance_with_purge_deletes_only_its_own_sign_in() {
     assert_eq!(source["outcome"], "shared");
     assert_eq!(source["shared_with"], "agy-src-fork");
     assert!(shared.join("token").exists());
-    // Without `purge`, the last user's directory stays where it is.
-    assert_eq!(remove("agy-src-fork", false).await["outcome"], "kept");
+    // Nor does the fork delete it: it is not the fork's own.
+    assert_eq!(remove("agy-src-fork", true).await["outcome"], "custom");
     assert!(shared.join("token").exists());
+    // Without `purge`, an instance's own directory stays where it is.
+    assert_eq!(remove("agy-keep", false).await["outcome"], "kept");
+    assert!(kept.join("token").exists());
     // A built-in is reset; it has no directory of its own to settle.
     assert_eq!(remove("openai", true).await, Value::Null);
     let _ = std::fs::remove_dir_all(&dir);

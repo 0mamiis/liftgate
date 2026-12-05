@@ -164,17 +164,17 @@ impl RegistryInner {
                 .keys
                 .get(p.id.as_str())
                 .map(|key| SignIn::Key(PROCESS_HASH_KEY.hash_one(key))),
+            // agy keeps its sign-in in the home it runs in: one without a home of its own (a
+            // `--gemini-dir`, a directory the person chose) signs in to the user's own account.
+            ApiKeySource::None if p.driver == ProviderDriverKind::AgyAcp => {
+                let dir = self.resolved_data_dir(p);
+                let root = self.state_root();
+                let home =
+                    liftgate_provider_instances::agy_home(p, dir.as_deref(), root.as_deref());
+                Some(SignIn::Login(p.driver, home.map(|h| h.dir().to_path_buf())))
+            }
             ApiKeySource::None if p.driver.uses_isolated_state_dir() => {
-                if p.driver == ProviderDriverKind::AgyAcp
-                    && liftgate_provider_instances::has_agy_state_dir_arg(p)
-                {
-                    // A relative `--gemini-dir` depends on the child's working directory.
-                    liftgate_provider_instances::absolute_agy_state_dirs(p)
-                        .next()
-                        .map(|dir| SignIn::Login(p.driver, Some(clean_lexical_path(dir))))
-                } else {
-                    Some(SignIn::Login(p.driver, self.resolved_data_dir(p)))
-                }
+                Some(SignIn::Login(p.driver, self.resolved_data_dir(p)))
             }
             ApiKeySource::None => None,
         }
@@ -306,8 +306,8 @@ pub enum RemovedStateDir {
     Kept(PathBuf),
     /// Kept: another instance signs in with this directory, or with one inside or around it.
     Shared { dir: PathBuf, by: ProviderId },
-    /// Kept: a directory of the person's choosing, or a symlink, rather than an instance
-    /// directory the gateway manages.
+    /// Kept: a directory of the person's choosing, another instance's, or a symlink, rather than
+    /// the instance's own.
     Custom(PathBuf),
 }
 
@@ -821,7 +821,7 @@ impl ProviderRegistry {
         if ProviderId::is_builtin_id_or_alias(removed.id.as_str()) {
             return Ok(None);
         }
-        let (dir, managed, peer) = {
+        let (dir, own, peer) = {
             let guard = self.read_guard();
             let Some(dir) = guard.resolved_data_dir(removed) else {
                 return Ok(None);
@@ -839,9 +839,11 @@ impl ProviderRegistry {
                     })
                 })
                 .map(|p| p.id.clone());
-            let managed =
-                liftgate_provider_instances::is_managed_dir(guard.state_root().as_deref(), &dir);
-            (dir, managed, peer)
+            // Only its own directory: one the person chose, or another instance's, is kept.
+            let own = guard
+                .state_root()
+                .is_some_and(|root| dir == provider_instance_dir(&root, &removed.id));
+            (dir, own, peer)
         };
         // Read without following a symlink: a linked directory is never deleted through its link.
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
@@ -849,7 +851,7 @@ impl ProviderRegistry {
         };
         let settled = if let Some(by) = peer {
             RemovedStateDir::Shared { dir, by }
-        } else if !managed || !meta.is_dir() {
+        } else if !own || !meta.is_dir() {
             RemovedStateDir::Custom(dir)
         } else if !delete {
             RemovedStateDir::Kept(dir)
@@ -1118,9 +1120,10 @@ impl ProviderRegistry {
                 let eff_opt = p.optimization.as_ref().unwrap_or(&opt_policy);
                 let auth_configured = guard.auth_configured(p);
                 let data_dir = guard.resolved_data_dir(p);
-                let managed_state = data_dir.as_deref().is_some_and(|dir| {
-                    liftgate_provider_instances::is_managed_dir(state_root.as_deref(), dir)
-                });
+                let managed_state = state_root
+                    .as_deref()
+                    .zip(data_dir.as_deref())
+                    .is_some_and(|(root, dir)| dir == provider_instance_dir(root, &p.id));
                 ProviderTelemetrySummary {
                     id: p.id.as_str().to_owned(),
                     display_name: if p.display_name.is_empty() {
@@ -1991,7 +1994,8 @@ mod tests {
         );
         assert!(kept_dir.join("token").exists());
 
-        // A fork signs in with its source's directory: the first to go leaves it to the other.
+        // A fork signs in with its source's directory: the source leaves it to the fork, and the
+        // fork never deletes a directory that is not its own.
         let (source, source_dir) = add(agy_instance("agy-src"));
         let mut fork = agy_instance("agy-src-fork");
         fork.data_dir = Some(source_dir.clone());
@@ -2006,9 +2010,19 @@ mod tests {
         assert!(source_dir.join("token").exists());
         assert_eq!(
             remove(&fork, true),
-            Some(RemovedStateDir::Deleted(source_dir.clone()))
+            Some(RemovedStateDir::Custom(source_dir.clone()))
         );
-        assert!(!source_dir.exists());
+        assert!(source_dir.join("token").exists());
+
+        // Nor a directory named after another instance that the person pointed it at.
+        let mut reused = agy_instance("agy-reused");
+        reused.data_dir = Some(own_dir.clone());
+        let (reused, _) = add(reused);
+        assert_eq!(
+            remove(&reused, true),
+            Some(RemovedStateDir::Custom(own_dir.clone()))
+        );
+        assert!(own_dir.join("token").exists());
 
         // A directory of the person's choosing stays.
         let mut chosen = agy_instance("agy-chosen");

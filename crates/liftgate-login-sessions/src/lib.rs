@@ -2,14 +2,17 @@
 //! `lg provider login … --session <id>`; that run records how the sign-in goes in a small file
 //! under `<state root>/logins/`, and the gateway reads it back for the page. A file holds the
 //! instance, the step reached and a short message, never a credential.
+//!
+//! A cancel is a mark of its own (`<id>.cancelled`), so that the sign-in's next update never
+//! writes over it. It stops the sign-in until the sign-in has created its instance; from
+//! [`LoginState::Testing`] on, the instance exists whatever the page asks.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use liftgate_provider_registry::persist::{PersistError, write_json_private};
 use liftgate_types::provider::{ProviderDriverKind, ProviderId};
 use serde::{Deserialize, Serialize};
-
-use crate::persist::{PersistError, write_json_private};
 
 /// The directory of session files, under the state root.
 const DIR: &str = "logins";
@@ -17,6 +20,8 @@ const DIR: &str = "logins";
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 /// Session files older than this are removed when a new session starts.
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+/// The message of a session cancelled from the dashboard.
+const CANCELLED: &str = "cancelled from the dashboard";
 
 /// Random identifier of one sign-in session: 32 lowercase hex digits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,7 +63,7 @@ pub enum LoginState {
     Waiting,
     /// The CLI's own sign-in (or the key prompt) runs in the terminal.
     SigningIn,
-    /// Signed in; the instance is being tested.
+    /// Signed in, and a new instance created; it is being tested. Too late to cancel.
     Testing,
     /// Signed in, tested and enabled.
     Ready,
@@ -151,7 +156,45 @@ pub fn load(state_root: &Path, id: &LoginSessionId) -> Option<LoginStatus> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Removes session files last written more than a day ago.
+fn cancel_path(state_root: &Path, id: &LoginSessionId) -> PathBuf {
+    state_root
+        .join(DIR)
+        .join(format!("{}.cancelled", id.as_str()))
+}
+
+/// Marks session `id` cancelled.
+pub fn cancel(state_root: &Path, id: &LoginSessionId) -> std::io::Result<()> {
+    let path = cancel_path(state_root, id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, b"")
+}
+
+/// Whether session `id` has been marked cancelled.
+#[must_use]
+pub fn is_cancelled(state_root: &Path, id: &LoginSessionId) -> bool {
+    cancel_path(state_root, id).exists()
+}
+
+/// Session `id` as the page sees it: its record, and cancelled once marked so, unless the
+/// sign-in had already created its instance.
+#[must_use]
+pub fn status(state_root: &Path, id: &LoginSessionId) -> Option<LoginStatus> {
+    let status = load(state_root, id)?;
+    let stoppable = matches!(status.state, LoginState::Waiting | LoginState::SigningIn);
+    Some(if stoppable && is_cancelled(state_root, id) {
+        LoginStatus {
+            state: LoginState::Cancelled,
+            message: Some(CANCELLED.to_owned()),
+            ..status
+        }
+    } else {
+        status
+    })
+}
+
+/// Removes session files and marks last written more than a day ago.
 pub fn sweep(state_root: &Path) {
     let Ok(entries) = std::fs::read_dir(state_root.join(DIR)) else {
         return;
@@ -198,6 +241,26 @@ mod tests {
             load(&root, &id).is_some(),
             "a fresh session survives a sweep"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_stops_a_sign_in_until_its_instance_exists() {
+        let root = std::env::temp_dir().join(format!("lg-login-{}", uuid::Uuid::new_v4()));
+        let id = LoginSessionId::new();
+        let agy = ProviderId::try_new("agy-5").unwrap();
+        let waiting = LoginStatus::waiting(&agy, ProviderDriverKind::AgyAcp, true);
+        save(&root, &id, &waiting).unwrap();
+        assert!(!is_cancelled(&root, &id));
+        cancel(&root, &id).unwrap();
+        assert!(is_cancelled(&root, &id));
+        assert_eq!(status(&root, &id).unwrap().state, LoginState::Cancelled);
+        // The sign-in's next update does not undo it...
+        save(&root, &id, &waiting.clone().at(LoginState::SigningIn, None)).unwrap();
+        assert_eq!(status(&root, &id).unwrap().state, LoginState::Cancelled);
+        // ...but once its instance exists, the page sees what became of it.
+        save(&root, &id, &waiting.at(LoginState::Testing, None)).unwrap();
+        assert_eq!(status(&root, &id).unwrap().state, LoginState::Testing);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

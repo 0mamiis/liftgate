@@ -31,9 +31,9 @@ and instances that share an account labelled. Select an instance for its
 sign-in, launch command and SDK URL, settings, clients and quota, and to make it
 the default, test, fork, edit, disable or delete it. **Delete** asks first and
 lists what goes: the instance, its stored key and its own sign-in directory
-(`~/.liftgate/providers/<id>`, deleted once its backend has stopped). A directory
-another instance still signs in with, or one you chose, stays, and your own CLI
-sign-in is never touched. The editor stores keys (write-only), picks models from
+(`~/.liftgate/providers/<id>`, deleted once nothing of it runs any more). A
+directory another instance still signs in with, or any directory that is not the
+instance's own, stays, and your own CLI sign-in is never touched. The editor stores keys (write-only), picks models from
 the endpoint's live catalog and resets built-in providers. The **Routing** view (`#/routing`) shows which instance each
 recent request reached and which rule chose it. `lg top` shows the default
 provider and optimization mode in its header.
@@ -43,7 +43,7 @@ provider and optimization mode in its header.
 ![The Antigravity instances of the Providers page, agy-2 answering a request (demo data).](assets/provider-instance-flow.png)
 
 1. Open **Providers**, pick the **Antigravity** tab and choose **Add instance** at the end of its list (or **Add provider**, then **Antigravity**). Keep the suggested ID, such as `agy-2`, or type one, and choose **Sign in and create**. The instance gets a login directory of its own, `~/.liftgate/providers/agy-2`, and never reuses another instance's account. The default provider stays unchanged.
-2. On a same-origin loopback dashboard a terminal opens on the gateway host and runs `lg provider login agy-2 --driver agy_acp`, which starts the official `agy acp --login`; complete Google's sign-in there. The dialog follows each step. The instance is created only once that sign-in succeeds and `agy usage` answers for it: close the terminal or choose **Cancel sign-in** and nothing is created. On a remote or headless gateway, run the displayed command on the gateway host. Profiles with a custom command, arguments, proxy or state path also use the CLI. Codex and Grok instances sign in the same way, with `codex login` in their own `CODEX_HOME` or `grok login` in their own `GROK_HOME`, and only count as signed in once `codex login status` or `grok whoami` says so.
+2. On a same-origin loopback dashboard a terminal opens on the gateway host and runs `lg provider login agy-2 --driver agy_acp`, which starts the official `agy acp --login`; complete Google's sign-in there. The dialog follows each step. The instance is created only once that sign-in succeeds and `agy usage` answers for it: close the terminal or choose **Cancel sign-in** and nothing is created. On a remote or headless gateway, run the displayed command on the gateway host. Profiles with a custom command, arguments, proxy or state path also use the CLI. Codex and Grok instances sign in the same way, with `codex login` in their own `CODEX_HOME` or `grok login` in their own `GROK_HOME`, and only count as signed in once `codex login status` or `grok whoami` says so (Grok Build 2 or later).
 3. Every sign-in, from the dashboard or `lg provider login`, ends with a test, and an instance that fails it is disabled at once (the default provider stays on and the failure is reported). **Test** runs the same check any time: an agy instance must start a session; Codex and Grok instances must be signed in according to `codex login status` and `grok whoami`; an API instance's endpoint must answer with its key. The CLI owns the login: the gateway never inspects tokens. An agy instance starts its session in its own home, so its test fails until it is signed in there.
 4. Route a client with `lg cx -P agy-2`, or select **Make default** for new unpinned requests. Open the instance directly at `#/providers/agy-2`. While it answers requests, dots move along its wire and its row shows **Answering** with a count.
 5. **Read quota** queries just this instance: `agy usage --json`, run in the instance's own home, reads its own account, never the default one.

@@ -85,9 +85,12 @@ const MAX_LOCAL_CONTINUATION_STEPS: usize = 8;
 
 pub use liftgate_provider_registry::{
     ProviderRegistry, ProviderRegistryError, ProviderSnapshot, RemovedStateDir,
-    ResolvedProvider as ResolvedRequestProvider, RouteHints, StoredResponseContinuation, login,
+    ResolvedProvider as ResolvedRequestProvider, RouteHints, StoredResponseContinuation,
     resolve_data_dir_against,
 };
+
+/// Dashboard sign-in sessions, shared with `lg provider login`.
+pub use liftgate_login_sessions as login;
 
 /// Gateway-side provider registry: the persisted [`ProviderRegistry`] (profiles, credentials,
 /// session pins, continuation stores) plus runtime-only resources owned by this process — the

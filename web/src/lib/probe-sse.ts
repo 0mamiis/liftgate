@@ -10,7 +10,9 @@ export const MAX_SSE_PENDING_CHARS = 1 << 20;
 
 /** Splits the complete frames off `buffer`, returning the unfinished rest to wait for more bytes. */
 export function splitSseFrames(buffer: string): { frames: SseFrame[]; rest: string } {
-  const text = buffer.replace(/\r\n?/g, "\n");
+  // A final "\r" may be the first half of a "\r\n" still on its way: it waits for the next bytes.
+  const held = buffer.endsWith("\r") ? "\r" : "";
+  const text = buffer.slice(0, buffer.length - held.length).replace(/\r\n?/g, "\n");
   const frames: SseFrame[] = [];
   let start = 0;
   for (;;) {
@@ -26,7 +28,7 @@ export function splitSseFrames(buffer: string): { frames: SseFrame[]; rest: stri
     }
     if (data.length > 0) frames.push({ event, data: data.join("\n") });
   }
-  return { frames, rest: text.slice(start) };
+  return { frames, rest: text.slice(start) + held };
 }
 
 const str = (value: unknown): string | null => (typeof value === "string" ? value : null);

@@ -438,7 +438,9 @@ fn normalize_cli_data_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     normalize_cli_data_dir_with_base(dir, cwd.as_deref())
 }
 
-pub(super) fn select_codex_cli_auth(
+/// After a CLI sign-in, a Codex or Grok profile signs in with that login: a key it had, stored
+/// or named, is dropped.
+pub(super) fn select_cli_auth(
     reg: &liftgate_server::provider_runtime::ProviderRuntimeRegistry,
     mut profile: ProviderProfileConfig,
 ) -> Result<(), CliError> {
@@ -748,7 +750,7 @@ mod tests {
             .unwrap();
         assert!(reg.has_stored_key(&stored_id));
 
-        select_codex_cli_auth(&reg, stored_prof).unwrap();
+        select_cli_auth(&reg, stored_prof).unwrap();
         let after_stored = reg.profile(&stored_id).unwrap();
         assert_eq!(after_stored.auth, ApiKeySource::None);
         assert!(!reg.has_stored_key(&stored_id));
@@ -769,7 +771,7 @@ mod tests {
         };
         reg.upsert_provider(env_prof.clone(), None).unwrap();
 
-        select_codex_cli_auth(&reg, env_prof).unwrap();
+        select_cli_auth(&reg, env_prof).unwrap();
         let after_env = reg.profile(&env_id).unwrap();
         assert_eq!(after_env.auth, ApiKeySource::None);
         let (resolved_env, _) = reg

@@ -1082,6 +1082,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-login-sessions"
+version = "0.3.19"
+dependencies = [
+ "liftgate-provider-registry",
+ "liftgate-types",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "liftgate-media-retention"
 version = "0.3.19"
 dependencies = [
@@ -1196,6 +1207,7 @@ dependencies = [
  "liftgate-executable-path",
  "liftgate-grounding-redirect",
  "liftgate-launcher-history",
+ "liftgate-login-sessions",
  "liftgate-media-retention",
  "liftgate-provider-http",
  "liftgate-provider-instances",
