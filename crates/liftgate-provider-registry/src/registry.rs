@@ -13,7 +13,7 @@ use liftgate_types::config::{ModelId, ProxyUrl};
 use liftgate_types::provider::{
     ApiKeySource, OptimizationMode, OptimizationPolicy, ProviderCapabilities, ProviderDriverKind,
     ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
-    ProviderRouteSpec,
+    ProviderRouteSource, ProviderRouteSpec,
 };
 use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ use crate::error::ProviderRegistryError;
 use crate::files;
 use crate::persist::{read_json_strict, write_json_private};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredCredentialsFile {
     #[serde(default)]
     keys: BTreeMap<String, String>,
@@ -37,7 +37,7 @@ struct StoredCredentialsFile {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RegistryInner {
     config: ProviderRegistryConfig,
     credentials: StoredCredentialsFile,
@@ -47,6 +47,63 @@ struct RegistryInner {
 }
 
 impl RegistryInner {
+    fn reserved_dirs(&self) -> std::collections::HashSet<PathBuf> {
+        self.config
+            .providers
+            .iter()
+            .flat_map(|p| {
+                self.resolved_data_dir(p).into_iter().chain(
+                    liftgate_provider_instances::absolute_agy_state_dirs(p).map(clean_lexical_path),
+                )
+            })
+            .collect()
+    }
+
+    fn state_dir_occupied(
+        path: PathBuf,
+        reserved: &std::collections::HashSet<PathBuf>,
+    ) -> Result<bool, ProviderRegistryError> {
+        if reserved.contains(&path) {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(ProviderRegistryError::ReadStateFile { path, source }),
+        }
+    }
+
+    fn fresh_instance_id(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        let root = self.state_root();
+        let taken: std::collections::HashSet<_> = self
+            .config
+            .providers
+            .iter()
+            .map(|p| p.id.as_str())
+            .chain(self.credentials.keys.keys().map(String::as_str))
+            .collect();
+        let reserved = self.reserved_dirs();
+        let prefix = driver.default_instance_id_prefix();
+        for n in 2..=65_535 {
+            let Ok(id) = ProviderId::try_new(format!("{prefix}-{n}")) else {
+                break;
+            };
+            if taken.contains(id.as_str()) {
+                continue;
+            }
+            if let Some(root) = &root
+                && Self::state_dir_occupied(provider_instance_dir(root, &id), &reserved)?
+            {
+                continue;
+            }
+            return Ok(id);
+        }
+        Err(ProviderRegistryError::InstanceLimit)
+    }
+
     fn readiness(&self, profile: &ProviderProfileConfig) -> ProviderReadiness {
         ProviderReadiness::derive(profile.enabled, self.auth_configured(profile))
     }
@@ -117,6 +174,8 @@ impl RegistryInner {
 #[derive(Clone, Debug)]
 pub struct ResolvedProvider {
     pub profile: ProviderProfileConfig,
+    /// The routing rule that chose `profile`.
+    pub route: ProviderRouteSource,
     pub capabilities: ProviderCapabilities,
     pub optimization: OptimizationPolicy,
     pub api_key: Option<String>,
@@ -165,6 +224,8 @@ pub struct ProviderSnapshot {
 /// Thread-safe provider registry with owner-only credential vault and cross-turn state stores.
 pub struct ProviderRegistry {
     inner: RwLock<RegistryInner>,
+    /// Orders snapshot persistence and reload across writers without blocking read-only routing.
+    file_mutation: Mutex<()>,
     /// Model lists discovered live from HTTP providers' model endpoints (not persisted).
     discovered: RwLock<HashMap<ProviderId, Vec<ProviderModelEntry>>>,
     continuations: Mutex<ResponseContinuationStore>,
@@ -195,6 +256,7 @@ impl ProviderRegistry {
     #[must_use]
     pub fn in_memory(config: ProviderRegistryConfig, default_proxy: Option<ProxyUrl>) -> Self {
         Self {
+            file_mutation: Mutex::default(),
             inner: RwLock::new(RegistryInner {
                 config: config.normalized(),
                 credentials: StoredCredentialsFile::default(),
@@ -241,6 +303,7 @@ impl ProviderRegistry {
         let credentials =
             read_json_strict::<StoredCredentialsFile>(&credentials_path)?.unwrap_or_default();
         Ok(Self {
+            file_mutation: Mutex::default(),
             inner: RwLock::new(RegistryInner {
                 config,
                 credentials,
@@ -273,9 +336,49 @@ impl ProviderRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Serializes writers of `providers.json` / `credentials.json` (and reloads) without
+    /// blocking readers of the in-memory state.
+    fn lock_files(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.file_mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Applies `change` to the newest on-disk state while holding the file lock, writes what
+    /// changed and only then publishes it. An edit another process saved since the last load is
+    /// kept, a failed write leaves the running registry unchanged, and a state file that no
+    /// longer parses is reported instead of being overwritten.
+    fn commit<T>(
+        &self,
+        change: impl FnOnce(&mut RegistryInner) -> Result<T, ProviderRegistryError>,
+    ) -> Result<T, ProviderRegistryError> {
+        let _files = self.lock_files();
+        let mut next = self.read_guard().clone();
+        if let Some(path) = &next.providers_path
+            && let Some(config) = read_json_strict::<ProviderRegistryConfig>(path)?
+        {
+            next.config = config.normalized();
+        }
+        if let Some(path) = &next.credentials_path {
+            // As on reload: a deleted vault holds no keys.
+            next.credentials = read_json_strict::<StoredCredentialsFile>(path)?.unwrap_or_default();
+        }
+        let (config, credentials) = (next.config.clone(), next.credentials.clone());
+        let out = change(&mut next)?;
+        if next.credentials != credentials {
+            persist(next.credentials_write())?;
+        }
+        if next.config != config {
+            persist(next.providers_write())?;
+        }
+        *self.write_guard() = next;
+        Ok(out)
+    }
+
     /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
     /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
     pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
+        let _files = self.lock_files();
         let (prov_path, cred_path) = {
             let guard = self.read_guard();
             let Some(prov_path) = guard.providers_path.clone() else {
@@ -316,10 +419,13 @@ impl ProviderRegistry {
         self.read_guard().effective_proxy(profile)
     }
 
-    #[must_use]
-    pub fn next_default_instance_id(&self, driver: ProviderDriverKind) -> ProviderId {
-        let guard = self.read_guard();
-        driver.next_default_instance_id(guard.config.providers.iter().map(|p| p.id.as_str()))
+    /// Suggests an unused ID without adopting another account's retained state directory.
+    /// Suggestions are advisory. Dashboard creates check again while holding the mutation lock.
+    pub fn fresh_instance_id(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        self.read_guard().fresh_instance_id(driver)
     }
 
     #[must_use]
@@ -357,18 +463,16 @@ impl ProviderRegistry {
 
     /// Makes `id` the default for requests without an explicit route or session pin.
     pub fn set_active_provider(&self, id: &ProviderId) -> Result<(), ProviderRegistryError> {
-        let to_write = {
-            let mut guard = self.write_guard();
-            let profile = guard.config.get(id).ok_or_else(|| unknown_provider(id))?;
+        self.commit(|next| {
+            let profile = next.config.get(id).ok_or_else(|| unknown_provider(id))?;
             if !profile.enabled {
                 return Err(ProviderRegistryError::ProviderDisabled {
                     provider_id: id.as_str().to_owned(),
                 });
             }
-            guard.config.active_provider = id.clone();
-            guard.providers_write()
-        };
-        persist(to_write)
+            next.config.active_provider = id.clone();
+            Ok(())
+        })
     }
 
     /// Replaces the global optimization policy (`Optimized` / `Passthrough` / `Custom`).
@@ -376,12 +480,10 @@ impl ProviderRegistry {
         &self,
         policy: OptimizationPolicy,
     ) -> Result<(), ProviderRegistryError> {
-        let to_write = {
-            let mut guard = self.write_guard();
-            guard.config.optimization = policy;
-            guard.providers_write()
-        };
-        persist(to_write)
+        self.commit(|next| {
+            next.config.optimization = policy;
+            Ok(())
+        })
     }
 
     /// Enables or disables `id`. The active provider cannot be disabled.
@@ -390,10 +492,9 @@ impl ProviderRegistry {
         id: &ProviderId,
         enabled: bool,
     ) -> Result<(), ProviderRegistryError> {
-        let to_write = {
-            let mut guard = self.write_guard();
-            let is_active = &guard.config.active_provider == id;
-            let profile = guard
+        self.commit(|next| {
+            let is_active = &next.config.active_provider == id;
+            let profile = next
                 .config
                 .get_mut(id)
                 .ok_or_else(|| unknown_provider(id))?;
@@ -403,61 +504,103 @@ impl ProviderRegistry {
                 });
             }
             profile.enabled = enabled;
-            guard.providers_write()
-        };
-        persist(to_write)
+            Ok(())
+        })
+    }
+
+    /// Creates a fresh profile without adopting a removed instance's on-disk login.
+    pub fn add_driver_instance(
+        &self,
+        driver: ProviderDriverKind,
+    ) -> Result<ProviderId, ProviderRegistryError> {
+        self.commit(|next| {
+            let id = next.fresh_instance_id(driver)?;
+            next.config
+                .upsert(liftgate_provider_instances::new_instance(
+                    id.clone(),
+                    driver,
+                ));
+            Ok(id)
+        })
     }
 
     /// Inserts or replaces `profile`. `secret`: `None` keeps the vault, `Some("")` removes the
     /// stored key, anything else stores it (trimmed) in `credentials.json`.
     pub fn upsert_provider(
         &self,
-        mut profile: ProviderProfileConfig,
+        profile: ProviderProfileConfig,
         secret: Option<String>,
     ) -> Result<(), ProviderRegistryError> {
-        let (prov_write, cred_write) = {
-            let mut guard = self.write_guard();
+        self.write_profile(profile, secret, false).map(|_| ())
+    }
+
+    /// Returns false if the ID, vault entry or implicit login directory is already occupied.
+    /// A losing create never updates the winning profile or its credentials.
+    pub fn create_provider(
+        &self,
+        profile: ProviderProfileConfig,
+        secret: Option<String>,
+    ) -> Result<bool, ProviderRegistryError> {
+        self.write_profile(profile, secret, true)
+    }
+
+    fn write_profile(
+        &self,
+        mut profile: ProviderProfileConfig,
+        secret: Option<String>,
+        create: bool,
+    ) -> Result<bool, ProviderRegistryError> {
+        self.commit(|next| {
+            if create {
+                if next.config.get(&profile.id).is_some()
+                    || next.credentials.keys.contains_key(profile.id.as_str())
+                {
+                    return Ok(false);
+                }
+                if profile.uses_default_isolated_dir()
+                    && profile.explicit_data_dir().is_none()
+                    && let Some(dir) = next.resolved_data_dir(&profile)
+                    && RegistryInner::state_dir_occupied(dir, &next.reserved_dirs())?
+                {
+                    return Ok(false);
+                }
+            }
+            if !profile.enabled && profile.id == next.config.active_provider {
+                return Err(ProviderRegistryError::ActiveProviderCannotBeDisabled {
+                    provider_id: profile.id.as_str().to_owned(),
+                });
+            }
             if let Some(explicit) = profile.explicit_data_dir() {
-                profile.data_dir = Some(guard.normalize_explicit_data_dir(explicit));
+                profile.data_dir = Some(next.normalize_explicit_data_dir(explicit));
             }
             let id = profile.id.as_str().to_owned();
-            guard.config.upsert(profile);
-            let cred_write = match secret {
-                Some(sec) => {
-                    let trimmed = sec.trim();
-                    if trimmed.is_empty() {
-                        guard.credentials.keys.remove(&id);
-                    } else {
-                        guard.credentials.keys.insert(id, trimmed.to_owned());
-                    }
-                    guard.credentials_write()
+            next.config.upsert(profile);
+            if let Some(secret) = secret {
+                let trimmed = secret.trim();
+                if trimmed.is_empty() {
+                    next.credentials.keys.remove(&id);
+                } else {
+                    next.credentials.keys.insert(id, trimmed.to_owned());
                 }
-                None => None,
-            };
-            (guard.providers_write(), cred_write)
-        };
-        persist(cred_write)?;
-        persist(prov_write)
+            }
+            Ok(true)
+        })
     }
 
     /// Removes a custom provider, or resets a built-in one to factory defaults, and clears its
     /// stored secret. Returns `false` when there was nothing to remove.
     pub fn remove_provider(&self, id: &ProviderId) -> Result<bool, ProviderRegistryError> {
-        let (prov_write, cred_write) = {
-            let mut guard = self.write_guard();
-            let had_cred = guard.credentials.keys.remove(id.as_str()).is_some();
-            let before_len = guard.config.providers.len();
-            guard.config.providers.retain(|p| &p.id != id);
-            let removed_profile = guard.config.providers.len() != before_len;
+        self.commit(|next| {
+            let had_cred = next.credentials.keys.remove(id.as_str()).is_some();
+            let before_len = next.config.providers.len();
+            next.config.providers.retain(|p| &p.id != id);
+            let removed_profile = next.config.providers.len() != before_len;
             if !removed_profile && !had_cred {
                 return Ok(false);
             }
-            guard.config = std::mem::take(&mut guard.config).normalized();
-            (guard.providers_write(), guard.credentials_write())
-        };
-        persist(cred_write)?;
-        persist(prov_write)?;
-        Ok(true)
+            next.config = std::mem::take(&mut next.config).normalized();
+            Ok(true)
+        })
     }
 
     /// Resolves the provider for a request: an explicit `/p/<spec>` or `x-liftgate-provider`
@@ -491,11 +634,15 @@ impl ProviderRegistry {
             .optimization_header
             .and_then(OptimizationPolicy::from_slug);
         let route_opt = route.as_ref().and_then(|r| r.optimization.clone());
-        let explicit_provider = route.and_then(|r| r.provider).or(header_provider);
+        let explicit_provider = match (route.and_then(|r| r.provider), header_provider) {
+            (Some(id), _) => Some((id, ProviderRouteSource::Path)),
+            (None, Some(id)) => Some((id, ProviderRouteSource::Header)),
+            (None, None) => None,
+        };
 
         let guard = self.read_guard();
-        let (target_id, pinned_opt, explicit) = match explicit_provider {
-            Some(id) => (id, None, true),
+        let (target_id, pinned_opt, source) = match explicit_provider {
+            Some((id, source)) => (id, None, source),
             None => {
                 let pinned = if hints.session_keys.is_empty() {
                     None
@@ -506,9 +653,13 @@ impl ProviderRegistry {
                     Some((pinned_id, opt))
                         if guard.config.get(&pinned_id).is_some_and(|p| p.enabled) =>
                     {
-                        (pinned_id, Some(opt), false)
+                        (pinned_id, Some(opt), ProviderRouteSource::SessionPin)
                     }
-                    _ => (guard.config.active_provider.clone(), None, false),
+                    _ => (
+                        guard.config.active_provider.clone(),
+                        None,
+                        ProviderRouteSource::Default,
+                    ),
                 }
             }
         };
@@ -534,12 +685,13 @@ impl ProviderRegistry {
         Ok((
             ResolvedProvider {
                 profile,
+                route: source,
                 capabilities,
                 optimization,
                 api_key,
                 effective_proxy,
             },
-            explicit,
+            source.is_explicit(),
         ))
     }
 
@@ -896,11 +1048,7 @@ pub fn resolve_data_dir_against(base: &Path, dir: &Path) -> PathBuf {
     clean_lexical_path(&joined)
 }
 
-/// Returns the isolated per-instance state directory under `state_root` for `id`.
-#[must_use]
-pub fn provider_instance_dir(state_root: &Path, id: &ProviderId) -> PathBuf {
-    state_root.join("providers").join(id.as_str())
-}
+pub use liftgate_provider_instances::provider_instance_dir;
 
 /// Random process-local key for opaque provider revisions and signature scopes.
 static PROCESS_HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
@@ -1041,6 +1189,7 @@ mod tests {
             .unwrap();
         assert!(explicit);
         assert_eq!(first.profile.id, ProviderId::openai());
+        assert_eq!(first.route, ProviderRouteSource::Path);
         reg.record_session_affinity(&keys, &first, true);
 
         let (pinned, explicit) = reg
@@ -1051,9 +1200,18 @@ mod tests {
             .unwrap();
         assert!(!explicit);
         assert_eq!(pinned.profile.id, ProviderId::openai());
+        assert_eq!(pinned.route, ProviderRouteSource::SessionPin);
 
         let (fresh, _) = reg.resolve(&RouteHints::default()).unwrap();
         assert_eq!(fresh.profile.id, ProviderId::agy());
+        assert_eq!(fresh.route, ProviderRouteSource::Default);
+        let (named, _) = reg
+            .resolve(&RouteHints {
+                provider_header: Some("openai"),
+                ..RouteHints::default()
+            })
+            .unwrap();
+        assert_eq!(named.route, ProviderRouteSource::Header);
     }
 
     #[test]
@@ -1202,13 +1360,120 @@ mod tests {
     }
 
     #[test]
-    fn next_default_instance_id_and_data_dir_persistence_round_trip() {
+    fn concurrent_driver_instances_skip_retained_state_and_survive_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("lg-instance-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("providers").join("agy-2"))?;
+        let reg = ProviderRegistry::load_from_dir(&root, &ModelId::fallback_primary(), None)?;
+        let driver = ProviderDriverKind::AgyAcp;
+        let mut claimed =
+            liftgate_provider_instances::new_instance(ProviderId::try_new("other")?, driver);
+        claimed.data_dir = Some(root.join("providers/agy-3"));
+        reg.upsert_provider(claimed, None)?;
+        let mut legacy =
+            liftgate_provider_instances::new_instance(ProviderId::try_new("legacy")?, driver);
+        legacy.command_args = vec![format!(
+            "--gemini_dir={}",
+            root.join("providers/agy-4").display()
+        )];
+        reg.upsert_provider(legacy, None)?;
+        let suggestion = reg.fresh_instance_id(driver)?;
+        assert_eq!(suggestion.as_str(), "agy-5");
+        for n in 2..5 {
+            let reserved = ProviderId::try_new(format!("agy-{n}"))?;
+            assert!(!reg.create_provider(
+                liftgate_provider_instances::new_instance(reserved.clone(), driver),
+                Some("test-only".into())
+            )?);
+            assert!(!reg.has_stored_key(&reserved));
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let reg = &reg;
+                scope.spawn(move || assert!(reg.add_driver_instance(driver).is_ok()));
+            }
+        });
+        // A form opened before quick-create cannot overwrite its winner or attach a key.
+        let mut stale = liftgate_provider_instances::new_instance(suggestion.clone(), driver);
+        stale.display_name = "stale form".to_owned();
+        assert!(!reg.create_provider(stale, Some("test-only".into()))?);
+        assert!(!reg.has_stored_key(&suggestion));
+        assert!(
+            reg.profile(&suggestion)
+                .is_some_and(|p| p.display_name != "stale form")
+        );
+        let reloaded = ProviderRegistry::load_from_dir(&root, &ModelId::fallback_primary(), None)?;
+        for n in 5..9 {
+            let id = ProviderId::try_new(format!("agy-{n}"))?;
+            assert!(
+                reloaded
+                    .profile(&id)
+                    .is_some_and(|p| p.uses_default_isolated_dir())
+            );
+        }
+        assert_eq!(reloaded.active_provider(), ProviderId::agy());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_upsert_cannot_disable_the_active_provider() {
+        let reg = ProviderRegistry::in_memory(ProviderRegistryConfig::default(), None);
+        let mut active = reg
+            .config_snapshot()
+            .get(&reg.active_provider())
+            .cloned()
+            .unwrap();
+        active.enabled = false;
+        let err = reg.upsert_provider(active, None).unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderRegistryError::ActiveProviderCannotBeDisabled { .. }
+        ));
+    }
+
+    #[test]
+    fn writes_start_from_disk_and_never_replace_a_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("lg-commit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load =
+            || ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
+        let (ours, theirs) = (load(), load());
+        // Another process (say `lg provider add`) saves an instance after we loaded.
+        let added_elsewhere = theirs
+            .add_driver_instance(ProviderDriverKind::AgyAcp)
+            .unwrap();
+        let added_here = ours
+            .add_driver_instance(ProviderDriverKind::AgyAcp)
+            .unwrap();
+        assert_ne!(added_elsewhere, added_here);
+        let saved = load();
+        assert!(saved.profile(&added_elsewhere).is_some() && saved.profile(&added_here).is_some());
+
+        // A hand edit that no longer parses is reported; neither the file nor memory changes.
+        let providers = dir.join(files::PROVIDERS);
+        std::fs::write(&providers, b"{ not json").unwrap();
+        let codex = ProviderId::codex_app_server();
+        let err = ours.set_provider_enabled(&codex, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderRegistryError::CorruptStateFile { .. }
+        ));
+        assert_eq!(std::fs::read(&providers).unwrap(), b"{ not json");
+        assert!(ours.profile(&codex).unwrap().enabled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_instance_id_and_data_dir_persistence_round_trip() {
         let dir = std::env::temp_dir().join(format!("lg-persist-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let reg =
             ProviderRegistry::load_from_dir(&dir, &ModelId::fallback_primary(), None).unwrap();
 
-        let next_id = reg.next_default_instance_id(ProviderDriverKind::CodexAppServer);
+        let next_id = reg
+            .fresh_instance_id(ProviderDriverKind::CodexAppServer)
+            .unwrap();
         assert_eq!(next_id.as_str(), "codex-app-server-2");
 
         let explicit_dir = dir.join("explicit-codex");
@@ -1225,7 +1490,8 @@ mod tests {
 
         reg.upsert_provider(profile, None).unwrap();
         assert_eq!(
-            reg.next_default_instance_id(ProviderDriverKind::CodexAppServer)
+            reg.fresh_instance_id(ProviderDriverKind::CodexAppServer)
+                .unwrap()
                 .as_str(),
             "codex-app-server-3"
         );
