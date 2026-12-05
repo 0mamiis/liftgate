@@ -869,23 +869,25 @@ async fn telemetry_snapshot_does_not_borrow_default_agy_models_for_unspawned_ins
 
 #[tokio::test]
 async fn cancelling_a_sign_in_removes_only_a_directory_no_saved_instance_names() {
-    use liftgate_server::provider_runtime::login::{self, LoginSessionId, LoginStatus};
+    use liftgate_server::provider_runtime::login::{self, LoginSessionId, LoginState, LoginStatus};
     let dir = std::env::temp_dir().join(format!("lg-cancel-login-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let MultiInstanceFixture { state, .. } =
         build_multi_instance_state(ProviderRegistryConfig::default(), Some(&dir));
     let registry = state.telemetry.provider_registry();
     let app = build_router(state.clone());
-    // Sign-ins of new instances, each in a directory it has started to fill.
-    let begin = |id: &str| {
+    // Sign-ins of new instances, each in the directory it made, or in `state` before that.
+    let begin_at = |id: &str, state: LoginState| {
         let provider = ProviderId::try_new(id).unwrap();
         let session = LoginSessionId::default();
-        let waiting = LoginStatus::waiting(&provider, ProviderDriverKind::AgyAcp, true);
-        login::save(&dir, &session, &waiting).unwrap();
+        let status =
+            LoginStatus::waiting(&provider, ProviderDriverKind::AgyAcp, true).at(state, None);
+        login::save(&dir, &session, &status).unwrap();
         let home = liftgate_provider_instances::provider_instance_dir(&dir, &provider);
         std::fs::create_dir_all(&home).unwrap();
         (session, provider, home)
     };
+    let begin = |id: &str| begin_at(id, LoginState::SigningIn);
     let cancel = |session: LoginSessionId| {
         let app = app.clone();
         async move {
@@ -924,6 +926,11 @@ async fn cancelling_a_sign_in_removes_only_a_directory_no_saved_instance_names()
     assert!(registry.profile(&raced_id).is_none());
     assert_eq!(cancel(raced).await["state"], "cancelled");
     assert!(raced_home.exists());
+
+    // A sign-in still waiting has made nothing: a directory of its ID is another sign-in's.
+    let (waiting, _, other_home) = begin_at("agy-taken", LoginState::Waiting);
+    assert_eq!(cancel(waiting).await["state"], "cancelled");
+    assert!(other_home.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

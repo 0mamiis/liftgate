@@ -134,18 +134,30 @@ impl LoginRun<'_> {
             return Err(CliError::ProviderExists { id: id.to_string() });
         }
         let cli_login = self.uses_cli_login(&profile)?;
-        self.session.record(LoginState::SigningIn, None);
         let dir = self.reg.resolved_data_dir(&profile);
-        let mut secret_to_store = None;
-        let auth_source = if cli_login {
-            if let Some(dir) = &dir {
-                liftgate_provider_instances::ensure_instance_dir(dir).map_err(|source| {
+        if cli_login && let Some(dir) = &dir {
+            // A new instance's directory is made by its own sign-in: one already there is
+            // another sign-in's, of the same ID, that got there first.
+            let made = if self.new_instance {
+                liftgate_provider_instances::claim_instance_dir(dir)
+            } else {
+                liftgate_provider_instances::ensure_instance_dir(dir)
+            };
+            made.map_err(|source| {
+                if source.kind() == std::io::ErrorKind::AlreadyExists {
+                    CliError::ProviderExists { id: id.to_string() }
+                } else {
                     CliError::StateIo {
                         path: dir.clone(),
                         source,
                     }
-                })?;
-            }
+                }
+            })?;
+        }
+        // From here on the directory is this sign-in's to fill, or to remove when cancelled.
+        self.session.record(LoginState::SigningIn, None);
+        let mut secret_to_store = None;
+        let auth_source = if cli_login {
             match self.cli_sign_in(&profile, dir.as_deref()).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -452,17 +464,8 @@ fn cli_command(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     if let Some(dir) = dir {
-        match profile.driver {
-            ProviderDriverKind::CodexAppServer => {
-                cmd.env("CODEX_HOME", dir);
-            }
-            ProviderDriverKind::GrokAcp => {
-                cmd.env("GROK_HOME", dir);
-            }
-            ProviderDriverKind::AgyAcp
-            | ProviderDriverKind::OpenAiResponses
-            | ProviderDriverKind::AnthropicMessages
-            | ProviderDriverKind::GoogleGemini => {}
+        for var in liftgate_provider_instances::state_dir_vars(profile.driver) {
+            cmd.env(var, dir);
         }
     }
     for &key in liftgate_proxy_env::OUTBOUND_PROXY_ENV_KEYS {
@@ -475,8 +478,7 @@ fn cli_command(
     cmd
 }
 
-/// Runs a status command quietly: whether it succeeded and what it printed (bounded).
-/// Runs a status command. One deadline covers its output and its exit, so one that hangs,
+/// Runs a status command quietly: whether it succeeded and what it printed (bounded). One deadline covers its output and its exit, so one that hangs,
 /// holding its output open or not, is killed (on drop) instead of holding up the sign-in.
 async fn capture(mut cmd: tokio::process::Command, limit: Duration) -> Option<(bool, Vec<u8>)> {
     cmd.stdin(Stdio::null())

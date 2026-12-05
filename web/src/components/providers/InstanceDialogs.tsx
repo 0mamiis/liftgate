@@ -91,6 +91,8 @@ export function NewInstanceDialog({
     try {
       const started = await client.startLogin({ driver, provider_id: wanted || undefined });
       if (round.current === mine) setStep({ kind: "session", session: started.session });
+      // Closed meanwhile: nothing would follow this sign-in, so it does not go on.
+      else void client.cancelLogin(started.session).catch(() => {});
     } catch (e) {
       if (round.current !== mine) return;
       if (e instanceof ApiError && e.status === 422) {

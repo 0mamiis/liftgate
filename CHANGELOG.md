@@ -27,7 +27,7 @@ All notable changes to this project will be documented in this file.
 
 - Adding an instance from the dashboard no longer creates it before you sign in. It is created only once the official sign-in in the terminal succeeds; a cancelled or failed sign-in creates nothing and removes the login directory it began.
 - Antigravity plan quota reads `agy usage --json` instead of `agy -p /usage`, which opened a browser sign-in whenever the account was signed out. Isolated agy instances report their own quota instead of `unsupported`.
-- Grok instances are isolated with `GROK_HOME`. Grok Build 2 ignores `XDG_CONFIG_HOME`, so every Grok instance used to share the default account. Sign existing Grok instances in again.
+- Grok instances are isolated with `GROK_HOME`, and with `XDG_CONFIG_HOME` for earlier Grok CLIs. Grok Build 2 ignores `XDG_CONFIG_HOME`, so every Grok instance used to share the default account. Sign existing Grok instances in again.
 
 ## [0.3.19] - 2026-12-05
 

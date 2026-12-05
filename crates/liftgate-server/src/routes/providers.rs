@@ -516,8 +516,8 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
 }
 
 /// Settles the directory a removed instance kept its sign-in in. With `purge`, its own
-/// directory is deleted once its `agy` backend has stopped, or [`REMOVED_BACKEND_STOP`] has
-/// passed.
+/// directory is deleted once nothing runs there: its `agy` backend has stopped and no Codex or
+/// Grok turn of it runs. Still running after [`REMOVED_BACKEND_STOP`], it is kept and reported.
 async fn settle_state_dir(
     registry: std::sync::Arc<crate::provider_runtime::ProviderRuntimeRegistry>,
     telemetry: std::sync::Arc<crate::telemetry::TelemetryHub>,
@@ -525,23 +525,31 @@ async fn settle_state_dir(
     purge: bool,
     stopping: Option<tokio::task::JoinHandle<()>>,
 ) -> Value {
+    let mut stopped = true;
     if purge {
         let deadline = tokio::time::Instant::now() + REMOVED_BACKEND_STOP;
         if let Some(stopping) = stopping {
-            let _ = tokio::time::timeout_at(deadline, stopping).await;
+            stopped = tokio::time::timeout_at(deadline, stopping).await.is_ok();
         }
         // A Codex or Grok child lives as long as its turn: wait for those, then drop the
         // sessions they parked again, with their process groups.
-        while telemetry.provider_busy(profile.id.as_str()) && tokio::time::Instant::now() < deadline
-        {
+        while stopped && telemetry.provider_busy(profile.id.as_str()) {
+            stopped = tokio::time::Instant::now() < deadline;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         registry.evict_stateful_provider(profile.id.as_str());
     }
+    let delete = purge && stopped;
     let settled =
-        tokio::task::spawn_blocking(move || registry.settle_removed_state_dir(&profile, purge))
+        tokio::task::spawn_blocking(move || registry.settle_removed_state_dir(&profile, delete))
             .await;
     match settled {
+        // Never deleted under a process that still runs there.
+        Ok(Ok(Some(crate::provider_runtime::RemovedStateDir::Kept(dir)))) if purge => json!({
+            "path": dir.display().to_string(),
+            "outcome": "failed",
+            "error": "the instance was still running there; delete the directory once it stops",
+        }),
         Ok(Ok(Some(settled))) => removed_state_dir_json(&settled),
         Ok(Ok(None)) => Value::Null,
         Ok(Err(crate::provider_runtime::ProviderRegistryError::DeleteStateDir {

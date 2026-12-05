@@ -187,7 +187,8 @@ export function ProviderEditor({
   reset?: (() => void) | null;
   onClose: () => void;
   /** `failed`: why the test after signing in failed, which disabled the instance. */
-  onSaved: (id: string, failed?: string) => void;
+  /** `failed`: why its test failed; `disabled`: whether it was then disabled (never the default). */
+  onSaved: (id: string, failed?: string, disabled?: boolean) => void;
 }): React.JSX.Element {
   const { client } = useGateway();
   const { m } = useI18n();
@@ -295,6 +296,13 @@ export function ProviderEditor({
   const keyMissing = isNew && draft?.authKind === "stored" && !draft.apiKey.trim();
   const validation = issue?.text ?? (keyMissing ? t.needKey : null);
 
+  // The gateway never disables the default provider; it is only reported.
+  const disable = (id: string): Promise<boolean> =>
+    client.setProviderEnabled(id, false).then(
+      () => true,
+      () => false,
+    );
+
   const save = async (andTest: boolean): Promise<void> => {
     if (!draft || !base || validation) return;
     setBusy(true);
@@ -318,8 +326,8 @@ export function ProviderEditor({
       if (signedIn && !andTest) {
         const result = await client.testProvider(profile.id);
         if (!result.ok) {
-          await client.setProviderEnabled(profile.id, false).catch(() => undefined);
-          onSaved(profile.id, `${m.providers.testFail(result.kind)} — ${result.error}`);
+          const disabled = await disable(profile.id);
+          onSaved(profile.id, `${m.providers.testFail(result.kind)} — ${result.error}`, disabled);
         } else {
           onSaved(profile.id);
         }
@@ -331,8 +339,8 @@ export function ProviderEditor({
         const result = await client.testProvider(profile.id);
         setProbe(result);
         if (!result.ok && signedIn) {
-          await client.setProviderEnabled(profile.id, false).catch(() => undefined);
-          setError(t.testedDisabled(profile.id, result.error));
+          const disabled = await disable(profile.id);
+          setError((disabled ? t.testedDisabled : t.testedEnabled)(profile.id, result.error));
         }
         const detail = await client.providerDetail(profile.id).catch(() => null);
         if (detail) {

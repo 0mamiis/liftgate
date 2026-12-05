@@ -13,8 +13,10 @@
 //!   keychains, and never finds the default keychain missing, which makes macOS offer to reset
 //!   the user's keychain. The keychain has no password and never locks by itself: the home's
 //!   owner-only permissions protect it, as they protect `agy`'s own token file.
-//! - **Linux**: without a D-Bus session bus `agy` skips the keyring and keeps the sign-in in its
-//!   file under `HOME`.
+//! - **Linux**: its session bus address connects nowhere (`disabled:`), so `agy` reaches no
+//!   keyring, not even the user's own through the bus D-Bus libraries look for at
+//!   `$XDG_RUNTIME_DIR/bus` when no address is set, and keeps the sign-in in its file under
+//!   `HOME`.
 //! - **Windows** keeps one Credential Manager per account whatever `HOME` says, so an instance
 //!   cannot sign in on its own there: [`ISOLATES_SIGN_IN`] is false.
 //!
@@ -35,15 +37,20 @@ pub const ISOLATES_SIGN_IN: bool = cfg!(any(target_os = "macos", target_os = "li
 pub const KEYCHAIN: &str = "Library/Keychains/liftgate-agy.keychain-db";
 
 /// Variables an isolated `agy` must not inherit: the user's XDG base directories would share
-/// their settings and caches with it, and the session bus would hand it the user's keyring.
+/// their settings and caches with it.
 #[cfg(target_os = "linux")]
 const INHERITED: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
-    "DBUS_SESSION_BUS_ADDRESS",
 ];
+/// The session bus would hand an isolated `agy` the user's keyring. Unset, its address is
+/// looked up again (`$XDG_RUNTIME_DIR/bus`, X11), so it is set to one that connects nowhere.
+#[cfg(target_os = "linux")]
+const NO_SESSION_BUS: &[(&str, &str)] = &[("DBUS_SESSION_BUS_ADDRESS", "disabled:")];
+#[cfg(not(target_os = "linux"))]
+const NO_SESSION_BUS: &[(&str, &str)] = &[];
 /// Variables an isolated `agy` must not inherit: the user's XDG base directories would share
 /// their settings and caches with it, and a fixed CoreFoundation home would point it back at the
 /// user's preferences.
@@ -122,9 +129,11 @@ impl AgyHome {
     /// The environment of every `agy` process of the instance.
     #[must_use]
     pub fn env(&self) -> HomeEnv {
+        let home = ("HOME", self.dir.clone().into_os_string());
+        let bus = NO_SESSION_BUS.iter().map(|&(k, v)| (k, OsString::from(v)));
         HomeEnv {
             remove: INHERITED,
-            set: vec![("HOME", self.dir.clone().into_os_string())],
+            set: std::iter::once(home).chain(bus).collect(),
         }
     }
 
@@ -170,9 +179,9 @@ mod tests {
     #[test]
     fn agy_sees_only_the_home() {
         let env = AgyHome::new("/state/providers/agy-2").env();
-        assert_eq!(
-            env.set,
-            vec![("HOME", OsString::from("/state/providers/agy-2"))]
+        assert!(
+            env.set
+                .contains(&("HOME", OsString::from("/state/providers/agy-2")))
         );
         for key in [
             "XDG_CONFIG_HOME",
@@ -183,8 +192,12 @@ mod tests {
             assert!(env.remove.contains(&key), "{key}");
         }
         assert!(!env.remove.contains(&"HOME"));
+        // Set, not removed: unset, D-Bus libraries would find the user's own bus.
         #[cfg(target_os = "linux")]
-        assert!(env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"));
+        assert!(
+            env.set
+                .contains(&("DBUS_SESSION_BUS_ADDRESS", OsString::from("disabled:")))
+        );
     }
 
     #[test]

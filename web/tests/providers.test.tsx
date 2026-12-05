@@ -137,6 +137,17 @@ test("deleting an instance takes its own sign-in and key, never a shared or chos
   // A directory the person chose stays, even one named like the gateway's own.
   const chosen = removalPlan(profile("codex-work", "codex_app_server", { isolated_state: true, data_dir: "/srv/providers/codex-work" }));
   expect([chosen.ownDir, chosen.customDir, chosen.cli]).toEqual([null, "/srv/providers/codex-work", "codex"]);
+  // Sharing a variable leaves each instance a directory of its own.
+  const env = removalPlan(
+    profile("codex-2", "codex_app_server", {
+      auth_source: "env:OPENAI_API_KEY",
+      isolated_state: true,
+      managed_state: true,
+      data_dir: "/home/me/.liftgate/providers/codex-2",
+      shares_sign_in_with: ["codex-3"],
+    }),
+  );
+  expect([env.ownDir, env.shared]).toEqual(["/home/me/.liftgate/providers/codex-2", []]);
   const keyed = removalPlan(profile("kiro", "anthropic_messages", { auth_source: "stored:vault" }));
   expect(keyed).toEqual({ ownDir: null, customDir: null, storedKey: true, shared: [], cli: null });
 });

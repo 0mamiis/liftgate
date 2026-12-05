@@ -188,6 +188,31 @@ pub fn detach_sign_in(profile: &mut ProviderProfileConfig) {
     }
 }
 
+/// The variables that point a CLI at an instance's state directory: `CODEX_HOME` for Codex;
+/// `GROK_HOME` for Grok Build, and `XDG_CONFIG_HOME` for the Grok CLIs before it.
+#[must_use]
+pub const fn state_dir_vars(driver: ProviderDriverKind) -> &'static [&'static str] {
+    match driver {
+        ProviderDriverKind::CodexAppServer => &["CODEX_HOME"],
+        ProviderDriverKind::GrokAcp => &["GROK_HOME", "XDG_CONFIG_HOME"],
+        ProviderDriverKind::AgyAcp
+        | ProviderDriverKind::OpenAiResponses
+        | ProviderDriverKind::AnthropicMessages
+        | ProviderDriverKind::GoogleGemini => &[],
+    }
+}
+
+/// Makes a new instance's state directory (owner-only on Unix), failing with
+/// [`std::io::ErrorKind::AlreadyExists`] when it is there already: the sign-in that makes it is
+/// the only one that fills or removes it.
+pub fn claim_instance_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(dir)?;
+    ensure_instance_dir(dir)
+}
+
 /// Ensures `dir` exists (and sets `0700` permissions on Unix).
 pub fn ensure_instance_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;

@@ -546,11 +546,15 @@ mod tests {
             &ctx(),
             no_env,
         );
-        assert!(
-            grok_probe
-                .env
-                .iter()
-                .any(|(k, v)| k == "GROK_HOME" && v == "/tmp/grok-2")
-        );
+        // Grok Build reads `GROK_HOME`, earlier Grok CLIs `XDG_CONFIG_HOME`.
+        for var in ["GROK_HOME", "XDG_CONFIG_HOME"] {
+            assert!(
+                grok_probe
+                    .env
+                    .iter()
+                    .any(|(k, v)| k == var && v == "/tmp/grok-2"),
+                "{var}"
+            );
+        }
     }
 }

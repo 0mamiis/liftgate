@@ -255,9 +255,10 @@ export function ProvidersView({
         target={editor}
         reset={reset}
         onClose={() => setEditor(null)}
-        onSaved={(id, failed) => {
+        onSaved={(id, failed, disabled) => {
           reveal(id);
-          showFlash(failed ? { tone: "err", text: t.editor.testedDisabled(id, failed) } : { tone: "ok", text: t.saved(id) });
+          const tested = disabled ? t.editor.testedDisabled : t.editor.testedEnabled;
+          showFlash(failed ? { tone: "err", text: tested(id, failed) } : { tone: "ok", text: t.saved(id) });
         }}
       />
     </>

@@ -185,8 +185,9 @@ export interface RemovalPlan {
 export function removalPlan(
   p: Pick<ProviderTelemetrySummary, "driver" | "data_dir" | "isolated_state" | "managed_state" | "shares_sign_in_with" | "auth_source">,
 ): RemovalPlan {
-  const shared = p.shares_sign_in_with ?? [];
-  // A directory other instances sign in with stays, whoever it belongs to.
+  // A directory other instances sign in with stays, whoever it belongs to. Only a CLI login signs
+  // in with its directory: instances sharing a key or a variable each keep a directory of their own.
+  const shared = credentialOf(p.auth_source).kind === "cli" ? (p.shares_sign_in_with ?? []) : [];
   const dir = p.isolated_state && shared.length === 0 ? (p.data_dir ?? null) : null;
   // Only a directory the gateway made goes; one the person chose stays.
   const managed = dir !== null && p.managed_state === true;

@@ -392,20 +392,21 @@ async fn native_instance_login_requires_local_origin_auth_and_fixed_arguments()
     let root = std::env::temp_dir().join(format!("lg-dashboard-login-{}", uuid::Uuid::new_v4()));
     let (addr, launched, stop, task) = login_gateway(&root).await?;
     let origin = format!("http://{addr}");
-    let created = dashboard_call(
-        addr,
-        "POST",
-        "instances",
-        &origin,
-        "test-key",
-        r#"{"driver":"agy_acp"}"#,
-    )
-    .await?;
+    // An agy instance signs in on its own only where a home keeps its sign-in apart; a Codex
+    // instance does everywhere.
+    let (driver, id, cli) = if liftgate_provider_instances::ISOLATES_SIGN_IN {
+        ("agy_acp", "agy-2", false)
+    } else {
+        ("codex_app_server", "codex-app-server-2", true)
+    };
+    let new = format!(r#"{{"driver":"{driver}"}}"#);
+    let created = dashboard_call(addr, "POST", "instances", &origin, "test-key", &new).await?;
     assert!(
-        created.starts_with("HTTP/1.1 201") && created.contains("agy-2"),
+        created.starts_with("HTTP/1.1 201") && created.contains(id),
         "{created}"
     );
-    let login = r#"{"provider_id":"agy-2"}"#;
+    let login = format!(r#"{{"provider_id":"{id}"}}"#);
+    let login = login.as_str();
     let mut accepted = String::new();
     for (from, key, body, status) in [
         ("https://example.org", "test-key", login, "403"),
@@ -440,8 +441,8 @@ async fn native_instance_login_requires_local_origin_auth_and_fixed_arguments()
         .map_err(|_| "poisoned")?
         .pop()
         .ok_or("nothing launched")?;
-    assert_eq!(launch.provider_id.as_str(), "agy-2");
-    assert!(launch.new_driver.is_none() && !launch.cli);
+    assert_eq!(launch.provider_id.as_str(), id);
+    assert!(launch.new_driver.is_none() && launch.cli == cli);
     let session = format!("login/{}", launch.session.as_str());
     assert!(accepted.contains(launch.session.as_str()));
 
@@ -488,11 +489,21 @@ async fn a_dashboard_sign_in_creates_a_new_instance_only_through_its_own_run()
         Some(liftgate_types::provider::ProviderDriverKind::CodexAppServer)
     );
     assert!(launch.cli);
-    // Nothing exists until the terminal's run signs in; a cancel removes what it began.
+    // Nothing exists until the terminal's run signs in; a cancel removes the directory that run
+    // made once it started signing in.
     let providers = dashboard_call(addr, "GET", "", &origin, "test-key", "").await?;
     assert!(!providers.contains("codex-9"), "{providers}");
     let dir = root.join("providers").join("codex-9");
     std::fs::create_dir_all(&dir)?;
+    {
+        use liftgate_server::provider_runtime::login::{self, LoginState};
+        let waiting = login::load(&root, &launch.session).ok_or("no session")?;
+        login::save(
+            &root,
+            &launch.session,
+            &waiting.at(LoginState::SigningIn, None),
+        )?;
+    }
     let session = format!("login/{}", launch.session.as_str());
     let cancelled = dashboard_call(addr, "DELETE", &session, &origin, "test-key", "").await?;
     assert!(cancelled.contains("\"cancelled\""), "{cancelled}");

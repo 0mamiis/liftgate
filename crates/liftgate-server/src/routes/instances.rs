@@ -308,7 +308,7 @@ pub(super) async fn handle_login_status<B: AcpBackend>(
 }
 
 /// Cancels a sign-in session. A new instance it was signing in is then never created, and the
-/// login directory its sign-in may have started to fill is removed.
+/// login directory its sign-in made is removed.
 pub(super) async fn handle_cancel_login<B: AcpBackend>(
     State(state): State<AppState<B>>,
     Path(session): Path<String>,
@@ -329,6 +329,11 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
         if status.state.is_final() {
             return Some(status);
         }
+        // Only a sign-in under way has made its new instance's directory: one still waiting has
+        // made nothing, and a directory of that name is another sign-in's.
+        let made_dir = status.new_instance
+            && status.driver.uses_isolated_state_dir()
+            && status.state != LoginState::Waiting;
         let status = status.at(
             LoginState::Cancelled,
             Some("cancelled from the dashboard".to_owned()),
@@ -336,7 +341,7 @@ pub(super) async fn handle_cancel_login<B: AcpBackend>(
         let _ = login::save(&root, &id, &status);
         // Read from disk: the sign-in may have saved the instance a moment ago, before this
         // gateway reloaded, and then takes it out again itself once it sees the cancel.
-        if status.new_instance
+        if made_dir
             && let Ok(provider) = ProviderId::try_new(&status.provider_id)
             && registry.saved_on_disk(&provider) == Some(false)
         {
