@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-12-05
+
 ### Added
 
-- Scheduler dashboard (`#/scheduler`): quota warming, idle-session cleanup and auto-update share one timing wheel, with next deadlines, outcomes and the last 128 events. Wheel settings, group defaults and per-job overrides persist in `scheduler.json`; jobs can be paused, resumed and edited inline. A 3D column view shows each level as a strip of slots with jobs standing on them, traces the slots a job has moved through and replays recorded moves.
+- Scheduler dashboard (`#/scheduler`): quota warming, idle-session cleanup and auto-update share one timing wheel, with next deadlines, outcomes and the last 128 events. Wheel settings, group defaults and per-job overrides persist in `scheduler.json`; jobs can be paused, resumed and edited inline, except that session cleanup, which frees the idle sessions upgrades wait for, stays on and runs at least hourly. A 3D column view shows each level as a strip of slots with jobs standing on them, traces the slots a job has moved through and replays recorded moves.
 - Scheduler failures say why. Quota reads keep the gateway's own error message, upgrade sweeps keep each failed target's note, and a crashed job says so. The dashboard shows the reason on the job row, in its panel and beside the wheel, and the activity log can show failures only.
 - The gateway reads eligible CLI plan quotas at startup and then every five minutes plus a random 0–30 seconds, even with no dashboard open. Visible quota panels read the shared cache every 30 seconds without starting a CLI. Set `LIFTGATE_QUOTA_WARMUP=0` to disable background reads.
 - The Providers dashboard lists every instance with its brand mark, endpoint, recent clients and live requests. A row opens a panel for sign-in, launch command and SDK URL, settings, quota and the default switch, also reachable at `#/providers/<id>`. **Add provider** opens a catalog of local CLIs, which can be added more than once, and API providers. A same-origin loopback dashboard can open the official Antigravity login terminal for standard profiles.
@@ -20,7 +22,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Provider changes from the dashboard and `lg provider` start from the files on disk, so an edit saved by the other one meanwhile is kept. A `providers.json` or `credentials.json` that no longer parses is reported and never overwritten, and a failed write changes nothing.
+- Provider changes from the dashboard and `lg provider` start from the files on disk, so an edit saved by the other one meanwhile is kept. A `providers.json` or `credentials.json` that no longer parses is reported and never overwritten, a failed write leaves the running gateway unchanged, and the default provider can no longer be disabled through an edit.
 - Automatic instance IDs and dashboard suggestions skip retained login directories, and a stale dashboard create can no longer overwrite an existing instance or its key.
 - On-demand quota panels refresh after completed turns and quota resets, show the age of the last reading and offer a manual refresh. A link to a deleted instance no longer opens another provider's controls.
 - Codex key-based profiles keep their authentication mode in the suggested login command.
