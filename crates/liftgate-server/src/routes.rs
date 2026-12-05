@@ -336,6 +336,11 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             get(handle_scheduler::<B>).post(handle_scheduler::<B>),
         )
         .route(
+            "/api/telemetry/scheduler/run",
+            post(handle_scheduler_run::<B>),
+        )
+        .route("/api/telemetry/auto-update", post(handle_auto_update::<B>))
+        .route(
             "/api/telemetry/usage/series",
             get(handle_get_usage_series::<B>),
         )
@@ -370,6 +375,10 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             post(handle_native_login::<B>),
         )
         .route(
+            "/api/telemetry/providers/login/{session}",
+            get(handle_login_status::<B>).delete(handle_cancel_login::<B>),
+        )
+        .route(
             "/api/telemetry/providers/upsert",
             post(handle_upsert_provider::<B>),
         )
@@ -384,6 +393,10 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
         .route(
             "/api/telemetry/providers/{provider_id}",
             get(handle_get_provider_detail::<B>),
+        )
+        .route(
+            "/api/telemetry/providers/{provider_id}/fork",
+            post(handle_fork_provider::<B>),
         )
         .route(
             "/api/admin/providers/reload",
@@ -504,7 +517,10 @@ mod dashboard;
 use dashboard::*;
 
 mod instances;
-pub use instances::DashboardLogin;
-use instances::{handle_add_driver_instance, handle_native_login};
+pub use instances::{DashboardLogin, LoginLaunch};
+use instances::{
+    handle_add_driver_instance, handle_cancel_login, handle_fork_provider, handle_login_status,
+    handle_native_login,
+};
 mod providers;
 use providers::*;
