@@ -107,7 +107,8 @@ function PolicyEditor({
   const max = essential ? 3600 : 86400;
   const p = Number(period);
   const j = Number(jitter);
-  const valid = Number.isInteger(p) && p >= min && p <= max && Number.isInteger(j) && j >= 0 && j <= Math.min(p, 3600);
+  const valid =
+    Number.isInteger(p) && p >= min && p <= max && Number.isInteger(j) && j >= 0 && j <= Math.min(p, 3600) && (!essential || p + j <= 3600);
   const dirty = p !== policy.period_secs || j !== policy.jitter_secs;
   const submit = async (edit: Edit) => {
     setSaving(true);
@@ -120,8 +121,10 @@ function PolicyEditor({
       setSaving(false);
     }
   };
+  // A job with its own override only ever edits itself, even if it gained one while open.
+  const target = fleet || overridden ? "task" : scope;
   const apply = (next: Policy) =>
-    submit(scope === "group" ? { type: "group", id: job.group, policy: next } : { type: "task", id, policy: next });
+    submit(target === "group" ? { type: "group", id: job.group, policy: next } : { type: "task", id, policy: next });
   const locked = readOnly !== null || saving;
   return (
     <form

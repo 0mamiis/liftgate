@@ -346,8 +346,8 @@ impl ProviderRegistry {
 
     /// Applies `change` to the newest on-disk state while holding the file lock, writes what
     /// changed and only then publishes it. An edit another process saved since the last load is
-    /// kept, a failed write changes nothing, and a state file that no longer parses is reported
-    /// instead of being overwritten.
+    /// kept, a failed write leaves the running registry unchanged, and a state file that no
+    /// longer parses is reported instead of being overwritten.
     fn commit<T>(
         &self,
         change: impl FnOnce(&mut RegistryInner) -> Result<T, ProviderRegistryError>,
@@ -359,10 +359,9 @@ impl ProviderRegistry {
         {
             next.config = config.normalized();
         }
-        if let Some(path) = &next.credentials_path
-            && let Some(credentials) = read_json_strict::<StoredCredentialsFile>(path)?
-        {
-            next.credentials = credentials;
+        if let Some(path) = &next.credentials_path {
+            // As on reload: a deleted vault holds no keys.
+            next.credentials = read_json_strict::<StoredCredentialsFile>(path)?.unwrap_or_default();
         }
         let (config, credentials) = (next.config.clone(), next.credentials.clone());
         let out = change(&mut next)?;
@@ -565,6 +564,11 @@ impl ProviderRegistry {
                 {
                     return Ok(false);
                 }
+            }
+            if !profile.enabled && profile.id == next.config.active_provider {
+                return Err(ProviderRegistryError::ActiveProviderCannotBeDisabled {
+                    provider_id: profile.id.as_str().to_owned(),
+                });
             }
             if let Some(explicit) = profile.explicit_data_dir() {
                 profile.data_dir = Some(next.normalize_explicit_data_dir(explicit));
@@ -1410,6 +1414,22 @@ mod tests {
         assert_eq!(reloaded.active_provider(), ProviderId::agy());
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn an_upsert_cannot_disable_the_active_provider() {
+        let reg = ProviderRegistry::in_memory(ProviderRegistryConfig::default(), None);
+        let mut active = reg
+            .config_snapshot()
+            .get(&reg.active_provider())
+            .cloned()
+            .unwrap();
+        active.enabled = false;
+        let err = reg.upsert_provider(active, None).unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderRegistryError::ActiveProviderCannotBeDisabled { .. }
+        ));
     }
 
     #[test]

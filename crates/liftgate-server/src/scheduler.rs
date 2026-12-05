@@ -31,8 +31,8 @@ const UPDATE: &str = "auto-update";
 const CLEANUP: &str = "session-cleanup";
 /// Shortest auto-update period a task override may set.
 const MIN_UPDATE_SECS: u32 = 300;
-/// Longest session-cleanup period. Cleanup frees the idle sessions upgrades wait for, so it is
-/// never paused either.
+/// Longest gap between session cleanups, random delay included. Cleanup frees the idle sessions
+/// upgrades wait for, so it is never paused either.
 const MAX_CLEANUP_SECS: u32 = 3600;
 /// Random delay added to the inherited auto-update period.
 const UPDATE_JITTER_SECS: u32 = 30;
@@ -128,9 +128,9 @@ fn load(path: &Path) -> Result<Config, LoadError> {
     Ok(config)
 }
 
-/// Session cleanup must stay on and run at least hourly.
+/// Session cleanup must stay on and run at least hourly, random delay included.
 fn keeps_cleanup(policy: &Policy) -> bool {
-    policy.enabled && policy.period_secs <= MAX_CLEANUP_SECS
+    policy.enabled && policy.period_secs.saturating_add(policy.jitter_secs) <= MAX_CLEANUP_SECS
 }
 
 /// Gateway-lifetime upgrade counters, independent of the bounded event log.

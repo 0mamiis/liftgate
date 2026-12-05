@@ -44,8 +44,12 @@ pub(super) async fn handle_set_active_provider<B: AcpBackend>(
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
         return invalid_provider_id_response();
     };
-    if let Err(err) = state.telemetry.provider_registry().set_active_provider(&id) {
-        return registry_error_response(err);
+    let chosen = id.clone();
+    let registry = state.telemetry.provider_registry();
+    if let Err(response) =
+        write_off_workers(registry, move |r| r.set_active_provider(&chosen)).await
+    {
+        return response;
     }
     state.telemetry.notify_change();
     Json(json!({ "ok": true, "active_provider": id.as_str() })).into_response()
@@ -77,12 +81,12 @@ pub(super) async fn handle_set_optimization_policy<B: AcpBackend>(
             .into_response();
     };
     let mode = next_policy.mode();
-    if let Err(err) = state
-        .telemetry
-        .provider_registry()
-        .set_optimization_policy(next_policy.clone())
+    let policy = next_policy.clone();
+    let registry = state.telemetry.provider_registry();
+    if let Err(response) =
+        write_off_workers(registry, move |r| r.set_optimization_policy(policy)).await
     {
-        return registry_error_response(err);
+        return response;
     }
     state.telemetry.notify_change();
     Json(json!({
@@ -415,7 +419,12 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
         return invalid_provider_id_response();
     };
     let registry = state.telemetry.provider_registry();
-    match registry.remove_provider(&id) {
+    let target = id.clone();
+    match write_off_workers(std::sync::Arc::clone(&registry), move |r| {
+        r.remove_provider(&target)
+    })
+    .await
+    {
         Ok(removed) => {
             registry.set_discovered_models(&id, Vec::new());
             let profiles = registry.profiles_with_effective_proxy();
@@ -441,7 +450,7 @@ pub(super) async fn handle_remove_provider<B: AcpBackend>(
             }))
             .into_response()
         }
-        Err(err) => registry_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -460,17 +469,15 @@ pub(super) async fn handle_set_provider_enabled<B: AcpBackend>(
     let Ok(id) = liftgate_types::provider::ProviderId::try_new(&payload.provider_id) else {
         return invalid_provider_id_response();
     };
-    match state
-        .telemetry
-        .provider_registry()
-        .set_provider_enabled(&id, payload.enabled)
-    {
+    let (target, enabled) = (id.clone(), payload.enabled);
+    let registry = state.telemetry.provider_registry();
+    match write_off_workers(registry, move |r| r.set_provider_enabled(&target, enabled)).await {
         Ok(()) => {
             state.telemetry.notify_change();
             Json(json!({ "ok": true, "provider_id": id.as_str(), "enabled": payload.enabled }))
                 .into_response()
         }
-        Err(err) => registry_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -483,6 +490,28 @@ pub(super) fn invalid_provider_id_response() -> Response {
 }
 
 /// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.
+/// Runs a registry write on the blocking pool: it re-reads and fsyncs the state files.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the finished HTTP response, returned unchanged"
+)]
+async fn write_off_workers<R, T>(
+    registry: std::sync::Arc<R>,
+    write: impl FnOnce(&R) -> Result<T, liftgate_provider_registry::ProviderRegistryError>
+    + Send
+    + 'static,
+) -> Result<T, Response>
+where
+    R: Send + Sync + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || write(&registry)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(registry_error_response(err)),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
 fn registry_error_response(err: liftgate_provider_registry::ProviderRegistryError) -> Response {
     tracing::warn!(error = ?err, "provider registry update failed");
     GatewayError::from(err).into_openai_response()
