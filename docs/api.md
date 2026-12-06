@@ -39,7 +39,7 @@ without the `/v1` prefix, and every client route also answers under
 | `POST /api/telemetry/providers/{id}/fork` | `{"new_id"?, "display_name"?}`: copies the instance as `new_id` (default `<id>-fork`, then `<id>-fork-2`, …) signing in to the same account: the same login directory (for a built-in instance, the CLI's default state, saved as `"cli_default_state": true`), the same environment variable, or a copy of the stored key; `201` with `provider_id`, `404` for an unknown instance, `409 provider_exists` for a taken ID. Same origin and auth checks as the other provider mutations |
 | `POST /api/telemetry/providers/login` | `{"provider_id":"agy-2"}`, or `{"driver":"codex_app_server","provider_id"?:"codex-2"}` for a new instance: opens the gateway's own `lg provider login <id> [--driver <driver>] [--cli] --session <session>` in a terminal on the gateway host. That run starts the official sign-in (`agy acp --login` with the instance's directory as `HOME`, `codex login` in the instance's `CODEX_HOME`, `grok login` in its `GROK_HOME`), creates a new instance only once the sign-in succeeds (`agy usage --json` / `codex login status` / `grok whoami` must confirm it, and for agy a new, empty home must start signed out before and after the sign-in), then tests the instance and disables it when the test fails. Answers `202` with `session`, `provider_id` and `new_instance`; `409 provider_exists` when a new instance's ID is taken. Requires a loopback listener, an `Origin` equal to `http://<Host>`, `X-Liftgate-Client: dashboard` and gateway auth. Profiles with a custom command, arguments, proxy, state path or API key, or a host without a terminal, get `422` and must use `lg provider login`. A second launch within five seconds is `429` |
 | `GET /api/telemetry/providers/login/{session}`, `DELETE …/login/{session}` | where a sign-in stands: `{provider_id, driver, new_instance, state, message?, updated_at_unix_ms}` with `state` `waiting` / `signing_in` / `testing` / `ready` / `disabled` (signed in, but the test failed) / `failed` / `cancelled` (`no-store`); `DELETE` cancels it, so a new instance is never created and the login directory its run made is removed (a sign-in still `waiting` has made none); from `testing` on, the instance exists and `DELETE` answers the session as it stands. Same origin and auth checks as the other provider mutations |
-| `POST /api/telemetry/providers/active` | `{"provider_id"}`: default provider for new sessions (rejects unknown or disabled providers; running sessions keep theirs) |
+| `POST /api/telemetry/providers/active` | `{"provider_id"}`: the preferred instance, which the default graph hands models no instance serves and launchers take their default model from (rejects unknown or disabled providers; running sessions keep theirs) |
 | `POST /api/telemetry/providers/test` | `{"provider_id"}`: live probe that checks the sign-in too: an agy instance must start a session, Codex and Grok instances signed in through their CLI must be signed in according to `codex login status` / `grok whoami --format json`, and an API instance's endpoint must answer with its key. `200` with `latency_ms`, `models_discovered`, `endpoint` or `binary`, or `502` with a stable `kind` (`missing_credentials`, `authentication_failed`, `signed_out`, `session_failed`, `unreachable`, `binary_not_found`, …) and `error` |
 | `POST /api/telemetry/optimization` | `{"mode": "optimized" \| "passthrough"}` or `{"policy": {…}}`: global optimization policy |
 | `GET /api/telemetry/providers/{id}`, `GET /api/telemetry/provider-templates` | one provider's editable profile, `has_stored_key` and live model catalog (never the key); default profiles per driver |
@@ -49,8 +49,9 @@ without the `/v1` prefix, and every client route also answers under
 
 ## Providers
 
-Requests run on the provider chosen in this order: an explicit route, the
-provider the caller's session is pinned to, then the active provider
+Requests run on the instance a route graph picks. The graph is chosen in this
+order: an explicit target, the session's tuned graph, the graph the session was
+moved to, the graph its harness is bound to, then the default graph
 ([guide](providers.md)).
 
 | Selector | Example | Effect |
@@ -58,14 +59,57 @@ provider the caller's session is pinned to, then the active provider
 | Route prefix | `POST /p/openai/v1/responses` | provider `openai` with its default optimization |
 | Route prefix with mode | `POST /p/anthropic@passthrough/v1/messages` | provider and optimization preset |
 | Mode only | `POST /p/@passthrough/v1/responses` | pinned or active provider, `passthrough` |
-| Header | `x-liftgate-provider: gemini` | same as a route prefix |
+| Route prefix, route graph | `POST /p/route:coding/v1/responses` | route graph `coding` (see below) |
+| Header | `x-liftgate-provider: gemini` | same as a route prefix; a `/p/<spec>` instance or graph wins over it |
+| Launch scope | `POST /l/codex/l1a2b3/v1/responses` | the request continues as `/v1/responses` with `x-liftgate-launch: codex/l1a2b3`: its harness and launch are known (launchers use it) |
 | Header | `x-liftgate-optimization: passthrough` | overrides any route mode |
 
 An unknown provider or malformed spec returns `404`; a disabled provider
 `400` (`provider_disabled`). Upstream `429`s are returned as `429` on the
-requested model; Liftgate never retries on another provider or model.
+requested model; Liftgate never retries on another instance or model, except
+along a transition a route graph names.
+
+A `route:<id>` spec names a route graph instead of one instance. The graph
+picks the instance: a pool by weight, priority, load or quota, keeping a session
+on the member it got; a chain falls to its next stage when an attempt fails
+before its first byte with a class the stage's condition names. A model no
+instance of the graph serves goes to its preferred instance (or `404
+model_not_found` when the graph rejects unknown models); `503
+no_eligible_instance` when nothing can take the request. An unknown graph is
+`404 route_not_found`.
 `/p/<spec>/v1/models` and `/p/<spec>/v1/codex-models` list that provider's
 models.
+
+## Routing API
+
+Everything about routing is an operation of the routing API. `GET /api/guide`
+lists every operation with its MCP tool, `GET /api/guide/<topic>` explains one
+area in Markdown (`overview`, `routing`, `changesets`, `sessions`,
+`self-tuning`, `traces`, `instances`, `mcp`, `errors`), and
+`GET /api/openapi.json` describes every operation; `/llms.txt` points at them.
+Reads need the gateway key when it has one; writes also keep the dashboard's
+same-origin check. Send `X-Liftgate-Client: dashboard | cli | agent` so
+commits name their author.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/routing`, `GET /api/routing/history` | the whole picture (revision, default graph, graphs, harness bindings, cooldowns, open changesets, latest commits); the commit history |
+| `GET`/`PUT /api/routing/settings` | whether an agent's commit waits for a person: `{"agent_commits": "direct" \| "review"}`. Only the dashboard or the CLI can change it (`403 person_only`) |
+| `GET /api/routing/events` | routing changes as server-sent `routing` events: commits, drafts opened, edited, submitted for review, committed or dropped, settings and fragments |
+| `GET /api/routes`, `GET /api/routes/{id}`, `…/catalog`, `…/revisions[/{rev}]`, `…/diff?from=&to=` | graphs; one graph in effect (`ETag: "r<revision>"`, `If-None-Match` answers `304`); the models it serves and each instance's share; saved revisions; how it changed between two revisions |
+| `GET /api/harnesses` | each harness, its binding, the graph it uses, its launchers and sessions |
+| `POST /api/changesets` | open a draft: `{"scope": "config"}` or `{"scope": {"session": "ses_… \| self"}}`; `"from": {"route", "revision"}` opens it on a kept revision of a graph (a rollback, committed like any change) |
+| `GET /api/changesets[/{id}]`, `DELETE /api/changesets/{id}` | open drafts; one draft with its validation (`ETag: "v<version>"`); drop one |
+| `POST /api/changesets/{id}/ops`, `…/undo`, `…/redo` | edit the draft (`{"ops": [...]}`, all or nothing; `If-Match: "v<version>"` applies it only to that version, `412 precondition_failed` otherwise, `409 changeset_busy` while the draft is being committed); undo or redo a batch |
+| `GET …/diff`, `POST …/validate`, `POST …/simulate`, `GET …/catalog[?route=]` | what changes (and a `conflict` when others committed since); errors and warnings; the trace an imagined request would get (`{"model", "harness", "failures": [{"instance", "error"}]}`); the models the draft graph would serve |
+| `POST …/commit` | apply the draft: `{"message", "apply": "next_user_turn" \| "next_request", "rebase", "expect_version"}`; `409 conflict` when the configuration moved on, `422 invalid_draft` with the report, `412 precondition_failed` for another version; `202` with `awaiting_review` when an agent's commit waits for a person |
+| `POST …/save-as` | save a session draft's graph as a graph of its own (`{"id", "name", "switch_session", "bind_harness"}`) |
+| `GET /api/sessions[?harness&route&instance&active&launch&limit]`, `GET /api/sessions/self`, `GET /api/sessions/{id}`, `…/traces`, `POST …/end` | sessions; the caller's own (by `x-liftgate-launch`); one session's routing; its traces; end it |
+| `GET /api/traces[?session&route&instance&status&before_ms&limit]`, `GET /api/traces/{id}`, `GET /api/traces/stream`, `GET /api/traces/stats[?route&window_ms]` | route traces: the graph and why, every pool and chain decision, attempts and moves; live as server-sent `trace` events; failed attempts by error class and instance (a day by default) |
+| `GET /api/fragments`, `GET`/`PUT`/`DELETE /api/fragments/{name}` | the fragment library: pieces of graphs to paste by name (`{"description", "fragment"}` or `{"from": {"route", "nodes"}}`; at most 64). Saving one never changes routing; `paste` takes `library: <name>` |
+| `GET /api/instances`, `DELETE /api/instances/{id}/cooldowns[?model=]` | instances as routing sees them (readiness, automatic membership, models, requests in flight, cooldowns); end cooldowns |
+| `GET`/`PUT /api/settings/default-model`, `GET`/`PUT /api/settings/proxy` | the model requests that name none get (`{"model", "force"}`; `404 model_not_found` when no ready instance serves it); the outbound proxy (`{"proxy": "http://…" \| null}`, credentials hidden in answers). Both take effect at once and are kept in `settings.json` |
+| `POST /mcp` | MCP (Streamable HTTP, JSON answers): the operations above as `liftgate_<operation>` tools (except changing the routing settings and the event streams), guide topics as `liftgate://guide/<topic>` resources, and the routing in effect as `liftgate://routes[/{id}]`, `liftgate://sessions/self/route` and `liftgate://sessions/{id}/route`; `lg mcp` bridges it to stdio |
 
 ## Authentication
 

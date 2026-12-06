@@ -9,6 +9,56 @@ use liftgate_types::error::{ValidationError, format_error_chain};
 use liftgate_types::provider::ProviderIdError;
 use thiserror::Error;
 
+/// The error of a command whose engine lives in a crate of its own (`liftgate-routing-cli` runs
+/// `lg route`, `lg session`, `lg trace`, `lg cooldown` and `lg mcp`), which depends on this
+/// one: that crate's own typed error, with the recovery hint it gives.
+pub trait CommandFailure: std::error::Error + Send + Sync + 'static {
+    /// What to do about it, for a CLI invoked as `bin`.
+    fn recovery_hint(&self, bin: &str) -> Option<String>;
+}
+
+/// A [`CommandFailure`] carried by [`CliError::Command`]; [`Self::downcast_ref`] gives back the
+/// concrete error.
+pub struct CommandError(Box<dyn CommandFailure>);
+
+impl CommandError {
+    #[must_use]
+    pub fn new(failure: impl CommandFailure) -> Self {
+        Self(Box::new(failure))
+    }
+
+    /// The concrete error, when it is a `T`.
+    #[must_use]
+    pub fn downcast_ref<T: CommandFailure>(&self) -> Option<&T> {
+        let failure: &(dyn std::error::Error + 'static) = &*self.0;
+        failure.downcast_ref()
+    }
+
+    /// What to do about it, for a CLI invoked as `bin`.
+    #[must_use]
+    pub fn recovery_hint(&self, bin: &str) -> Option<String> {
+        self.0.recovery_hint(bin)
+    }
+}
+
+impl std::fmt::Debug for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for CommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 /// Structured validation failure for self-upgrade CLI arguments.
 #[derive(Debug, Error)]
 pub enum UpgradeInputError {
@@ -671,6 +721,10 @@ pub enum CliError {
 
     #[error(transparent)]
     HarnessConfig(HarnessError),
+
+    /// The error of a command whose engine lives in a crate of its own, with the hint it gives.
+    #[error(transparent)]
+    Command(#[from] CommandError),
 }
 
 impl CliError {
@@ -781,6 +835,7 @@ pub fn recovery_hint_for_error(err: &CliError, bin: &str) -> Option<String> {
         CliError::InvalidProviderId { .. } => Some(format!(
             "Run `{bin} provider` to list providers; ids are lowercase letters, digits, `-` and `_`."
         )),
+        CliError::Command(err) => err.recovery_hint(bin),
         CliError::ProviderRegistry { source } => Some(match source {
             ProviderRegistryError::UnknownProvider { .. }
             | ProviderRegistryError::InvalidRouteSpec { .. } => format!(

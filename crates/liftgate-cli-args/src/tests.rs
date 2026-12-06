@@ -813,6 +813,168 @@ fn multi_instance_provider_and_agy_login_flags_parse() {
 }
 
 #[test]
+fn route_subcommands_parse() {
+    let bare = parse_strs(&["lg", "route"]);
+    assert!(matches!(
+        bare.command,
+        Some(Commands::Route(RouteArgs {
+            action: None,
+            json: false
+        }))
+    ));
+
+    let list_json = parse_strs(&["lg", "rt", "ls", "--json"]);
+    assert!(matches!(
+        list_json.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::List),
+            json: true
+        }))
+    ));
+
+    let add = parse_strs(&[
+        "lg",
+        "route",
+        "add",
+        "coding",
+        "--select",
+        "priority",
+        "--member",
+        "agy=70",
+        "-m",
+        "openai:gpt-5.4=30",
+        "--fallback",
+        "anthropic",
+        "--fallback-on",
+        "quota_exhausted,rate_limited",
+        "--cooldown",
+        "180",
+        "--commit",
+    ]);
+    match add.command {
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Add(args)),
+            ..
+        })) => {
+            assert_eq!(args.id, "coding");
+            assert_eq!(args.select, "priority");
+            assert_eq!(args.members, vec!["agy=70", "openai:gpt-5.4=30"]);
+            assert_eq!(args.fallbacks, vec!["anthropic"]);
+            assert_eq!(args.fallback_on, vec!["quota_exhausted", "rate_limited"]);
+            assert_eq!(args.cooldown, "180");
+            assert_eq!(args.stick, "session");
+            assert!(args.stage.commit);
+        }
+        other => panic!("expected RouteCommand::Add, got {other:?}"),
+    }
+
+    let show = parse_strs(&["lg", "route", "show", "coding", "--revision", "3"]);
+    assert!(matches!(
+        show.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Show(RouteShowArgs { id: Some(id), revision: Some(3) })),
+            ..
+        })) if id == "coding"
+    ));
+
+    let bind = parse_strs(&[
+        "lg",
+        "route",
+        "bind",
+        "codex",
+        "coding",
+        "--commit",
+        "--message",
+        "codex first",
+    ]);
+    assert!(matches!(
+        bind.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Bind(RouteBindArgs { harness, id, stage })),
+            ..
+        })) if harness == "codex" && id == "coding" && stage.message.as_deref() == Some("codex first")
+    ));
+
+    let commit = parse_strs(&["lg", "route", "commit", "--now", "--rebase"]);
+    assert!(matches!(
+        commit.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Commit(RouteCommitArgs {
+                id: None,
+                now: true,
+                rebase: true,
+                ..
+            })),
+            ..
+        }))
+    ));
+
+    let remove = parse_strs(&["lg", "route", "rm", "coding"]);
+    assert!(matches!(
+        remove.command,
+        Some(Commands::Route(RouteArgs {
+            action: Some(RouteCommand::Remove(RouteIdStageArgs { id, .. })),
+            ..
+        })) if id == "coding"
+    ));
+}
+
+#[test]
+fn session_trace_and_cooldown_subcommands_parse() {
+    let rebind = parse_strs(&["lg", "session", "rebind", "self", "codex"]);
+    assert!(matches!(
+        rebind.command,
+        Some(Commands::Session(SessionArgs {
+            action: Some(SessionCommand::Rebind(SessionRebindArgs { id, instance, stage })),
+            ..
+        })) if id == "self" && instance == "codex" && !stage.commit
+    ));
+    // A message only goes with a commit.
+    assert!(
+        Cli::try_parse_from(["lg", "route", "bind", "codex", "coding", "--message", "x"]).is_err()
+    );
+
+    let save = parse_strs(&[
+        "lg",
+        "ses",
+        "save",
+        "ses_0123456789ab",
+        "tuned",
+        "--bind",
+        "codex",
+    ]);
+    assert!(matches!(
+        save.command,
+        Some(Commands::Session(SessionArgs {
+            action: Some(SessionCommand::Save(SessionSaveArgs { route, bind: Some(bind), keep: false, .. })),
+            ..
+        })) if route == "tuned" && bind == "codex"
+    ));
+
+    let trace = parse_strs(&["lg", "trace", "--status", "failed", "-f"]);
+    assert!(matches!(
+        trace.command,
+        Some(Commands::Trace(TraceArgs { status: Some(status), follow: true, limit: 20, .. }))
+            if status == "failed"
+    ));
+
+    let clear = parse_strs(&["lg", "cooldown", "clear", "openai", "--model", "gpt-5.4"]);
+    assert!(matches!(
+        clear.command,
+        Some(Commands::Cooldown(CooldownArgs {
+            action: Some(CooldownCommand::Clear(CooldownClearArgs { instance, model })),
+            ..
+        })) if instance == "openai" && model.as_deref() == Some("gpt-5.4")
+    ));
+
+    let guide = parse_strs(&["lg", "guide", "routing"]);
+    assert!(matches!(
+        guide.command,
+        Some(Commands::Guide(GuideArgs { topic: Some(topic), openapi: false })) if topic == "routing"
+    ));
+}
+
+#[test]
 fn context_capture_flags_before_launcher_preserve_child_arguments() {
     let cli = parse_strs(&[
         "lg",

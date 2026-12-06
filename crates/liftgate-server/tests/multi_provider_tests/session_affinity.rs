@@ -145,7 +145,7 @@ for raw in sys.stdin:
             title_model_file: None,
             spill_dir: None,
             settings_path: None,
-            default_model: ModelId::fallback_primary(),
+            default_model: ModelId::fallback_primary().into(),
             acp_mode: AcpModeId::try_new("agent").unwrap(),
             api_key: None,
             limits,
@@ -385,6 +385,9 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
         .unwrap();
 
     let (app, telemetry1) = build_test_router(registry, None);
+    // The default graph pools both instances; both serve `gpt-6.2-astra`. Weight 0 keeps new
+    // sessions off `prov-beta` for now. Models neither serves go to the preferred instance.
+    set_default_graph_weights(&app, json!({ "prov-beta": 0 })).await;
 
     // 1. Start active sessions across ALL supported harnesses while `prov-alpha` is default:
     //    (a) Codex CLI / App (`thread-id` + `prompt_cache_key`)
@@ -510,16 +513,54 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
     let cd_reply_1 = cd_b1["content"][0]["text"].as_str().unwrap().to_owned();
     assert!(cd_reply_1.contains("[ALPHA#"));
 
-    // Give Turn-1 async anchor task a brief tick to persist `session-affinity.json`
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert_eq!(hits_alpha.load(Ordering::SeqCst), 5);
+    //    (e) A Responses client that sends no session key at all and resends its history.
+    let rk_t1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-6.2-astra",
+                        "stream": false,
+                        "input": "Keyless Responses turn 1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rk_t1.status(), StatusCode::OK);
+    let rk_b1: Value =
+        serde_json::from_slice(&to_bytes(rk_t1.into_body(), 32 * 1024).await.unwrap()).unwrap();
+    let rk_reply_1 = rk_b1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .and_then(|item| item["content"][0]["text"].as_str())
+        .unwrap()
+        .to_owned();
+    assert!(rk_reply_1.contains("[ALPHA#"));
+
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 6);
     assert_eq!(hits_beta.load(Ordering::SeqCst), 0);
 
-    // 2. User switches global default provider from `prov-alpha` to `prov-beta` AND restarts gateway!
+    // 2. User makes `prov-beta` the preferred instance, moves new sessions to it in the default
+    //    graph, AND restarts the gateway (sessions are written first, as the gateway does).
     telemetry1
         .provider_registry()
         .set_active_provider(&ProviderId::try_new("prov-beta").unwrap())
         .unwrap();
+    set_default_graph_weights(&app, json!({ "prov-alpha": 0 })).await;
+    telemetry1
+        .provider_registry()
+        .routing()
+        .flush_sessions()
+        .expect("write sessions");
     let reloaded_registry = ProviderRuntimeRegistry::load_from_dir(&tmp_dir, &fallback_m, None)
         .expect("load provider registry");
     let (app2, _telemetry2) = build_test_router(reloaded_registry, None);
@@ -708,7 +749,48 @@ async fn switching_default_provider_preserves_inflight_sessions_across_all_harne
         "existing Claude Desktop Chat #1 must stay pinned to prov-alpha: {cd_b2}"
     );
 
-    assert_eq!(hits_alpha.load(Ordering::SeqCst), 10);
+    // Its first exchange keys the session the response id created.
+    let rk_t2 = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-6.2-astra",
+                        "stream": false,
+                        "input": [
+                            { "role": "user", "content": "Keyless Responses turn 1" },
+                            { "role": "assistant", "content": rk_reply_1 },
+                            { "role": "user", "content": "Keyless Responses turn 2" }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rk_b2: Value =
+        serde_json::from_slice(&to_bytes(rk_t2.into_body(), 32 * 1024).await.unwrap()).unwrap();
+    assert!(
+        rk_b2.to_string().contains("[ALPHA#"),
+        "a keyless Responses conversation must stay pinned to prov-alpha: {rk_b2}"
+    );
+
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 12);
     assert_eq!(hits_beta.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Commits automatic-member weights for the default graph through the routing API.
+async fn set_default_graph_weights(app: &axum::Router, weights: Value) {
+    commit_ops(
+        app,
+        json!([{ "op": "update", "route": "default", "node": "root",
+            "set": { "auto_members": { "weights": weights } } }]),
+    )
+    .await;
 }

@@ -90,21 +90,31 @@ ready providers, and the dashboard warns when the default cannot serve requests.
 
 ## Choosing a provider per request
 
-Every request resolves its provider in this order; the first match wins:
+Every request is routed by a route graph, chosen in this order; the first match
+wins:
 
 1. **Explicit.** A launcher flag (`-P/--provider <spec>`), a `/p/<spec>/…` base
-   URL, or an `x-liftgate-provider` header.
-2. **Sticky session.** A session keeps the provider it started on, even if the
-   default changes meanwhile. Liftgate pins caller session ids (Codex thread
-   ids, Claude Code session metadata, OpenCode / Oh My Pi session headers,
-   `previous_response_id`, or the first exchange for clients that send none) in
-   `~/.liftgate/session-affinity.json` for 7 days.
-3. **Default.** The active provider (`lg provider use <id>`).
+   URL, or an `x-liftgate-provider` header: an instance alone, or a graph
+   (`route:<id>`).
+2. **The session's own.** A session tuned with a graph of its own, or moved to
+   another graph (`lg session`, the dashboard, an agent).
+3. **The harness's.** The graph the harness is bound to (`lg route bind`).
+4. **Default.** The default graph, which pools every instance you set up and
+   sends each model to an instance that serves it. A model none serves goes to
+   the preferred instance (`lg provider use <id>`).
+
+Within a graph a session keeps the instance it started on, even if the rules
+change meanwhile. Liftgate recognizes sessions from caller session ids (Codex
+thread ids, Claude Code session metadata, OpenCode / Oh My Pi session headers,
+`previous_response_id`, the first exchange for clients that send none, or a
+launcher's scope) and keeps them in `~/.liftgate/session-affinity.json` for 7
+days.
 
 The dashboard's **Routing** view draws this live: each client, the gateway and
 every instance, wired the way recent requests went, with the rule that chose
 each request. Task telemetry reports that rule as `route`: `path`, `header`,
-`session_pin` or `default`.
+`session_pin`, `overlay`, `session`, `harness` or `default`, with the graph
+(`route_graph`) and the trace (`route_trace`).
 
 ![The Routing view: clients, the gateway and instances, wired by recent requests (demo data).](assets/provider-routing.png)
 
@@ -112,8 +122,60 @@ A `<spec>` is `<provider>`, `<provider>@<mode>` or `@<mode>`, where mode is
 `optimized` or `passthrough`. `@passthrough` keeps the provider rule above and
 only changes the optimization.
 
-Liftgate never fails over between providers or models: a `429` or quota error
-from the chosen provider reaches the client as `429` on the model it asked for.
+Liftgate never fails over between instances or models on its own: a `429` or
+quota error from the chosen instance reaches the client as `429` on the model it
+asked for. The one exception is a fallback you set up in a route graph.
+
+### Route graphs
+
+A route graph arranges instances. A **pool** puts them side by side: together
+they offer every model any of them serves, and a model several serve is split
+by weight (or taken in order, by load or by plan quota), each session staying on
+the instance it got. A **chain** puts stages one below the other: when an
+attempt fails before its first byte with an error class the next stage's
+condition names (say `quota_exhausted`), the request moves down. Pools and
+chains nest, and a graph can use another graph as a member or a stage
+(`{"kind": "route", "route": "backup"}`), so one fallback serves many graphs.
+
+```bash
+lg route add coding --member agy=70 --member codex-app-server=30 --fallback anthropic --commit
+lg route bind codex coding --commit      # Codex sessions use it; others keep the default
+lg cx -P route:coding                    # or /p/route:coding/v1, or x-liftgate-provider: route:coding
+lg route show coding                     # the graph as a tree, its models and bindings
+lg route edit coding                     # the JSON in $EDITOR, staged in a draft
+lg route diff && lg route commit -m "why"
+lg route compare coding 3                # how a graph changed since revision 3
+lg route fragment save claude-backup --from coding --node backup
+lg route fragment paste claude-backup writing --axis vertical   # as a fallback stage
+lg session rebind self anthropic --commit  # inside a launched harness: move this session
+lg trace --follow                        # why each request went where it went
+```
+
+Edits go into a draft (a changeset) and change nothing until it is committed;
+`--commit` does both. A commit reaches running sessions at their next user turn
+(`--now`: their next request). Conditions take error classes: `quota_exhausted`,
+`rate_limited`, `auth_failed`, `model_unavailable`, `context_overflow`,
+`upstream_unavailable`, `timeout`, `connection`, `protocol`, `invalid_request`,
+`slow_start` or `any`; the failed instance is passed over for an automatic
+cooldown (quota until it resets, rate limits by `Retry-After`, …) that
+`lg cooldown clear <instance>` ends early. After the first byte nothing moves.
+The default graph takes in an instance you added, one with a stored key, or a
+built-in that passed a test (`lg provider test`); a built-in that only finds a
+key in your environment stays out until then. Graphs, bindings, revisions and
+saved fragments are kept under `~/.liftgate/routing/`.
+
+Agents can change routing too. To decide each of their changes yourself, turn on
+**Agents' commits wait for me** under **Routing settings** (or
+`lg route settings --agent-commits review`): an agent's commit then waits among
+the uncommitted changes until you commit or drop it. Only you can turn it off.
+
+The dashboard's **Routing** page edits the same graphs (stages, members,
+conditions, copy and paste, drag and drop, graphs inside graphs, saved
+fragments), shows which instance serves each model, harness bindings, sessions
+and traces, and tells you when someone else commits. Agents read
+`GET /api/guide` and can tune their own session through the REST API or MCP
+(`--mcp` on `lg cx`, `lg cc`, `lg oc`, `lg omp`, `lg pi` and `lg dsh`); see
+[api.md](api.md).
 
 ### Launchers
 

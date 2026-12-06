@@ -1,0 +1,611 @@
+//! The gateway side of routing: what a request names, the instances as the gateway sees them, and
+//! the turn a route plan sends where.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use liftgate_route_graph::{InstanceDirectory, RouteSource};
+use liftgate_routing::{Pick, RouteRequest, Routed, Target};
+use liftgate_types::harness_prompt::DetectedHarness;
+use liftgate_types::provider::{ProviderRouteSource, ProviderRouteSpec, RouteTarget};
+
+use super::*;
+
+/// Names the launch a request came through (`<harness>/<launch>`, or just `<launch>`); the
+/// gateway sets it for `/l/<harness>/<launch>/…` paths.
+pub const HEADER_LAUNCH: &str = "x-liftgate-launch";
+
+const MAX_LAUNCH_ID_BYTES: usize = 64;
+
+/// The launch a request came through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchScope {
+    pub harness: Option<String>,
+    pub launch: String,
+}
+
+impl LaunchScope {
+    /// `<harness>/<launch>` or `<launch>`: short slugs only.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let slug = |s: &str| {
+            !s.is_empty()
+                && s.len() <= MAX_LAUNCH_ID_BYTES
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        let raw = raw.trim();
+        match raw.split_once('/') {
+            Some((harness, launch)) if slug(harness) && slug(launch) => Some(Self {
+                harness: Some(liftgate_route_graph::normalize_harness(harness).to_owned()),
+                launch: launch.to_owned(),
+            }),
+            None if slug(raw) => Some(Self {
+                harness: None,
+                launch: raw.to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a request names before its body is read: an explicit instance or graph, a policy, its
+/// launch.
+#[derive(Clone, Debug, Default)]
+pub struct RequestScope {
+    pub target: Option<(Target, RouteSource)>,
+    pub optimization: Option<OptimizationPolicy>,
+    pub launch: Option<LaunchScope>,
+    /// The harness the path itself names (`/claude-desktop`).
+    pub path_harness: Option<String>,
+}
+
+impl RequestScope {
+    /// Reads `/p/<spec>`, `x-liftgate-provider`, `x-liftgate-optimization` and
+    /// `x-liftgate-launch`; the path's target wins over the header's.
+    pub fn from_request(uri_path: &str, headers: &HeaderMap) -> Result<Self, GatewayError> {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let invalid = |spec: &str| {
+            GatewayError::from(ProviderRegistryError::InvalidRouteSpec {
+                spec: spec.to_owned(),
+            })
+        };
+        let spec = match extract_url_provider_spec(uri_path) {
+            Some(raw) => Some(ProviderRouteSpec::parse(raw).ok_or_else(|| invalid(raw))?),
+            None => None,
+        };
+        let header_target = match header(HEADER_PROVIDER_ID) {
+            Some(raw) => Some(RouteTarget::parse(raw).ok_or_else(|| invalid(raw))?),
+            None => None,
+        };
+        let optimization = header(HEADER_OPTIMIZATION_MODE)
+            .and_then(OptimizationPolicy::from_slug)
+            .or_else(|| spec.as_ref().and_then(|s| s.optimization.clone()));
+        let target = match (spec.and_then(|s| s.target), header_target) {
+            (Some(t), _) => Some((t, RouteSource::Path)),
+            (None, Some(t)) => Some((t, RouteSource::Header)),
+            (None, None) => None,
+        }
+        .map(|(target, source)| {
+            let target = match target {
+                RouteTarget::Provider(id) => Target::Instance(id),
+                RouteTarget::Route(id) => Target::Route(id),
+            };
+            (target, source)
+        });
+        Ok(Self {
+            target,
+            optimization,
+            launch: header(HEADER_LAUNCH).and_then(LaunchScope::parse),
+            path_harness: uri_path
+                .contains("/claude-desktop")
+                .then(|| "claude-desktop".to_owned()),
+        })
+    }
+
+    /// The instance the request names, if it names one.
+    #[must_use]
+    pub fn instance(&self) -> Option<&ProviderId> {
+        match &self.target {
+            Some((Target::Instance(id), _)) => Some(id),
+            Some((Target::Route(_), _)) | None => None,
+        }
+    }
+
+    /// The harness: the launch's, the path's (`/claude-desktop`), else the one detected.
+    #[must_use]
+    pub fn harness(&self, detected: Option<DetectedHarness>) -> Option<String> {
+        self.launch
+            .as_ref()
+            .and_then(|l| l.harness.clone())
+            .or_else(|| self.path_harness.clone())
+            .or_else(|| {
+                detected.map(|h| liftgate_route_graph::normalize_harness(h.id()).to_owned())
+            })
+    }
+}
+
+/// A turn's session keys and where they came from.
+#[derive(Clone, Debug, Default)]
+pub struct TurnKeys {
+    pub keys: Vec<String>,
+    /// The caller sent its own ids (headers, body metadata or a previous response).
+    pub caller: bool,
+    /// A first-exchange anchor stood in for missing ids.
+    pub anchored: bool,
+}
+
+impl TurnKeys {
+    #[must_use]
+    pub fn collect(
+        headers: &HeaderMap,
+        body_keys: &[String],
+        previous_response_id: Option<&str>,
+        conv_anchor: Option<&str>,
+    ) -> Self {
+        let keys = collect_all_session_lookup_keys(headers, body_keys, previous_response_id);
+        if !keys.is_empty() {
+            return Self {
+                keys,
+                caller: true,
+                anchored: false,
+            };
+        }
+        match conv_anchor.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(anchor) => Self {
+                keys: vec![anchor.to_owned()],
+                caller: false,
+                anchored: true,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+/// The request starts a user turn: its last message is the user's, not a tool result, and it is
+/// not a title or memory request riding along with the session.
+#[must_use]
+pub fn starts_user_turn(req: &NormalizedTurnRequest) -> bool {
+    req.auxiliary_task.is_none()
+        // A harness's own compaction ends in a user-role summarization prompt (judged by the
+        // prompt alone: Codex declares tools on it).
+        && !liftgate_types::session_key::is_compaction_summarization_turn(
+            req.system_instructions.as_deref(),
+            &req.messages,
+            &[],
+        )
+        // Nor is the request that carries the turn on after Codex compacted mid-turn.
+        && !liftgate_types::session_key::resumes_codex_compacted_turn(&req.messages)
+        && req.messages.last().is_none_or(|last| {
+            last.role == CanonicalRole::User
+                && !last
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, CanonicalPart::ToolResult { .. }))
+        })
+}
+
+/// Live model catalogs of instances whose CLI reports them (`agy`).
+pub trait LiveCatalogs {
+    fn live_models(&self, id: &ProviderId) -> Option<Vec<String>>;
+}
+
+impl<B: AcpBackend> LiveCatalogs for crate::agy_instances::AgyBackendPool<B> {
+    fn live_models(&self, id: &ProviderId) -> Option<Vec<String>> {
+        let backend = self.cached_backend(id.as_str())?;
+        let models: Vec<String> = backend
+            .available_models()
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+        (!models.is_empty()).then_some(models)
+    }
+}
+
+/// The instances as the gateway sees them right now. Built per call: it memoizes catalogs.
+pub struct GatewayDirectory<'a> {
+    registry: &'a ProviderRegistry,
+    live: Option<&'a dyn LiveCatalogs>,
+    telemetry: Option<&'a TelemetryHub>,
+    /// Plan quota as last read: `quota` pools rank by it, quota cooldowns end at its reset.
+    quota: Option<&'a liftgate_provider_quota::QuotaCache>,
+    catalogs: RefCell<HashMap<ProviderId, Arc<[String]>>>,
+}
+
+impl<'a> GatewayDirectory<'a> {
+    /// The instances as `registry` has them, with `live` catalogs and the turns in flight
+    /// `telemetry` counts when given, but no plan quota (the CLI's offline routing store).
+    #[must_use]
+    pub fn new(
+        registry: &'a ProviderRegistry,
+        live: Option<&'a dyn LiveCatalogs>,
+        telemetry: Option<&'a TelemetryHub>,
+    ) -> Self {
+        Self {
+            registry,
+            live,
+            telemetry,
+            quota: None,
+            catalogs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The instances as the running gateway sees them now: `live` catalogs, the turns in flight
+    /// `telemetry` counts, and plan quota as last read (never starting a read).
+    #[must_use]
+    pub fn current(
+        registry: &'a ProviderRuntimeRegistry,
+        live: Option<&'a dyn LiveCatalogs>,
+        telemetry: &'a TelemetryHub,
+    ) -> Self {
+        Self {
+            quota: Some(registry.quota_cache()),
+            ..Self::new(registry, live, Some(telemetry))
+        }
+    }
+}
+
+impl InstanceDirectory for GatewayDirectory<'_> {
+    fn instances(&self) -> Vec<ProviderId> {
+        self.registry.instance_ids()
+    }
+
+    fn automatic(&self) -> Vec<ProviderId> {
+        self.registry.automatic_instances()
+    }
+
+    fn exists(&self, id: &ProviderId) -> bool {
+        self.registry.readiness(id).is_some()
+    }
+
+    fn ready(&self, id: &ProviderId) -> bool {
+        self.registry.readiness(id) == Some(ProviderReadiness::Ready)
+    }
+
+    fn stateful(&self, id: &ProviderId) -> bool {
+        self.registry
+            .driver(id)
+            .is_some_and(|driver| driver.family() != ProviderFamily::StatelessHttp)
+    }
+
+    fn models(&self, id: &ProviderId) -> Arc<[String]> {
+        if let Some(cached) = self.catalogs.borrow().get(id) {
+            return Arc::clone(cached);
+        }
+        let models: Arc<[String]> = self
+            .live
+            .and_then(|live| live.live_models(id))
+            .or_else(|| {
+                self.registry
+                    .catalog_for(id)
+                    .map(|catalog| catalog.into_iter().map(|m| m.id).collect())
+            })
+            .unwrap_or_default()
+            .into();
+        self.catalogs
+            .borrow_mut()
+            .insert(id.clone(), Arc::clone(&models));
+        models
+    }
+
+    fn in_flight(&self, id: &ProviderId) -> u32 {
+        self.telemetry.map_or(0, |t| t.active_turns_on(id.as_str()))
+    }
+
+    fn quota_remaining(&self, id: &ProviderId) -> Option<f64> {
+        let now = crate::telemetry::unix_timestamp_ms();
+        let good = self.quota?.latest(id.as_str())?;
+        (now.saturating_sub(good.fetched_at_unix_ms) <= QUOTA_FRESH_MS)
+            .then(|| remaining_share(&good.snapshot))
+            .flatten()
+    }
+
+    fn quota_resets_at_ms(&self, id: &ProviderId) -> Option<u64> {
+        let now = crate::telemetry::unix_timestamp_ms();
+        let good = self.quota?.latest(id.as_str())?;
+        resets_at(&good.snapshot).filter(|at| *at > now)
+    }
+
+    fn default_preferred(&self) -> Option<ProviderId> {
+        Some(self.registry.active_provider())
+    }
+
+    fn verified_ms(&self, id: &ProviderId) -> Option<u64> {
+        self.registry.verified_ms(id)
+    }
+}
+
+/// A plan-quota answer older than this does not rank instances.
+const QUOTA_FRESH_MS: u64 = 15 * 60 * 1_000;
+
+/// The share of plan quota an instance has left: its tightest meter (0 when the provider says
+/// usage is blocked or a meter is used up). `None` when no meter tells.
+fn remaining_share(snapshot: &liftgate_types::quota::QuotaSnapshot) -> Option<f64> {
+    use liftgate_types::quota::MeterStatus;
+
+    if snapshot.blocked {
+        return Some(0.0);
+    }
+    snapshot
+        .groups
+        .iter()
+        .flat_map(|g| &g.meters)
+        .filter(|m| m.status != MeterStatus::Paused)
+        .filter_map(|m| match m.status {
+            MeterStatus::Exhausted => Some(0.0),
+            _ => m.remaining.map(f64::from),
+        })
+        .reduce(f64::min)
+}
+
+/// When a used-up plan quota comes back: the latest reset among the meters that are used up.
+fn resets_at(snapshot: &liftgate_types::quota::QuotaSnapshot) -> Option<u64> {
+    use liftgate_types::quota::MeterStatus;
+
+    snapshot
+        .groups
+        .iter()
+        .flat_map(|g| &g.meters)
+        .filter(|m| {
+            m.status == MeterStatus::Exhausted || m.remaining.is_some_and(|r| f64::from(r) <= 0.0)
+        })
+        .filter_map(|m| m.resets_at_unix_ms)
+        .max()
+}
+
+/// An explicit instance takes the request whether or not it looks ready: its driver reports what
+/// is missing, as it always has.
+struct ForceReady<'a, D> {
+    inner: &'a D,
+    instance: &'a ProviderId,
+}
+
+impl<D: InstanceDirectory> InstanceDirectory for ForceReady<'_, D> {
+    fn instances(&self) -> Vec<ProviderId> {
+        self.inner.instances()
+    }
+    fn exists(&self, id: &ProviderId) -> bool {
+        self.inner.exists(id)
+    }
+    fn ready(&self, id: &ProviderId) -> bool {
+        id == self.instance || self.inner.ready(id)
+    }
+    fn stateful(&self, id: &ProviderId) -> bool {
+        self.inner.stateful(id)
+    }
+    fn models(&self, id: &ProviderId) -> Arc<[String]> {
+        self.inner.models(id)
+    }
+    fn in_flight(&self, id: &ProviderId) -> u32 {
+        self.inner.in_flight(id)
+    }
+    fn default_preferred(&self) -> Option<ProviderId> {
+        self.inner.default_preferred()
+    }
+}
+
+/// A turn routed: its plan, the first attempt's instance and what later attempts need.
+#[derive(Debug)]
+pub struct RoutedTurn {
+    pub routed: Routed,
+    pub resolved: ResolvedRequestProvider,
+    pub pick: Pick,
+    /// The policy the request itself named.
+    pub requested_policy: Option<OptimizationPolicy>,
+    pub caller_keys: bool,
+    pub anchored: bool,
+}
+
+impl RoutedTurn {
+    /// Closes the trace of a turn the gateway refused before any attempt started.
+    pub fn abandon(self, registry: &ProviderRuntimeRegistry, error: &GatewayError) {
+        registry.routing().gave_up(
+            self.routed,
+            error.error_class(),
+            crate::telemetry::unix_timestamp_ms(),
+        );
+    }
+}
+
+/// The rule that chose a turn's instance, as task telemetry reports it.
+#[must_use]
+pub fn route_source(source: RouteSource, sticky: bool) -> ProviderRouteSource {
+    match source {
+        RouteSource::Path => ProviderRouteSource::Path,
+        RouteSource::Header => ProviderRouteSource::Header,
+        _ if sticky => ProviderRouteSource::SessionPin,
+        RouteSource::Overlay => ProviderRouteSource::Overlay,
+        RouteSource::Session => ProviderRouteSource::Session,
+        RouteSource::Harness => ProviderRouteSource::Harness,
+        RouteSource::Default | RouteSource::Unknown => ProviderRouteSource::Default,
+    }
+}
+
+impl RequestScope {
+    /// A routing request for a model catalog: no model, a new turn.
+    #[must_use]
+    pub fn catalog_request(&self, headers: &HeaderMap) -> RouteRequest {
+        RouteRequest {
+            target: self.target.clone(),
+            keys: TurnKeys::collect(headers, &[], None, None).keys,
+            harness: self.harness(None),
+            launch: self.launch.as_ref().map(|l| l.launch.clone()),
+            model: None,
+            new_user_turn: true,
+            auxiliary: false,
+            task: None,
+        }
+    }
+}
+
+/// Keeps routing state: writes changed sessions every 2 seconds (off the async workers), drops
+/// expired sessions and drafts every minute, and writes once more when `stop` turns true.
+pub async fn run_routing_maintenance(
+    registry: Arc<ProviderRuntimeRegistry>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticks: u64 = 0;
+    loop {
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(30) {
+                    registry.routing().sweep(crate::telemetry::unix_timestamp_ms());
+                }
+                flush_sessions(&registry).await;
+            }
+        }
+    }
+    flush_sessions(&registry).await;
+}
+
+async fn flush_sessions(registry: &Arc<ProviderRuntimeRegistry>) {
+    let registry = Arc::clone(registry);
+    let written = tokio::task::spawn_blocking(move || registry.routing().flush_sessions()).await;
+    if let Ok(Err(err)) = written {
+        tracing::warn!(error = ?err, "failed to write sessions");
+    }
+}
+
+impl ProviderRuntimeRegistry {
+    /// Every route trace from now on, as it is kept.
+    #[must_use]
+    pub fn subscribe_traces(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<liftgate_route_graph::RouteTrace>> {
+        self.traces.subscribe()
+    }
+
+    /// Every routing event from now on: commits, drafts, settings and fragments.
+    #[must_use]
+    pub fn subscribe_routing_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Arc<liftgate_routing::RoutingEvent>> {
+        self.routing_events.subscribe()
+    }
+
+    /// The routing coordinator.
+    #[must_use]
+    pub fn routing(&self) -> &liftgate_routing::Routing {
+        &self.routing
+    }
+
+    /// Routes a turn: its graph, the instance of its first attempt and that instance's profile.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routing reads the request's scope, keys, harness, model and turn position"
+    )]
+    pub fn route_turn(
+        &self,
+        scope: &RequestScope,
+        keys: TurnKeys,
+        detected: Option<DetectedHarness>,
+        model: Option<&str>,
+        new_user_turn: bool,
+        auxiliary: bool,
+        dir: &GatewayDirectory<'_>,
+    ) -> Result<RoutedTurn, GatewayError> {
+        if let Some(instance) = scope.instance() {
+            // A named instance must exist and be enabled, as before routing graphs.
+            let profile = self.core.profile(instance).ok_or_else(|| {
+                GatewayError::from(ProviderRegistryError::UnknownProvider {
+                    provider_id: instance.as_str().to_owned(),
+                })
+            })?;
+            if !profile.enabled {
+                return Err(GatewayError::ProviderDisabled {
+                    provider_id: profile.id.as_str().to_owned(),
+                });
+            }
+        }
+        let request = RouteRequest {
+            target: scope.target.clone(),
+            keys: keys.keys,
+            harness: scope.harness(detected),
+            launch: scope.launch.as_ref().map(|l| l.launch.clone()),
+            model: model.map(str::to_owned),
+            new_user_turn,
+            auxiliary,
+            task: None,
+        };
+        let now = crate::telemetry::unix_timestamp_ms();
+        self.routing.instances_changed(dir);
+        let fallback = scope.instance().is_none().then(|| request.clone());
+        let routed = match scope.instance() {
+            Some(instance) => self.routing.route(
+                request,
+                &ForceReady {
+                    inner: dir,
+                    instance,
+                },
+                now,
+            ),
+            None => self.routing.route(request, dir, now),
+        };
+        let (routed, pick) = match routed {
+            Ok(routed) => routed,
+            Err(
+                err @ liftgate_routing::RouteError::NoRoute(
+                    liftgate_routing::NoRoute::NoEligibleInstance,
+                ),
+            ) => {
+                // Nothing could take the request. When the instance it falls back to is
+                // disabled, that is the reason, as it was before routing graphs.
+                let preferred = fallback
+                    .and_then(|request| self.routing.graph_for(&request, now).ok())
+                    .and_then(|graph| graph.preferred.clone())
+                    .unwrap_or_else(|| self.core.active_provider());
+                if self.core.profile(&preferred).is_some_and(|p| !p.enabled) {
+                    return Err(GatewayError::ProviderDisabled {
+                        provider_id: preferred.as_str().to_owned(),
+                    });
+                }
+                return Err(GatewayError::Route(err));
+            }
+            Err(err) => return Err(GatewayError::from(err)),
+        };
+        let resolved = self.resolve_pick(&routed, &pick, scope.optimization.clone())?;
+        Ok(RoutedTurn {
+            routed,
+            resolved,
+            pick,
+            requested_policy: scope.optimization.clone(),
+            caller_keys: keys.caller,
+            anchored: keys.anchored,
+        })
+    }
+
+    /// The profile and policy of a pick: the request's policy, else the one the session started
+    /// with, else the nearest node's, else the profile's, else the global one.
+    pub(crate) fn resolve_pick(
+        &self,
+        routed: &Routed,
+        pick: &Pick,
+        requested: Option<OptimizationPolicy>,
+    ) -> Result<ResolvedRequestProvider, GatewayError> {
+        let policy = requested
+            .or_else(|| routed.session_optimization().cloned())
+            .or_else(|| pick.optimization.clone());
+        let model = pick.model.as_deref().and_then(|m| ModelId::try_new(m).ok());
+        Ok(self.core.resolve_instance(
+            &pick.instance,
+            route_source(routed.graph.source, pick.sticky),
+            policy,
+            model,
+        )?)
+    }
+}

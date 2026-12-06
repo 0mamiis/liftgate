@@ -11,6 +11,8 @@ pub struct TelemetryHub {
     tool_failure_writer: Arc<SnapshotWriter<PendingLedgerFlush>>,
     /// One permit per full-context capture allowed to wait for, or be in, its disk write.
     pub(super) context_write_slots: Arc<Semaphore>,
+    /// How many slots `context_write_slots` has.
+    context_write_slot_count: usize,
     pub(super) settings_path: Option<PathBuf>,
     notify_tx: broadcast::Sender<()>,
     shutdown_tx: watch::Sender<bool>,
@@ -33,10 +35,43 @@ pub(super) struct TelemetryInner {
     auto_update: Option<AutoUpdateTelemetrySummary>,
     session_contexts: HashMap<String, SessionContextSample>,
     pub(super) active_tasks: BTreeMap<String, TaskSnapshot>,
+    /// The attempt that began each active task. A turn that fails over runs its next attempt
+    /// under the same task id; the abandoned attempt's guard must not touch its successor's task.
+    task_owners: HashMap<String, u64>,
+    next_task_owner: u64,
     pub(super) recent_tasks: VecDeque<TaskSnapshot>,
 }
 
 impl TelemetryInner {
+    /// The active task `task_id`, while the attempt `owner` that began it still holds it.
+    pub(super) fn owned_task(&self, task_id: &str, owner: u64) -> Option<&TaskSnapshot> {
+        if self.task_owners.get(task_id) != Some(&owner) {
+            return None;
+        }
+        self.active_tasks.get(task_id)
+    }
+
+    /// [`Self::owned_task`], to change.
+    pub(super) fn owned_task_mut(
+        &mut self,
+        task_id: &str,
+        owner: u64,
+    ) -> Option<&mut TaskSnapshot> {
+        if self.task_owners.get(task_id) != Some(&owner) {
+            return None;
+        }
+        self.active_tasks.get_mut(task_id)
+    }
+
+    /// Removes the active task `task_id` when the attempt `owner` still holds it.
+    pub(super) fn take_owned_task(&mut self, task_id: &str, owner: u64) -> Option<TaskSnapshot> {
+        if self.task_owners.get(task_id) != Some(&owner) {
+            return None;
+        }
+        self.task_owners.remove(task_id);
+        self.active_tasks.remove(task_id)
+    }
+
     pub(super) fn store_session_sample(&mut self, session_id: &str, sample: SessionContextSample) {
         if !self.session_contexts.contains_key(session_id)
             && self.session_contexts.len() >= MAX_SESSION_CONTEXT_SAMPLES
@@ -77,9 +112,8 @@ impl TelemetryHub {
         let (notify_tx, _) = broadcast::channel(64);
         let (shutdown_tx, _) = watch::channel(false);
         let settings_path = config.cache.settings_path.clone();
-        let context_write_slots = Arc::new(Semaphore::new(
-            config.context_capture.max_pending_writes.get(),
-        ));
+        let context_write_slot_count = config.context_capture.max_pending_writes.get();
+        let context_write_slots = Arc::new(Semaphore::new(context_write_slot_count));
         let cache_store = CacheTelemetryStore::from_config(config.cache);
         let tool_calls = ToolCallStore::with_failure_ledger(
             config.tool_calls,
@@ -98,6 +132,8 @@ impl TelemetryHub {
                 auto_update: None,
                 session_contexts: HashMap::new(),
                 active_tasks: BTreeMap::new(),
+                task_owners: HashMap::new(),
+                next_task_owner: 0,
                 recent_tasks: VecDeque::with_capacity(MAX_RECENT_TASKS),
             }),
             providers: RwLock::new(Arc::new(ProviderRuntimeRegistry::default())),
@@ -107,6 +143,7 @@ impl TelemetryHub {
             usage_writer: Arc::new(SnapshotWriter::new(write_usage_snapshot)),
             tool_failure_writer: Arc::new(SnapshotWriter::new(write_tool_failure_snapshot)),
             context_write_slots,
+            context_write_slot_count,
             settings_path,
             notify_tx,
             shutdown_tx,
@@ -212,6 +249,45 @@ impl TelemetryHub {
         let _ = self.shutdown_tx.send_replace(true);
     }
 
+    /// Tags an active task with the route graph, trace and session routing gave it; `None` keeps
+    /// what the task already has.
+    pub fn tag_task_route(
+        &self,
+        task_id: &str,
+        graph: Option<String>,
+        trace: Option<String>,
+        session: Option<String>,
+    ) {
+        {
+            let mut guard = self.lock_inner();
+            let Some(task) = guard.active_tasks.get_mut(task_id) else {
+                return;
+            };
+            if graph.is_some() {
+                task.route_graph = graph;
+            }
+            if trace.is_some() {
+                task.route_trace = trace;
+            }
+            if session.is_some() {
+                task.routing_session = session;
+            }
+        }
+        self.notify_change();
+    }
+
+    /// Turns running on provider `provider_id` now.
+    #[must_use]
+    pub fn active_turns_on(&self, provider_id: &str) -> u32 {
+        let guard = self.lock_inner();
+        let count = guard
+            .active_tasks
+            .values()
+            .filter(|t| t.provider_id == provider_id)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     /// Records a turn rejected before its driver started (unroutable provider, unknown
     /// continuation, missing endpoint or key, unsupported dialect) as a failed task so failure
     /// capture keeps its request. `route` and `opt_mode` are `None` when no provider was resolved.
@@ -274,6 +350,13 @@ impl TelemetryHub {
         guard.fail_with_raw_request(error_message, raw_body);
     }
 
+    /// Waits until every full-context capture admitted so far has been written: each pending
+    /// write holds one slot, so all slots free means all writes are done.
+    pub async fn context_captures_written(&self) {
+        let slots = u32::try_from(self.context_write_slot_count).unwrap_or(u32::MAX);
+        drop(self.context_write_slots.acquire_many(slots).await);
+    }
+
     /// Registers a newly arrived API turn and returns an RAII `ActiveTaskGuard` that guarantees
     /// cleanup into `recent_tasks` even on SSE client disconnect, timeout, or early `?`.
     #[must_use]
@@ -294,6 +377,9 @@ impl TelemetryHub {
             task_id: task_id.clone(),
             provider_id: "agy".to_owned(),
             route: None,
+            route_graph: None,
+            route_trace: None,
+            routing_session: None,
             optimization_mode: None,
             protocol,
             stream,
@@ -326,7 +412,7 @@ impl TelemetryHub {
             cost_usd: None,
         };
 
-        let (capturing, pending_failure_flush) = {
+        let (capturing, pending_failure_flush, owner) = {
             let mut guard = self.lock_inner();
             guard.metrics.total_requests += 1;
             match protocol {
@@ -338,12 +424,15 @@ impl TelemetryHub {
                 let _ = guard.tool_calls.complete_from_messages(messages, now_ms);
             }
             let pending_flush = guard.tool_calls.take_pending_failure_flush();
+            guard.next_task_owner = guard.next_task_owner.wrapping_add(1);
+            let owner = guard.next_task_owner;
+            guard.task_owners.insert(task_id.clone(), owner);
             guard.active_tasks.insert(task_id.clone(), snapshot);
             guard.metrics.active_requests = guard.active_tasks.len();
             // Failure-only capture also needs the turn's forwarded tools and output text.
             let cap = auxiliary_task.is_none()
                 && (guard.context_store.is_capturing() || guard.context_store.captures_failures());
-            (cap, pending_flush)
+            (cap, pending_flush, owner)
         };
         self.flush_pending_tool_failures(pending_failure_flush);
         self.notify_change();
@@ -363,6 +452,7 @@ impl TelemetryHub {
             text_capture: capturing.then(|| Mutex::new(TurnTextCapture::default())),
             upstream_wire: Mutex::new(None),
             task_id,
+            owner,
             armed: true,
         }
     }

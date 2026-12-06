@@ -4,7 +4,7 @@
 
 pub(crate) mod render;
 pub(crate) mod tui;
-pub(crate) mod ui;
+pub(crate) use liftgate_cli_ui as ui;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _, stdin, stdout};
@@ -196,6 +196,30 @@ async fn dispatch(
         }
         Some(Commands::Provider(args)) => {
             render::run_provider(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Route(args)) => {
+            render::run_route(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Session(args)) => {
+            render::run_session(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Trace(args)) => {
+            render::run_trace(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Cooldown(args)) => {
+            render::run_cooldown(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Guide(args)) => {
+            render::run_guide(&state_paths, args).await?;
+            Ok(0)
+        }
+        Some(Commands::Mcp(args)) => {
+            render::run_mcp(&state_paths, args).await?;
             Ok(0)
         }
         Some(Commands::Agy(args)) => render::run_agy(&state_paths, args).await,

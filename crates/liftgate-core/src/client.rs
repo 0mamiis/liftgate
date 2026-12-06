@@ -7,6 +7,7 @@ use liftgate_server::provider_runtime::ProviderProbeReport;
 use liftgate_server::routes::ADMIN_SHUTDOWN_HEADER;
 use liftgate_types::{config::GatewayEndpoint, telemetry::GatewayTelemetrySnapshot};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
@@ -15,9 +16,16 @@ use crate::error::{CliError, GatewayTransportError};
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an ordinary control-plane request may take.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Provider probes can wait on a slow upstream `/models` call.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long connecting to an event stream may take.
+const EVENTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The environment variable a launcher sets to the `<harness>/<launch>` scope of the harness it
+/// starts.
+pub const LAUNCH_ID_ENV: &str = "LIFTGATE_LAUNCH_ID";
 
 /// Typed failure body of `POST /api/telemetry/providers/test`.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -98,10 +106,12 @@ impl GatewayClient {
         &self,
         route_spec: Option<&str>,
     ) -> Result<Vec<DiscoveredModel>, CliError> {
-        let path = match route_spec.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(spec) => format!("/p/{spec}/v1/models"),
-            None => "/v1/models".to_owned(),
-        };
+        self.fetch_models_in(&route_prefix(route_spec)).await
+    }
+
+    /// The models of the graph requests under `scope` (a launch scope and/or `/p/<spec>`) use.
+    pub async fn fetch_models_in(&self, scope: &str) -> Result<Vec<DiscoveredModel>, CliError> {
+        let path = format!("{scope}/v1/models");
         let url = format!("{}{path}", self.base_url());
         let (status, body) = self.authed_get(&path, DEFAULT_TIMEOUT).await?;
         if !(200..300).contains(&status) {
@@ -131,11 +141,19 @@ impl GatewayClient {
         default_model: &str,
         tool_mode: Option<&str>,
     ) -> Result<Vec<u8>, CliError> {
+        self.fetch_codex_catalog_json_in(&route_prefix(route_spec), default_model, tool_mode)
+            .await
+    }
+
+    /// Codex's model catalog for requests under `scope` (a launch scope and/or `/p/<spec>`).
+    pub async fn fetch_codex_catalog_json_in(
+        &self,
+        scope: &str,
+        default_model: &str,
+        tool_mode: Option<&str>,
+    ) -> Result<Vec<u8>, CliError> {
         let encoded = percent_encode_query_component(default_model);
-        let prefix = match route_spec.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(spec) => format!("/p/{spec}"),
-            None => String::new(),
-        };
+        let prefix = scope.to_owned();
         let path = match tool_mode.map(str::trim).filter(|s| !s.is_empty()) {
             Some(mode) => {
                 let encoded_mode = percent_encode_query_component(mode);
@@ -284,7 +302,7 @@ impl GatewayClient {
                 source,
             })?;
         let (status, body) = self
-            .authed_request_with_body("POST", path, Some(&payload), PROBE_TIMEOUT)
+            .request("POST", path, &[], Some(&payload), PROBE_TIMEOUT)
             .await?;
         if (200..300).contains(&status) {
             return serde_json::from_slice(&body)
@@ -318,97 +336,6 @@ impl GatewayClient {
         Ok(())
     }
 
-    /// Subscribes to `/api/telemetry/events` over TCP SSE, streaming parsed
-    /// latest [`GatewayTelemetrySnapshot`] frames into `tx` (coalescing bursts in O(1) memory)
-    /// until `cancel` triggers, all receivers drop, or the connection closes.
-    pub async fn subscribe_telemetry_events(
-        &self,
-        tx: tokio::sync::watch::Sender<Option<GatewayTelemetrySnapshot>>,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<(), CliError> {
-        let path = "/api/telemetry/events";
-        let full_url = format!("{}{path}", self.base_url());
-        let mut req_buf = String::with_capacity(256);
-        let _ = write!(
-            req_buf,
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
-            self.endpoint.host_header()
-        );
-        if let Some(key) = &self.api_key {
-            let clean_key: String = key.chars().filter(|&c| c != '\r' && c != '\n').collect();
-            let _ = write!(req_buf, "Authorization: Bearer {clean_key}\r\n");
-        }
-        req_buf.push_str("\r\n");
-
-        let connect_deadline = Instant::now() + Duration::from_secs(5);
-        let connect_target = (self.endpoint.host(), self.endpoint.port());
-        let mut stream =
-            match timeout_at(connect_deadline, TcpStream::connect(connect_target)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(source)) => {
-                    return Err(CliError::GatewayUnreachable {
-                        url: full_url,
-                        source: GatewayTransportError::Io(source),
-                    });
-                }
-                Err(_) => {
-                    return Err(CliError::GatewayUnreachable {
-                        url: full_url,
-                        source: GatewayTransportError::TimedOut,
-                    });
-                }
-            };
-        let _ = stream.set_nodelay(true);
-        stream
-            .write_all(req_buf.as_bytes())
-            .await
-            .map_err(|source| CliError::GatewayUnreachable {
-                url: full_url.clone(),
-                source: GatewayTransportError::Io(source),
-            })?;
-
-        let mut decoder = IncrementalSseDecoder::new();
-        let mut read_buf = [0u8; 16_384];
-        loop {
-            if *cancel.borrow() || tx.is_closed() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = cancel.wait_for(|&stopped| stopped) => break,
-                () = tx.closed() => break,
-                read_res = stream.read(&mut read_buf) => {
-                    let n = read_res.map_err(|source| CliError::GatewayUnreachable {
-                        url: full_url.clone(),
-                        source: GatewayTransportError::Io(source),
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    let Some(bytes) = read_buf.get(..n) else {
-                        continue;
-                    };
-                    match decoder.push_bytes(bytes, &full_url)? {
-                        SseFeedOutcome::Continue(snapshots) => {
-                            if let Some(latest) = snapshots.into_iter().last()
-                                && tx.send(Some(latest)).is_err()
-                            {
-                                return Ok(());
-                            }
-                        }
-                        SseFeedOutcome::EndOfStream(snapshots) => {
-                            if let Some(latest) = snapshots.into_iter().last() {
-                                let _ = tx.send(Some(latest));
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn authed_get(
         &self,
         path_and_query: &str,
@@ -424,7 +351,7 @@ impl GatewayClient {
         path_and_query: &str,
         timeout_dur: Duration,
     ) -> Result<(u16, Vec<u8>), CliError> {
-        self.authed_request_with_body(method, path_and_query, None, timeout_dur)
+        self.request(method, path_and_query, &[], None, timeout_dur)
             .await
     }
 
@@ -440,7 +367,13 @@ impl GatewayClient {
                 source,
             })?;
         let (status, body) = self
-            .authed_request_with_body("POST", path_and_query, Some(&body_bytes), DEFAULT_TIMEOUT)
+            .request(
+                "POST",
+                path_and_query,
+                &[],
+                Some(&body_bytes),
+                DEFAULT_TIMEOUT,
+            )
             .await?;
         if !(200..300).contains(&status) {
             return Err(CliError::GatewayHttpStatus {
@@ -452,23 +385,84 @@ impl GatewayClient {
         serde_json::from_slice(&body).map_err(|source| CliError::GatewayBadJson { url, source })
     }
 
-    async fn authed_request_with_body(
+    /// One request to the gateway, with its API key (when it has one), `headers` and a JSON
+    /// `body` when given: the answer's status and body.
+    pub async fn request(
         &self,
         method: &str,
         path_and_query: &str,
+        headers: &[(&str, &str)],
         body: Option<&[u8]>,
         timeout_dur: Duration,
     ) -> Result<(u16, Vec<u8>), CliError> {
-        let mut headers: Vec<(&str, String)> = Vec::new();
-        if let Some(key) = &self.api_key {
-            headers.push(("Authorization", format!("Bearer {key}")));
+        let auth = self.api_key.as_ref().map(|key| format!("Bearer {key}"));
+        let mut all: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 2);
+        if let Some(auth) = &auth {
+            all.push(("Authorization", auth));
         }
         if body.is_some() {
-            headers.push(("Content-Type", "application/json".to_owned()));
+            all.push(("Content-Type", "application/json"));
         }
-        let borrowed: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        self.raw_request_with_body(method, path_and_query, &borrowed, body, timeout_dur)
+        all.extend_from_slice(headers);
+        self.raw_request_with_body(method, path_and_query, &all, body, timeout_dur)
             .await
+    }
+
+    /// Opens the server-sent event stream at `path`, sending `headers` and the API key.
+    pub async fn open_events(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<EventStream, CliError> {
+        let url = format!("{}{path}", self.base_url());
+        let mut req_buf = String::with_capacity(256);
+        let _ = write!(
+            req_buf,
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+            self.endpoint.host_header()
+        );
+        for (name, value) in headers {
+            let clean: String = value.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            let _ = write!(req_buf, "{name}: {clean}\r\n");
+        }
+        if let Some(key) = &self.api_key {
+            let clean_key: String = key.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            let _ = write!(req_buf, "Authorization: Bearer {clean_key}\r\n");
+        }
+        req_buf.push_str("\r\n");
+        let connect_deadline = Instant::now() + EVENTS_CONNECT_TIMEOUT;
+        let connect_target = (self.endpoint.host(), self.endpoint.port());
+        let mut stream =
+            match timeout_at(connect_deadline, TcpStream::connect(connect_target)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(source)) => {
+                    return Err(CliError::GatewayUnreachable {
+                        url,
+                        source: GatewayTransportError::Io(source),
+                    });
+                }
+                Err(_) => {
+                    return Err(CliError::GatewayUnreachable {
+                        url,
+                        source: GatewayTransportError::TimedOut,
+                    });
+                }
+            };
+        let _ = stream.set_nodelay(true);
+        stream
+            .write_all(req_buf.as_bytes())
+            .await
+            .map_err(|source| CliError::GatewayUnreachable {
+                url: url.clone(),
+                source: GatewayTransportError::Io(source),
+            })?;
+        Ok(EventStream {
+            url,
+            stream,
+            decoder: IncrementalSseDecoder::new(),
+            read_buf: vec![0; SSE_READ_CHUNK_BYTES].into_boxed_slice(),
+            ended: false,
+        })
     }
 
     async fn raw_request(
@@ -537,6 +531,14 @@ impl GatewayClient {
             }),
         }
     }
+}
+
+/// `/p/<spec>`, or nothing.
+fn route_prefix(route_spec: Option<&str>) -> String {
+    route_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |spec| format!("/p/{spec}"))
 }
 
 #[must_use]
@@ -611,9 +613,66 @@ fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, GatewayTransportError
     Ok(out)
 }
 
+/// How much of an event stream is read at a time.
+const SSE_READ_CHUNK_BYTES: usize = 16_384;
+
+/// A server-sent event stream from the gateway ([`GatewayClient::open_events`]).
+pub struct EventStream {
+    url: String,
+    stream: TcpStream,
+    decoder: IncrementalSseDecoder,
+    read_buf: Box<[u8]>,
+    ended: bool,
+}
+
+impl EventStream {
+    /// The frames that arrived next (possibly none yet); `None` once the stream has ended.
+    /// Cancel-safe: a call dropped while it waits for data loses nothing.
+    pub async fn next_frames(&mut self) -> Result<Option<Vec<SseFrame>>, CliError> {
+        if self.ended {
+            return Ok(None);
+        }
+        let n = self
+            .stream
+            .read(&mut self.read_buf)
+            .await
+            .map_err(|source| CliError::GatewayUnreachable {
+                url: self.url.clone(),
+                source: GatewayTransportError::Io(source),
+            })?;
+        let Some(bytes) = self.read_buf.get(..n).filter(|b| !b.is_empty()) else {
+            self.ended = true;
+            return Ok(None);
+        };
+        match self.decoder.push_bytes(bytes, &self.url)? {
+            SseFeedOutcome::Continue(frames) => Ok(Some(frames)),
+            SseFeedOutcome::EndOfStream(frames) => {
+                self.ended = true;
+                Ok(Some(frames))
+            }
+        }
+    }
+}
+
+/// One server-sent event: its name and its (joined) data lines.
+pub struct SseFrame {
+    event: String,
+    data: String,
+}
+
+impl SseFrame {
+    /// The frame's data as `T`, when it is an `event` event that parses.
+    #[must_use]
+    pub fn parse<T: DeserializeOwned>(&self, event: &str) -> Option<T> {
+        (self.event == event)
+            .then(|| serde_json::from_str(&self.data).ok())
+            .flatten()
+    }
+}
+
 enum SseFeedOutcome {
-    Continue(Vec<GatewayTelemetrySnapshot>),
-    EndOfStream(Vec<GatewayTelemetrySnapshot>),
+    Continue(Vec<SseFrame>),
+    EndOfStream(Vec<SseFrame>),
 }
 
 struct IncrementalSseDecoder {
@@ -733,9 +792,9 @@ impl IncrementalSseDecoder {
         while let Some((frame_end, delim_len)) = find_sse_event_boundary(&self.sse_buf) {
             let frame_bytes = self.sse_buf.get(..frame_end).unwrap_or_default();
             if let Ok(frame_str) = std::str::from_utf8(frame_bytes)
-                && let Some(snap) = parse_sse_snapshot_event(frame_str)
+                && let Some(frame) = parse_sse_frame(frame_str)
             {
-                out.push(snap);
+                out.push(frame);
             }
             self.sse_buf.drain(..frame_end + delim_len);
         }
@@ -760,7 +819,7 @@ fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_sse_snapshot_event(frame: &str) -> Option<GatewayTelemetrySnapshot> {
+fn parse_sse_frame(frame: &str) -> Option<SseFrame> {
     let mut event_type = "message";
     let mut data_lines: Vec<&str> = Vec::new();
     for raw_line in frame.lines() {
@@ -774,11 +833,13 @@ fn parse_sse_snapshot_event(frame: &str) -> Option<GatewayTelemetrySnapshot> {
             data_lines.push(d.strip_prefix(' ').unwrap_or(d));
         }
     }
-    if event_type != "snapshot" || data_lines.is_empty() {
+    if data_lines.is_empty() {
         return None;
     }
-    let joined = data_lines.join("\n");
-    serde_json::from_str(&joined).ok()
+    Some(SseFrame {
+        event: event_type.to_owned(),
+        data: data_lines.join("\n"),
+    })
 }
 
 #[cfg(test)]

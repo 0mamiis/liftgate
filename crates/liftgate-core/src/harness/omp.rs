@@ -92,14 +92,15 @@ pub(super) async fn build_omp_invocation(
         args.opt.as_deref(),
         true,
     )
-    .await?;
+    .await?
+    .with_launch("omp");
 
     let primary_model = requested_model
         .map(str::to_owned)
         .unwrap_or_else(|| target.default_model.clone());
     let discovered_models = target
         .client
-        .fetch_models_for_route(target.route_spec.as_deref())
+        .fetch_models_in(&target.scope_path())
         .await
         .unwrap_or_default();
     let fast_model = resolve_fast_model(
@@ -129,8 +130,19 @@ pub(super) async fn build_omp_invocation(
     };
 
     let inherited_extensions = collect_existing_omp_extensions(cwd.as_deref());
-    let provider_ts =
+    let mut provider_ts =
         build_omp_provider_extension_ts(&sync_params, Some(OMP_EPHEMERAL_API_KEY_ENV))?;
+    if args.mcp {
+        // Registered by the session's own extension (when this Oh My Pi offers
+        // `pi.registerMcpServer`): `~/.omp/agent/mcp.json` and the project stay untouched.
+        let (program, mcp_args) = target.mcp_command(state_paths);
+        provider_ts = liftgate_harness::pi::extension_with_mcp_server(
+            &provider_ts,
+            "liftgate",
+            &program,
+            &mcp_args,
+        );
+    }
     let provider_guard =
         EphemeralFileGuard::create(state_paths, "omp-provider", "ts", provider_ts.as_bytes())?;
 
@@ -183,7 +195,7 @@ pub(super) async fn build_omp_invocation(
             program: resolved_cmd.program,
             args: full_args,
             cwd,
-            env_set,
+            env_set: super::launch_env_set(env_set, &target),
             env_remove,
             cleanup_files: Vec::new(),
             hold_open_on_exit: hold_open,

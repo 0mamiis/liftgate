@@ -7,6 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use liftgate_provider_registry::ProviderRegistryError;
+use liftgate_route_graph::ErrorClass;
+use liftgate_routing::{NoRoute, RouteError};
 use liftgate_types::{
     anthropic::{AnthropicErrorBody, AnthropicErrorEnvelope},
     error::{ProtocolError, format_error_chain},
@@ -67,11 +69,28 @@ pub enum AcpError {
         message: String,
     },
 
+    /// No `agy` backend runs: the CLI is not installed.
+    #[error("ACP `{method}` returned JSON-RPC error (-32000): {message}")]
+    AgentNotInstalled {
+        method: &'static str,
+        message: &'static str,
+    },
+
+    /// The upstream failed the turn and said why in a typed field (Codex `codexErrorInfo`,
+    /// ACP's "authentication required" code).
+    #[error("upstream failed the turn ({}): {detail}", class.as_str())]
+    UpstreamFailed { class: ErrorClass, detail: String },
+
     #[error("ACP prompt turn timed out after {seconds}s")]
     TurnTimeout { seconds: u64 },
 
     #[error("upstream ACP model `{model}` rate-limited or capacity exhausted: {detail}")]
-    UpstreamRateLimited { model: String, detail: String },
+    UpstreamRateLimited {
+        model: String,
+        detail: String,
+        /// How long the upstream asked to be left alone (`Retry-After`), when it said.
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("upstream Antigravity quota exhausted on `{model}`: {detail}")]
     UpstreamQuotaExhausted { model: String, detail: String },
@@ -211,6 +230,31 @@ pub enum GatewayError {
         #[source]
         source: ProviderRegistryError,
     },
+
+    /// No graph or instance takes the request.
+    #[error(transparent)]
+    Route(#[from] RouteError),
+}
+
+/// The HTTP status of a routing refusal: `liftgate-routing` has no HTTP.
+const fn route_status(err: &RouteError) -> StatusCode {
+    match err {
+        RouteError::UnknownRoute(_) | RouteError::NoRoute(NoRoute::ModelNotServed { .. }) => {
+            StatusCode::NOT_FOUND
+        }
+        RouteError::NoRoute(NoRoute::NoEligibleInstance) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// The wire `(type, code)` of a routing refusal.
+const fn route_kind(err: &RouteError) -> (&'static str, &'static str) {
+    match err {
+        RouteError::UnknownRoute(_) => ("not_found_error", "route_not_found"),
+        RouteError::NoRoute(NoRoute::ModelNotServed { .. }) => {
+            ("invalid_request_error", "model_not_found")
+        }
+        RouteError::NoRoute(NoRoute::NoEligibleInstance) => ("api_error", "no_eligible_instance"),
+    }
 }
 
 impl From<ProviderRegistryError> for GatewayError {
@@ -253,6 +297,7 @@ impl GatewayError {
             Self::SharedAcp { source } => Self::acp_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
             Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Route(err) => route_status(err),
         }
     }
 
@@ -275,6 +320,7 @@ impl GatewayError {
             Self::SharedAcp { source } => Self::acp_anthropic_status(source),
             Self::UpstreamProviderHttp { status, .. } => *status,
             Self::ProviderState { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Route(err) => route_status(err),
         }
     }
 
@@ -285,6 +331,10 @@ impl GatewayError {
             AcpError::UpstreamRateLimited { .. } | AcpError::UpstreamQuotaExhausted { .. } => {
                 StatusCode::TOO_MANY_REQUESTS
             }
+            AcpError::UpstreamFailed {
+                class: ErrorClass::InvalidRequest,
+                ..
+            } => StatusCode::BAD_REQUEST,
             AcpError::UpstreamAgentTerminated { .. }
             | AcpError::LocalContinuationLimit { .. }
             | AcpError::CorruptedToolCallStream { .. }
@@ -298,7 +348,9 @@ impl GatewayError {
             | AcpError::LineCodec { .. }
             | AcpError::EncodeJson { .. }
             | AcpError::DecodeJson { .. }
-            | AcpError::Rpc { .. } => StatusCode::BAD_GATEWAY,
+            | AcpError::Rpc { .. }
+            | AcpError::AgentNotInstalled { .. }
+            | AcpError::UpstreamFailed { .. } => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -310,6 +362,10 @@ impl GatewayError {
             AcpError::UpstreamQuotaExhausted { .. } | AcpError::EmptyUpstreamResponse { .. } => {
                 StatusCode::BAD_REQUEST
             }
+            AcpError::UpstreamFailed {
+                class: ErrorClass::InvalidRequest,
+                ..
+            } => StatusCode::BAD_REQUEST,
             AcpError::UpstreamAgentTerminated { .. }
             | AcpError::LocalContinuationLimit { .. }
             | AcpError::CorruptedToolCallStream { .. }
@@ -322,7 +378,9 @@ impl GatewayError {
             | AcpError::LineCodec { .. }
             | AcpError::EncodeJson { .. }
             | AcpError::DecodeJson { .. }
-            | AcpError::Rpc { .. } => StatusCode::BAD_GATEWAY,
+            | AcpError::Rpc { .. }
+            | AcpError::AgentNotInstalled { .. }
+            | AcpError::UpstreamFailed { .. } => StatusCode::BAD_GATEWAY,
         }
     }
 
@@ -352,6 +410,7 @@ impl GatewayError {
                 ..
             } => (*openai_type, *openai_code),
             Self::ProviderState { .. } => ("api_error", "provider_state_error"),
+            Self::Route(err) => route_kind(err),
         }
     }
 
@@ -370,6 +429,7 @@ impl GatewayError {
             Self::SharedAcp { source } => Self::acp_anthropic_error_type(source),
             Self::UpstreamProviderHttp { anthropic_type, .. } => anthropic_type,
             Self::ProviderState { .. } => "api_error",
+            Self::Route(err) => route_kind(err).0,
         }
     }
 
@@ -386,7 +446,16 @@ impl GatewayError {
             | AcpError::UnclosedToolCallStream { .. } => ("api_error", "upstream_agent_error"),
             AcpError::LocalContinuationLimit { .. } => ("api_error", "local_continuation_limit"),
             AcpError::EmptyUpstreamResponse { .. } => ("api_error", "empty_upstream_response"),
-            AcpError::Rpc { .. } => ("api_error", "acp_rpc_error"),
+            AcpError::Rpc { .. } | AcpError::AgentNotInstalled { .. } => {
+                ("api_error", "acp_rpc_error")
+            }
+            AcpError::UpstreamFailed { class, .. } => match class {
+                ErrorClass::InvalidRequest => ("invalid_request_error", "upstream_rejected"),
+                ErrorClass::AuthFailed => ("api_error", "upstream_auth_failed"),
+                ErrorClass::UpstreamUnavailable => ("api_error", "upstream_unavailable"),
+                ErrorClass::Connection => ("api_error", "upstream_connection_error"),
+                _ => ("api_error", "upstream_error"),
+            },
             AcpError::SpawnProcess { .. }
             | AcpError::ProcessGroup { .. }
             | AcpError::MissingStdioPipe { .. }
@@ -405,12 +474,18 @@ impl GatewayError {
             AcpError::UpstreamQuotaExhausted { .. } | AcpError::EmptyUpstreamResponse { .. } => {
                 "invalid_request_error"
             }
+            AcpError::UpstreamFailed {
+                class: ErrorClass::InvalidRequest,
+                ..
+            } => "invalid_request_error",
             AcpError::TurnTimeout { .. }
             | AcpError::UpstreamAgentTerminated { .. }
             | AcpError::LocalContinuationLimit { .. }
             | AcpError::CorruptedToolCallStream { .. }
             | AcpError::UnclosedToolCallStream { .. }
             | AcpError::Rpc { .. }
+            | AcpError::AgentNotInstalled { .. }
+            | AcpError::UpstreamFailed { .. }
             | AcpError::SpawnProcess { .. }
             | AcpError::ProcessGroup { .. }
             | AcpError::MissingStdioPipe { .. }
@@ -443,7 +518,58 @@ impl GatewayError {
             | Self::PreviousResponseNotFound { .. }
             | Self::InvalidBody { .. }
             | Self::UpstreamProviderHttp { .. }
-            | Self::ProviderState { .. } => None,
+            | Self::ProviderState { .. }
+            | Self::Route(_) => None,
+        }
+    }
+
+    /// How long the upstream asked to be left alone (`Retry-After`), when it said.
+    #[must_use]
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        let source: &AcpError = match self {
+            Self::Acp { source } => source,
+            Self::SharedAcp { source } => source,
+            _ => return None,
+        };
+        match source {
+            AcpError::UpstreamRateLimited { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        }
+    }
+
+    /// The class of this failure as routing sees it, judged from typed errors only: what a
+    /// route graph's conditions match. `None` for failures that are the caller's or the
+    /// gateway's own.
+    #[must_use]
+    pub fn error_class(&self) -> Option<ErrorClass> {
+        match self {
+            Self::Acp { source } => acp_error_class(source),
+            Self::SharedAcp { source } => acp_error_class(source),
+            Self::UpstreamProviderHttp {
+                status,
+                openai_code,
+                ..
+            } => Some(match (*status, *openai_code) {
+                (_, "upstream_transport_error") => ErrorClass::Connection,
+                (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => ErrorClass::AuthFailed,
+                (StatusCode::PAYMENT_REQUIRED, _) => ErrorClass::QuotaExhausted,
+                (StatusCode::TOO_MANY_REQUESTS, _) => ErrorClass::RateLimited,
+                (StatusCode::NOT_FOUND, _) => ErrorClass::ModelUnavailable,
+                (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _) => {
+                    ErrorClass::InvalidRequest
+                }
+                (s, _) if s.is_server_error() => ErrorClass::UpstreamUnavailable,
+                _ => return None,
+            }),
+            Self::Unauthorized
+            | Self::PayloadTooLarge { .. }
+            | Self::NotFound { .. }
+            | Self::ProviderDisabled { .. }
+            | Self::PreviousResponseNotFound { .. }
+            | Self::InvalidBody { .. }
+            | Self::Protocol { .. }
+            | Self::ProviderState { .. }
+            | Self::Route(_) => None,
         }
     }
 
@@ -461,6 +587,8 @@ impl GatewayError {
             | AcpError::EncodeJson { .. }
             | AcpError::DecodeJson { .. }
             | AcpError::Rpc { .. }
+            | AcpError::AgentNotInstalled { .. }
+            | AcpError::UpstreamFailed { .. }
             | AcpError::TurnTimeout { .. }
             | AcpError::UpstreamRateLimited { .. }
             | AcpError::UpstreamQuotaExhausted { .. }
@@ -513,6 +641,7 @@ impl GatewayError {
             Self::SharedAcp { source } => format_error_chain(source.as_ref()),
             Self::UpstreamProviderHttp { message, .. } => message.clone(),
             Self::ProviderState { source } => format_error_chain(source),
+            Self::Route(err) => format!("{err}."),
         }
     }
 
@@ -571,3 +700,41 @@ impl GatewayError {
         (status, Json(body)).into_response()
     }
 }
+
+/// The class of an upstream ACP failure as routing sees it.
+#[must_use]
+pub fn acp_error_class(source: &AcpError) -> Option<ErrorClass> {
+    match source {
+        AcpError::UpstreamQuotaExhausted { .. } => Some(ErrorClass::QuotaExhausted),
+        AcpError::UpstreamRateLimited { .. } => Some(ErrorClass::RateLimited),
+        AcpError::ContextLengthExceeded { .. } => Some(ErrorClass::ContextOverflow),
+        AcpError::TurnTimeout { .. } => Some(ErrorClass::Timeout),
+        AcpError::SpawnProcess { .. }
+        | AcpError::ProcessGroup { .. }
+        | AcpError::MissingStdioPipe { .. }
+        | AcpError::TransportClosed
+        | AcpError::UpstreamAgentTerminated { .. } => Some(ErrorClass::Connection),
+        AcpError::CorruptedToolCallStream { .. }
+        | AcpError::UnclosedToolCallStream { .. }
+        | AcpError::EmptyUpstreamResponse { .. }
+        | AcpError::LineCodec { .. }
+        | AcpError::EncodeJson { .. }
+        | AcpError::DecodeJson { .. } => Some(ErrorClass::Protocol),
+        AcpError::UpstreamFailed { class, .. } => Some(*class),
+        AcpError::AgentNotInstalled { .. } => Some(ErrorClass::Connection),
+        // ACP's "authentication required": the agent is signed out (the gateway's own errors
+        // name no ACP method).
+        AcpError::Rpc {
+            method:
+                "initialize" | "authenticate" | "session/new" | "session/load" | "session/prompt",
+            code: ACP_AUTH_REQUIRED,
+            ..
+        } => Some(ErrorClass::AuthFailed),
+        AcpError::Rpc { .. } | AcpError::LocalContinuationLimit { .. } | AcpError::Cancelled => {
+            None
+        }
+    }
+}
+
+/// ACP's error code for "authentication required".
+const ACP_AUTH_REQUIRED: i64 = -32000;

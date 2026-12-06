@@ -1,0 +1,21 @@
+[package]
+name = "liftgate-route-orchestrator"
+description = "Routes Liftgate requests through compiled route graphs: member selection, session stickiness, failover along pools and chains, instance cooldowns and route traces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+liftgate-route-graph = { workspace = true }
+liftgate-types = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+liftgate-route-graph = { workspace = true, features = ["test-support"] }
+serde_json = { workspace = true }

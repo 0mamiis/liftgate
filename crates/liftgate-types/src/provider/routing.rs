@@ -1,13 +1,44 @@
 use super::*;
+use crate::route::RouteId;
 
-/// Parsed `/p/<spec>` route selector: `<provider_id>`, `<provider_id>@<mode>`, or `@<mode>`.
+/// What an explicit selector names: one provider, or an orchestrated route (`route:<id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteTarget {
+    Provider(ProviderId),
+    Route(RouteId),
+}
+
+impl RouteTarget {
+    /// `route:<id>` (the prefix in any case), else a provider ID; `None` when the named one is
+    /// not valid.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        if RouteId::strip_prefix(raw).is_some() {
+            RouteId::parse_prefixed(raw).map(Self::Route)
+        } else {
+            ProviderId::try_new(raw).ok().map(Self::Provider)
+        }
+    }
+
+    /// The canonical selector: `openai`, `route:coding`.
+    #[must_use]
+    pub fn to_selector(&self) -> String {
+        match self {
+            Self::Provider(id) => id.as_str().to_owned(),
+            Self::Route(id) => id.to_prefixed(),
+        }
+    }
+}
+
+/// Parsed `/p/<spec>` route selector: `<provider_id>`, `<provider_id>@<mode>`, `route:<id>`,
+/// `route:<id>@<mode>`, or `@<mode>`.
 ///
 /// `@<mode>` keeps the caller's pinned (or active) provider and only overrides the
 /// optimization preset, so `lg cx --opt passthrough` never has to guess the active provider
 /// from a local file that may not describe a remote gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderRouteSpec {
-    pub provider: Option<ProviderId>,
+    pub target: Option<RouteTarget>,
     pub optimization: Option<OptimizationPolicy>,
 }
 
@@ -16,38 +47,48 @@ impl ProviderRouteSpec {
     #[must_use]
     pub fn parse(raw_spec: &str) -> Option<Self> {
         let trimmed = raw_spec.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let (prov_part, opt_part) = match trimmed.split_once('@') {
-            Some((prov, opt)) => (prov.trim(), Some(opt.trim())),
+        let (target_part, opt_part) = match trimmed.split_once('@') {
+            Some((target, opt)) => (target.trim(), Some(opt.trim())),
             None => (trimmed, None),
         };
-        let provider = if prov_part.is_empty() {
+        let target = if target_part.is_empty() {
             None
         } else {
-            Some(ProviderId::try_new(prov_part).ok()?)
+            Some(RouteTarget::parse(target_part)?)
         };
         let optimization = match opt_part {
             Some(slug) => Some(OptimizationPolicy::from_slug(slug)?),
             None => None,
         };
-        if provider.is_none() && optimization.is_none() {
+        if target.is_none() && optimization.is_none() {
             return None;
         }
         Some(Self {
-            provider,
+            target,
             optimization,
         })
     }
 
-    /// Renders the canonical URL-safe form (`openai`, `openai@passthrough`, `@passthrough`).
+    /// The provider an explicit spec names, if it names one rather than a route.
+    #[must_use]
+    pub fn provider(&self) -> Option<&ProviderId> {
+        match &self.target {
+            Some(RouteTarget::Provider(id)) => Some(id),
+            Some(RouteTarget::Route(_)) | None => None,
+        }
+    }
+
+    /// Renders the canonical URL-safe form (`openai`, `openai@passthrough`, `route:coding`,
+    /// `route:coding@passthrough`, `@passthrough`).
     #[must_use]
     pub fn to_route_segment(&self) -> String {
-        let prov = self.provider.as_ref().map_or("", ProviderId::as_str);
+        let base = self
+            .target
+            .as_ref()
+            .map_or_else(String::new, RouteTarget::to_selector);
         match &self.optimization {
-            Some(policy) => format!("{prov}@{}", policy.mode().as_str()),
-            None => prov.to_owned(),
+            Some(policy) => format!("{base}@{}", policy.mode().as_str()),
+            None => base,
         }
     }
 }
@@ -60,9 +101,15 @@ pub enum ProviderRouteSource {
     Path,
     /// The `x-liftgate-provider` request header.
     Header,
-    /// The provider the caller's session is pinned to.
+    /// The member the caller's session sticks to in its graph.
     SessionPin,
-    /// The active provider, used when nothing else applies.
+    /// The session's own tuned graph.
+    Overlay,
+    /// A graph the session was moved to.
+    Session,
+    /// The graph the request's harness is bound to.
+    Harness,
+    /// The global default graph, used when nothing else applies.
     #[default]
     Default,
     /// A rule this build does not know, reported by a newer gateway.
@@ -85,7 +132,7 @@ pub fn parse_route_provider_spec(
     raw_spec: &str,
 ) -> Option<(ProviderId, Option<OptimizationPolicy>)> {
     let spec = ProviderRouteSpec::parse(raw_spec)?;
-    Some((spec.provider?, spec.optimization))
+    Some((spec.provider()?.clone(), spec.optimization))
 }
 
 /// Builds clean, unprefixed `<api_gateway_bridge_rules>` for native Platform HTTP APIs when

@@ -428,10 +428,10 @@ async fn serve(
                 Ok(Arc::new(Some(Arc::new(client))))
             })
         });
-    let agy_backends = Arc::new(AgyBackendPool::with_factory(
-        Arc::clone(&backend),
-        live_factory,
-    ));
+    let agy_backends = Arc::new(
+        AgyBackendPool::with_factory(Arc::clone(&backend), live_factory)
+            .with_default_proxy(agy_proxy.clone()),
+    );
 
     let app_state = AppState {
         backend,
@@ -442,7 +442,7 @@ async fn serve(
             title_model_file: Some(state_paths.title_model_file()),
             spill_dir: Some(spill_dir),
             settings_path: Some(state_paths.settings_file()),
-            default_model,
+            default_model: default_model.into(),
             acp_mode,
             api_key,
             limits,
@@ -551,6 +551,10 @@ async fn serve(
         app_state.clone(),
         stop_rx.clone(),
         updater,
+    ));
+    bg_tasks.spawn(liftgate_server::provider_runtime::run_routing_maintenance(
+        Arc::clone(&provider_registry),
+        stop_rx.clone(),
     ));
 
     if let Some((launch, ready)) = managed {

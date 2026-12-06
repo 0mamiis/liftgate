@@ -592,7 +592,8 @@ pub(super) fn upgrade_gateway_error(err: GatewayError, model: &ModelId) -> Gatew
         | GatewayError::Protocol { .. }
         | GatewayError::UpstreamProviderHttp { .. }
         | GatewayError::PreviousResponseNotFound { .. }
-        | GatewayError::ProviderState { .. } => err,
+        | GatewayError::ProviderState { .. }
+        | GatewayError::Route { .. } => err,
     }
 }
 
@@ -629,7 +630,9 @@ pub(super) fn upgrade_acp_error(err: AcpError, model: &ModelId) -> AcpError {
         | AcpError::LocalContinuationLimit { .. }
         | AcpError::EmptyUpstreamResponse { .. }
         | AcpError::Cancelled
-        | AcpError::ContextLengthExceeded { .. } => err,
+        | AcpError::ContextLengthExceeded { .. }
+        | AcpError::AgentNotInstalled { .. }
+        | AcpError::UpstreamFailed { .. } => err,
     }
 }
 
@@ -650,6 +653,7 @@ pub(super) fn signal_to_acp_error(
         UpstreamBannerSignal::RateLimited => AcpError::UpstreamRateLimited {
             model: model.as_str().to_owned(),
             detail,
+            retry_after_ms: None,
         },
         UpstreamBannerSignal::FatalAgentError => AcpError::UpstreamAgentTerminated { detail },
     }

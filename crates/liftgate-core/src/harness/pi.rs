@@ -89,14 +89,15 @@ pub(super) async fn build_pi_invocation(
         args.opt.as_deref(),
         true,
     )
-    .await?;
+    .await?
+    .with_launch("pi");
 
     let primary_model = requested_model
         .map(str::to_owned)
         .unwrap_or_else(|| target.default_model.clone());
     let discovered_models = target
         .client
-        .fetch_models_for_route(target.route_spec.as_deref())
+        .fetch_models_in(&target.scope_path())
         .await
         .unwrap_or_default();
     let fast_model = resolve_fast_model(
@@ -117,7 +118,17 @@ pub(super) async fn build_pi_invocation(
         discovered_models,
     };
 
-    let provider_ts = build_pi_provider_extension_ts(&sync_params, true)?;
+    let mut provider_ts = build_pi_provider_extension_ts(&sync_params, true)?;
+    if args.mcp {
+        // Pi registers MCP servers an extension names for the session it runs.
+        let (program, mcp_args) = target.mcp_command(state_paths);
+        provider_ts = liftgate_harness::pi::extension_with_mcp_server(
+            &provider_ts,
+            "liftgate",
+            &program,
+            &mcp_args,
+        );
+    }
     let provider_guard =
         EphemeralFileGuard::create(state_paths, "pi-provider", "ts", provider_ts.as_bytes())?;
 
@@ -168,7 +179,7 @@ pub(super) async fn build_pi_invocation(
             program: resolved_cmd.program,
             args: full_args,
             cwd,
-            env_set,
+            env_set: super::launch_env_set(env_set, &target),
             env_remove: Vec::new(),
             cleanup_files: Vec::new(),
             hold_open_on_exit: hold_open,

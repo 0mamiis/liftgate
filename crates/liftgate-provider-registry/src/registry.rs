@@ -13,12 +13,11 @@ use liftgate_types::config::{ModelId, ProxyUrl};
 use liftgate_types::provider::{
     ApiKeySource, OptimizationMode, OptimizationPolicy, ProviderCapabilities, ProviderDriverKind,
     ProviderId, ProviderModelEntry, ProviderProfileConfig, ProviderRegistryConfig,
-    ProviderRouteSource, ProviderRouteSpec,
+    ProviderRouteSource,
 };
 use liftgate_types::telemetry::{ProviderReadiness, ProviderTelemetrySummary};
 use serde::{Deserialize, Serialize};
 
-use crate::affinity::SessionAffinityStore;
 use crate::continuation::{
     AnthropicThinkingCache, ResponseContinuationStore, StoredResponseContinuation,
     ThoughtSignatureCache, collect_signatures_for, is_self_contained_continuation,
@@ -195,6 +194,39 @@ impl RegistryInner {
         }
     }
 
+    /// What a request for instance `id` resolves to; `optimization` is the policy routing settled
+    /// on (the request's, the session's or a node's), else the profile's, else the global one.
+    fn resolved(
+        &self,
+        id: &ProviderId,
+        source: ProviderRouteSource,
+        optimization: Option<OptimizationPolicy>,
+        model_override: Option<ModelId>,
+    ) -> Result<ResolvedProvider, ProviderRegistryError> {
+        let profile = self
+            .config
+            .get(id)
+            .cloned()
+            .ok_or_else(|| unknown_provider(id))?;
+        if !profile.enabled {
+            return Err(ProviderRegistryError::ProviderDisabled {
+                provider_id: profile.id.as_str().to_owned(),
+            });
+        }
+        let optimization = optimization
+            .or_else(|| profile.optimization.clone())
+            .unwrap_or_else(|| self.config.optimization.clone());
+        Ok(ResolvedProvider {
+            capabilities: profile.capabilities(),
+            api_key: resolve_api_key(&profile.id, &profile.auth, &self.credentials.keys),
+            effective_proxy: self.effective_proxy(&profile),
+            profile,
+            route: source,
+            optimization,
+            model_override,
+        })
+    }
+
     fn readiness(&self, profile: &ProviderProfileConfig) -> ProviderReadiness {
         ProviderReadiness::derive(profile.enabled, self.auth_configured(profile))
     }
@@ -271,6 +303,8 @@ pub struct ResolvedProvider {
     pub optimization: OptimizationPolicy,
     pub api_key: Option<String>,
     pub effective_proxy: Option<ProxyUrl>,
+    /// The model to send instead of the requested one (a graph leaf's mapping).
+    pub model_override: Option<ModelId>,
 }
 
 /// Process-local cache scope for signed history from one provider account and model.
@@ -288,19 +322,6 @@ impl ResolvedProvider {
             model,
         )))
     }
-}
-
-/// Transport-agnostic routing inputs extracted from one HTTP request.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RouteHints<'a> {
-    /// `<spec>` of a `/p/<spec>/…` URL.
-    pub url_spec: Option<&'a str>,
-    /// `x-liftgate-provider` header.
-    pub provider_header: Option<&'a str>,
-    /// `x-liftgate-optimization` header.
-    pub optimization_header: Option<&'a str>,
-    /// Caller session keys (headers, body metadata, `resp:` ids, `conv:` anchors), most specific first.
-    pub session_keys: &'a [String],
 }
 
 /// Redacted registry view served by `/api/telemetry/providers` and `lg provider list`.
@@ -368,7 +389,6 @@ pub struct ProviderRegistry {
     /// Model lists discovered live from HTTP providers' model endpoints (not persisted).
     discovered: RwLock<HashMap<ProviderId, Vec<ProviderModelEntry>>>,
     continuations: Mutex<ResponseContinuationStore>,
-    session_affinity: Mutex<SessionAffinityStore>,
     conversations: Mutex<ConversationTracker>,
     thought_signatures: Mutex<ThoughtSignatureCache>,
     anthropic_thinking: Mutex<AnthropicThinkingCache>,
@@ -405,7 +425,6 @@ impl ProviderRegistry {
             }),
             discovered: RwLock::new(HashMap::new()),
             continuations: Mutex::new(ResponseContinuationStore::default()),
-            session_affinity: Mutex::new(SessionAffinityStore::default()),
             conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
@@ -454,9 +473,6 @@ impl ProviderRegistry {
             continuations: Mutex::new(ResponseContinuationStore::load_from_path(
                 state_dir.join(files::CONTINUATIONS),
             )),
-            session_affinity: Mutex::new(SessionAffinityStore::load_from_path(
-                state_dir.join(files::SESSION_AFFINITY),
-            )),
             conversations: Mutex::new(ConversationTracker::default()),
             thought_signatures: Mutex::new(ThoughtSignatureCache::default()),
             anthropic_thinking: Mutex::new(AnthropicThinkingCache::default()),
@@ -475,8 +491,8 @@ impl ProviderRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Serializes writers of `providers.json` / `credentials.json` (and reloads) without
-    /// blocking readers of the in-memory state.
+    /// Serializes writers of `providers.json` / `credentials.json` (and reloads)
+    /// without blocking readers of the in-memory state.
     fn lock_files(&self) -> std::sync::MutexGuard<'_, ()> {
         self.file_mutation
             .lock()
@@ -514,8 +530,9 @@ impl ProviderRegistry {
         Ok(out)
     }
 
-    /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit (`lg provider`).
-    /// Returns `Ok(false)` for in-memory registries; on a corrupt file the current state is kept.
+    /// Re-reads `providers.json` / `credentials.json` after an out-of-process edit
+    /// (`lg provider`). Returns `Ok(false)` for in-memory registries; on a corrupt file the current
+    /// state is kept.
     pub fn reload_from_disk(&self) -> Result<bool, ProviderRegistryError> {
         let _files = self.lock_files();
         let (prov_path, cred_path) = {
@@ -569,6 +586,18 @@ impl ProviderRegistry {
         self.read_guard().effective_proxy(profile)
     }
 
+    /// The outbound proxy instances without one of their own use.
+    #[must_use]
+    pub fn default_proxy(&self) -> Option<ProxyUrl> {
+        self.read_guard().default_proxy.clone()
+    }
+
+    /// Changes the outbound proxy instances without one of their own use. Requests from now on
+    /// use it: an `agy` instance whose proxy changed starts a new process at its next request.
+    pub fn set_default_proxy(&self, proxy: Option<ProxyUrl>) {
+        self.write_guard().default_proxy = proxy;
+    }
+
     /// Suggests an unused ID without adopting another account's retained state directory.
     /// Suggestions are advisory. Dashboard creates check again while holding the mutation lock.
     pub fn fresh_instance_id(
@@ -609,6 +638,53 @@ impl ProviderRegistry {
     #[must_use]
     pub fn active_provider(&self) -> ProviderId {
         self.read_guard().config.active_provider.clone()
+    }
+
+    /// Records that `id` passed a sign-in or connection test at `now_ms`. Every pass is
+    /// recorded, so a sign-in failure's cooldown ends with the next one. Whether it wrote.
+    pub fn mark_verified(
+        &self,
+        id: &ProviderId,
+        now_ms: u64,
+    ) -> Result<bool, ProviderRegistryError> {
+        if self
+            .profile(id)
+            .is_none_or(|p| p.verified_ms.is_some_and(|at| at >= now_ms))
+        {
+            return Ok(false);
+        }
+        self.commit(|next| {
+            let profile = next
+                .config
+                .get_mut(id)
+                .ok_or_else(|| unknown_provider(id))?;
+            profile.verified_ms = Some(profile.verified_ms.map_or(now_ms, |at| at.max(now_ms)));
+            Ok(())
+        })
+        .map(|()| true)
+    }
+
+    /// The instances automatic pools take in, in order: ready instances the person chose — the
+    /// active one, the ones they added, ones holding a stored key, and built-ins that passed a
+    /// test. A built-in that only finds a key in the environment, or a CLI nobody signed in to,
+    /// stays out (a graph can still name it).
+    #[must_use]
+    pub fn automatic_instances(&self) -> Vec<ProviderId> {
+        let guard = self.read_guard();
+        let active = &guard.config.active_provider;
+        guard
+            .config
+            .providers
+            .iter()
+            .filter(|p| {
+                guard.readiness(p) == ProviderReadiness::Ready
+                    && (&p.id == active
+                        || !p.is_builtin_default()
+                        || matches!(p.auth, ApiKeySource::Stored)
+                        || p.verified_ms.is_some())
+            })
+            .map(|p| p.id.clone())
+            .collect()
     }
 
     /// Makes `id` the default for requests without an explicit route or session pin.
@@ -875,125 +951,53 @@ impl ProviderRegistry {
         Ok(Some(settled))
     }
 
-    /// Resolves the provider for a request: an explicit `/p/<spec>` or `x-liftgate-provider`
-    /// override first, then the provider a caller session is pinned to, then the active provider.
-    /// The returned flag is `true` when the provider was chosen explicitly by the caller.
-    pub fn resolve(
+    /// Resolves instance `id` for a request that routing sent there: its profile, key, proxy
+    /// and the policy routing settled on (else the profile's, else the global one).
+    pub fn resolve_instance(
         &self,
-        hints: &RouteHints<'_>,
-    ) -> Result<(ResolvedProvider, bool), ProviderRegistryError> {
-        let route = match hints.url_spec.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(spec) => Some(ProviderRouteSpec::parse(spec).ok_or_else(|| {
-                ProviderRegistryError::InvalidRouteSpec {
-                    spec: spec.to_owned(),
-                }
-            })?),
-            None => None,
-        };
-        let header_provider = match hints
-            .provider_header
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(ProviderId::try_new(raw).map_err(|_| {
-                ProviderRegistryError::InvalidRouteSpec {
-                    spec: raw.to_owned(),
-                }
-            })?),
-            None => None,
-        };
-        let header_opt = hints
-            .optimization_header
-            .and_then(OptimizationPolicy::from_slug);
-        let route_opt = route.as_ref().and_then(|r| r.optimization.clone());
-        let explicit_provider = match (route.and_then(|r| r.provider), header_provider) {
-            (Some(id), _) => Some((id, ProviderRouteSource::Path)),
-            (None, Some(id)) => Some((id, ProviderRouteSource::Header)),
-            (None, None) => None,
-        };
-
-        let guard = self.read_guard();
-        let (target_id, pinned_opt, source) = match explicit_provider {
-            Some((id, source)) => (id, None, source),
-            None => {
-                let pinned = if hints.session_keys.is_empty() {
-                    None
-                } else {
-                    lock(&self.session_affinity).lookup(hints.session_keys)
-                };
-                match pinned {
-                    Some((pinned_id, opt))
-                        if guard.config.get(&pinned_id).is_some_and(|p| p.enabled) =>
-                    {
-                        (pinned_id, Some(opt), ProviderRouteSource::SessionPin)
-                    }
-                    _ => (
-                        guard.config.active_provider.clone(),
-                        None,
-                        ProviderRouteSource::Default,
-                    ),
-                }
-            }
-        };
-
-        let profile = guard
-            .config
-            .get(&target_id)
-            .cloned()
-            .ok_or_else(|| unknown_provider(&target_id))?;
-        if !profile.enabled {
-            return Err(ProviderRegistryError::ProviderDisabled {
-                provider_id: profile.id.as_str().to_owned(),
-            });
-        }
-        let optimization = header_opt
-            .or(route_opt)
-            .or(pinned_opt)
-            .or_else(|| profile.optimization.clone())
-            .unwrap_or_else(|| guard.config.optimization.clone());
-        let capabilities = profile.capabilities();
-        let api_key = resolve_api_key(&profile.id, &profile.auth, &guard.credentials.keys);
-        let effective_proxy = guard.effective_proxy(&profile);
-        Ok((
-            ResolvedProvider {
-                profile,
-                route: source,
-                capabilities,
-                optimization,
-                api_key,
-                effective_proxy,
-            },
-            source.is_explicit(),
-        ))
+        id: &ProviderId,
+        source: ProviderRouteSource,
+        optimization: Option<OptimizationPolicy>,
+        model_override: Option<ModelId>,
+    ) -> Result<ResolvedProvider, ProviderRegistryError> {
+        self.read_guard()
+            .resolved(id, source, optimization, model_override)
     }
 
-    /// Pins caller session `keys` to `resolved` so later turns of the same session keep using it
-    /// even if the active provider changes. Existing pins are only replaced when `overwrite`.
-    pub fn record_session_affinity(
-        &self,
-        keys: &[String],
-        resolved: &ResolvedProvider,
-        overwrite: bool,
-    ) {
-        if keys.is_empty() {
-            return;
-        }
-        let to_write = lock(&self.session_affinity).bind_keys(
-            keys,
-            &resolved.profile.id,
-            &resolved.optimization,
-            overwrite,
-        );
-        if let Some((path, snapshot)) = to_write {
-            // Losing a pin only costs routing stickiness after a restart; never fail the turn.
-            let _ = write_json_private(&path, &snapshot);
-        }
+    /// Every instance id, in `providers.json` order.
+    #[must_use]
+    pub fn instance_ids(&self) -> Vec<ProviderId> {
+        self.read_guard()
+            .config
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    /// The global optimization policy.
+    #[must_use]
+    pub fn global_optimization(&self) -> OptimizationPolicy {
+        self.read_guard().config.optimization.clone()
     }
 
     /// The persisted profile of `id` (never contains secrets).
     #[must_use]
     pub fn profile(&self, id: &ProviderId) -> Option<ProviderProfileConfig> {
         self.read_guard().config.get(id).cloned()
+    }
+
+    /// The driver of `id`, or `None` when unknown. Reads one field: no profile is cloned.
+    #[must_use]
+    pub fn driver(&self, id: &ProviderId) -> Option<ProviderDriverKind> {
+        self.read_guard().config.get(id).map(|p| p.driver)
+    }
+
+    /// When `id` first passed a sign-in or connection test (Unix ms); `None` when it never did
+    /// or is unknown. Reads one field: no profile is cloned.
+    #[must_use]
+    pub fn verified_ms(&self, id: &ProviderId) -> Option<u64> {
+        self.read_guard().config.get(id)?.verified_ms
     }
 
     /// Whether a key for `id` is stored in the vault (the key itself is never returned).
@@ -1453,6 +1457,17 @@ mod tests {
     }
 
     #[test]
+    fn every_passed_test_is_recorded_as_a_new_verification() {
+        let reg = registry_with("gemini");
+        let id = reg.active_provider();
+        assert!(reg.mark_verified(&id, 1_000).unwrap());
+        // A later pass is news: it is what ends a sign-in failure's cooldown.
+        assert!(reg.mark_verified(&id, 2_000).unwrap());
+        assert_eq!(reg.profile(&id).and_then(|p| p.verified_ms), Some(2_000));
+        assert!(!reg.mark_verified(&id, 1_500).unwrap(), "never earlier");
+    }
+
+    #[test]
     fn launch_revision_tracks_the_proxy_without_revealing_it() {
         let profile = ProviderProfileConfig::builtin(
             ProviderId::try_new("codex-app-server").unwrap(),
@@ -1469,7 +1484,14 @@ mod tests {
     #[test]
     fn signed_history_is_bound_to_the_resolved_account_endpoint_and_model() {
         let reg = registry_with("gemini");
-        let (mut provider, _) = reg.resolve(&RouteHints::default()).unwrap();
+        let mut provider = reg
+            .resolve_instance(
+                &reg.active_provider(),
+                ProviderRouteSource::Default,
+                None,
+                None,
+            )
+            .unwrap();
         let model = ModelId::try_new("gemini-4-carbon").unwrap();
         provider.api_key = Some("first-test-account".into());
         let first = provider.signature_scope(&model);
@@ -1486,62 +1508,35 @@ mod tests {
     }
 
     #[test]
-    fn explicit_route_beats_pin_beats_active() {
+    fn an_instance_resolves_with_the_source_policy_and_model_routing_chose() {
         let reg = registry_with("agy");
-        let keys = vec!["sess:id:session-1".to_owned()];
-        let (first, explicit) = reg
-            .resolve(&RouteHints {
-                url_spec: Some("openai"),
-                session_keys: &keys,
-                ..RouteHints::default()
-            })
+        let model = ModelId::try_new("gpt-5.4").unwrap();
+        let resolved = reg
+            .resolve_instance(
+                &ProviderId::openai(),
+                ProviderRouteSource::Harness,
+                Some(OptimizationPolicy::passthrough()),
+                Some(model.clone()),
+            )
             .unwrap();
-        assert!(explicit);
-        assert_eq!(first.profile.id, ProviderId::openai());
-        assert_eq!(first.route, ProviderRouteSource::Path);
-        reg.record_session_affinity(&keys, &first, true);
-
-        let (pinned, explicit) = reg
-            .resolve(&RouteHints {
-                session_keys: &keys,
-                ..RouteHints::default()
-            })
-            .unwrap();
-        assert!(!explicit);
-        assert_eq!(pinned.profile.id, ProviderId::openai());
-        assert_eq!(pinned.route, ProviderRouteSource::SessionPin);
-
-        let (fresh, _) = reg.resolve(&RouteHints::default()).unwrap();
-        assert_eq!(fresh.profile.id, ProviderId::agy());
-        assert_eq!(fresh.route, ProviderRouteSource::Default);
-        let (named, _) = reg
-            .resolve(&RouteHints {
-                provider_header: Some("openai"),
-                ..RouteHints::default()
-            })
-            .unwrap();
-        assert_eq!(named.route, ProviderRouteSource::Header);
-    }
-
-    #[test]
-    fn optimization_only_route_keeps_provider_and_overrides_mode() {
-        let reg = registry_with("gemini");
-        let (resolved, explicit) = reg
-            .resolve(&RouteHints {
-                url_spec: Some("@passthrough"),
-                ..RouteHints::default()
-            })
-            .unwrap();
-        assert!(!explicit);
-        assert_eq!(resolved.profile.id, ProviderId::gemini());
-        assert_eq!(resolved.optimization.mode(), OptimizationMode::Passthrough);
+        assert_eq!(resolved.profile.id, ProviderId::openai());
+        assert_eq!(resolved.route, ProviderRouteSource::Harness);
+        assert_eq!(resolved.optimization, OptimizationPolicy::passthrough());
+        assert_eq!(resolved.model_override, Some(model));
         assert!(matches!(
-            reg.resolve(&RouteHints {
-                url_spec: Some("openai@turbo"),
-                ..RouteHints::default()
-            }),
-            Err(ProviderRegistryError::InvalidRouteSpec { .. })
+            reg.resolve_instance(
+                &ProviderId::try_new("nobody").unwrap(),
+                ProviderRouteSource::Path,
+                None,
+                None
+            ),
+            Err(ProviderRegistryError::UnknownProvider { .. })
         ));
+        // Without a policy of its own, the request takes the global one.
+        let global = reg
+            .resolve_instance(&ProviderId::agy(), ProviderRouteSource::Default, None, None)
+            .unwrap();
+        assert_eq!(global.optimization, reg.global_optimization());
     }
 
     #[test]
@@ -1558,10 +1553,7 @@ mod tests {
             Some(ProviderReadiness::Disabled)
         );
         assert!(matches!(
-            reg.resolve(&RouteHints {
-                url_spec: Some("openai"),
-                ..RouteHints::default()
-            }),
+            reg.resolve_instance(&ProviderId::openai(), ProviderRouteSource::Path, None, None),
             Err(ProviderRegistryError::ProviderDisabled { .. })
         ));
         assert!(matches!(

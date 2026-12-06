@@ -170,6 +170,16 @@ pub(super) async fn handle_test_provider<B: AcpBackend>(
             }
         }
     }
+    // A passed test is the person's choice to use the instance: automatic pools take it in.
+    let marked = write_off_workers(Arc::clone(&registry), {
+        let id = id.clone();
+        move |r| r.mark_verified(&id, unix_timestamp_ms())
+    })
+    .await;
+    if matches!(marked, Ok(true)) {
+        state.with_directory(|registry, dir| registry.routing().instances_changed(dir));
+        state.telemetry.notify_change();
+    }
     Json(report).into_response()
 }
 
@@ -271,11 +281,13 @@ pub(super) fn rebinding_safe_host(authority: &str) -> bool {
 }
 
 pub(super) fn forbidden_origin_response() -> Response {
-    (
+    error_response(
         StatusCode::FORBIDDEN,
-        Json(json!({ "error": { "type": "permission_error", "code": "cross_origin_rejected", "message": "this request must come from the dashboard origin" } })),
+        "permission_error",
+        "cross_origin_rejected",
+        "this request must come from the dashboard origin".to_owned(),
+        None,
     )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -589,10 +601,13 @@ pub(super) async fn handle_set_provider_enabled<B: AcpBackend>(
 
 /// `409`: the ID names another profile or vault entry, or a removed instance's retained login.
 pub(super) fn provider_exists_response(id: &liftgate_types::provider::ProviderId) -> Response {
-    let message = format!("provider ID `{id}` is already in use or has retained state");
-    let error =
-        json!({ "type": "invalid_request_error", "code": "provider_exists", "message": message });
-    (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "invalid_request_error",
+        "provider_exists",
+        format!("provider ID `{id}` is already in use or has retained state"),
+        None,
+    )
 }
 
 /// `502` with the probe failure body the dashboard and `lg provider test` read.
@@ -605,14 +620,20 @@ fn probe_failure(id: &liftgate_types::provider::ProviderId, kind: &str, error: S
 }
 
 pub(super) fn invalid_provider_id_response() -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": { "type": "invalid_request_error", "code": "invalid_provider_id", "message": "invalid provider_id" } })),
-    )
-        .into_response()
+    invalid_id_response("provider")
 }
 
-/// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.
+/// `400` for a request whose `kind` id (`provider`, `route`, `model`) is not a valid one.
+pub(super) fn invalid_id_response(kind: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &format!("invalid_{kind}_id"),
+        format!("invalid {kind} id"),
+        None,
+    )
+}
+
 /// Runs a registry write on the blocking pool: it re-reads and fsyncs the state files.
 #[expect(
     clippy::result_large_err,
@@ -635,7 +656,10 @@ where
     }
 }
 
-fn registry_error_response(err: liftgate_provider_registry::ProviderRegistryError) -> Response {
+/// Maps a registry failure to a stable JSON error envelope; the cause chain goes to the log.
+pub(super) fn registry_error_response(
+    err: liftgate_provider_registry::ProviderRegistryError,
+) -> Response {
     tracing::warn!(error = ?err, "provider registry update failed");
     GatewayError::from(err).into_openai_response()
 }

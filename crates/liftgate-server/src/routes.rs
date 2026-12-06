@@ -52,7 +52,8 @@ use crate::{
     context_capture::{ContextCaptureIoError, ContextCaptureUpdate},
     error::{AcpError, GatewayError, RequestBodyError},
     provider_runtime::{
-        compute_conversation_anchor_key, execute_provider_aware_turn_with_affinity,
+        RequestScope, TurnKeys, compute_conversation_anchor_key,
+        execute_provider_aware_turn_with_affinity, starts_user_turn,
     },
     session_pool::SessionPool,
     telemetry::{TelemetryHub, unix_timestamp_ms},
@@ -121,22 +122,38 @@ pub struct AppState<B: AcpBackend> {
 }
 
 impl<B: AcpBackend> AppState<B> {
+    /// Runs `f` with the instances as the gateway sees them now (memoized for the call).
+    pub fn with_directory<R>(
+        &self,
+        f: impl FnOnce(
+            &crate::provider_runtime::ProviderRuntimeRegistry,
+            &crate::provider_runtime::GatewayDirectory<'_>,
+        ) -> R,
+    ) -> R {
+        let registry = self.telemetry.provider_registry();
+        let live: &dyn crate::provider_runtime::LiveCatalogs = &*self.agy_backends;
+        let dir = crate::provider_runtime::GatewayDirectory::current(
+            &registry,
+            Some(live),
+            &self.telemetry,
+        );
+        f(&registry, &dir)
+    }
+
     /// Resolves the `agy acp` backend for `profile`, spawning an isolated instance when needed.
     pub async fn resolve_agy_backend(
         &self,
         profile: &ProviderProfileConfig,
     ) -> Result<Arc<B>, AcpError> {
         let registry = self.telemetry.provider_registry();
-        let data_dir = registry.resolved_data_dir(profile);
-        let proxy = registry
-            .profiles_with_effective_proxy()
-            .into_iter()
-            .find(|(p, _)| p.id == profile.id)
-            .and_then(|(_, proxy)| proxy);
-        self.agy_backends
-            .resolve(profile, data_dir.as_deref(), proxy.as_ref())
-            .await
-            .map_err(AcpError::from)
+        let proxy = registry.effective_proxy_for(profile);
+        crate::provider_runtime::resolve_agy_instance(
+            &self.agy_backends,
+            &registry,
+            profile,
+            proxy.as_ref(),
+        )
+        .await
     }
 }
 
@@ -394,6 +411,112 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
             "/api/telemetry/providers/{provider_id}",
             get(handle_get_provider_detail::<B>),
         )
+        .route("/api/guide", get(handle_guide::<B>))
+        .route("/api/guide/{topic}", get(handle_guide_topic))
+        .route("/api/openapi.json", get(handle_openapi))
+        .route("/llms.txt", get(handle_llms_txt))
+        .route("/api/routing", get(handle_routing_overview::<B>))
+        .route("/api/routing/history", get(handle_routing_history::<B>))
+        .route(
+            "/api/routing/settings",
+            get(handle_routing_settings::<B>).put(handle_set_routing_settings::<B>),
+        )
+        .route("/api/routing/events", get(handle_routing_events::<B>))
+        .route(
+            "/api/settings/default-model",
+            get(handle_get_default_model::<B>).put(handle_set_default_model::<B>),
+        )
+        .route(
+            "/api/settings/proxy",
+            get(handle_get_proxy::<B>).put(handle_set_proxy::<B>),
+        )
+        .route("/api/fragments", get(handle_list_fragments::<B>))
+        .route(
+            "/api/fragments/{name}",
+            get(handle_get_fragment::<B>)
+                .put(handle_put_fragment::<B>)
+                .delete(handle_delete_fragment::<B>),
+        )
+        .route("/api/routes", get(handle_list_routes::<B>))
+        .route("/api/routes/{route_id}", get(handle_get_route::<B>))
+        .route(
+            "/api/routes/{route_id}/catalog",
+            get(handle_route_catalog::<B>),
+        )
+        .route(
+            "/api/routes/{route_id}/revisions",
+            get(handle_route_revisions::<B>),
+        )
+        .route(
+            "/api/routes/{route_id}/revisions/{revision}",
+            get(handle_route_revision::<B>),
+        )
+        .route("/api/routes/{route_id}/diff", get(handle_route_diff::<B>))
+        .route(
+            "/api/changesets",
+            get(handle_list_changesets::<B>).post(handle_open_changeset::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}",
+            get(handle_get_changeset::<B>).delete(handle_discard_changeset::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/ops",
+            post(handle_changeset_ops::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/undo",
+            post(handle_changeset_undo::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/redo",
+            post(handle_changeset_redo::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/diff",
+            get(handle_changeset_diff::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/catalog",
+            get(handle_changeset_catalog::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/validate",
+            post(handle_changeset_validate::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/simulate",
+            post(handle_changeset_simulate::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/commit",
+            post(handle_changeset_commit::<B>),
+        )
+        .route(
+            "/api/changesets/{changeset_id}/save-as",
+            post(handle_changeset_save_as::<B>),
+        )
+        .route("/api/sessions", get(handle_list_sessions::<B>))
+        .route("/api/sessions/self", get(handle_session_self::<B>))
+        .route("/api/sessions/{session_id}", get(handle_get_session::<B>))
+        .route(
+            "/api/sessions/{session_id}/traces",
+            get(handle_session_traces::<B>),
+        )
+        .route(
+            "/api/sessions/{session_id}/end",
+            post(handle_end_session::<B>),
+        )
+        .route("/api/traces", get(handle_list_traces::<B>))
+        .route("/api/traces/stream", get(handle_trace_stream::<B>))
+        .route("/api/traces/stats", get(handle_trace_stats::<B>))
+        .route("/api/traces/{trace_id}", get(handle_get_trace::<B>))
+        .route("/api/instances", get(handle_list_instances::<B>))
+        .route(
+            "/api/instances/{instance_id}/cooldowns",
+            axum::routing::delete(handle_clear_cooldowns::<B>),
+        )
+        .route("/api/harnesses", get(handle_list_harnesses::<B>))
         .route(
             "/api/telemetry/providers/{provider_id}/fork",
             post(handle_fork_provider::<B>),
@@ -445,11 +568,66 @@ pub fn build_router<B: AcpBackend>(state: AppState<B>) -> Router {
         control_routes.layer(DefaultBodyLimit::max(CONTROL_ROUTE_BODY_LIMIT_BYTES));
     let turn_routes = turn_routes.layer(DefaultBodyLimit::disable());
 
-    control_routes
+    let mcp_state = state.clone();
+    let app = control_routes
         .merge(turn_routes)
         .layer(middleware::from_fn(cors_middleware))
         .layer(middleware::from_fn(no_store_for_private_dashboard_reads))
-        .with_state(state)
+        .with_state(state);
+    let scoped = app.clone();
+    let operations = app.clone();
+    app.route(
+        "/l/{harness}/{launch}/{*rest}",
+        axum::routing::any(move |req: Request| forward_launch_scope(scoped.clone(), req)),
+    )
+    .route(
+        "/mcp",
+        axum::routing::any(move |req: Request| {
+            handle_mcp(mcp_state.clone(), operations.clone(), req)
+        }),
+    )
+}
+
+/// `/l/<harness>/<launch>/<rest>`: the launch scope a launcher gives the harness it starts. The
+/// request continues as `/<rest>` with `x-liftgate-launch: <harness>/<launch>`, so routing knows
+/// the harness and the launch without guessing.
+async fn forward_launch_scope(router: Router, mut req: Request) -> Response {
+    use tower::ServiceExt as _;
+
+    let path = req.uri().path().to_owned();
+    let Some(rest) = path.strip_prefix("/l/") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut parts = rest.splitn(3, '/');
+    let (Some(harness), Some(launch), Some(tail)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(scope) = crate::provider_runtime::LaunchScope::parse(&format!("{harness}/{launch}"))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let target = match req.uri().query() {
+        Some(query) => format!("/{tail}?{query}"),
+        None => format!("/{tail}"),
+    };
+    let Ok(uri) = target.parse::<Uri>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *req.uri_mut() = uri;
+    let value = format!(
+        "{}/{}",
+        scope.harness.as_deref().unwrap_or("other"),
+        scope.launch
+    );
+    if let Ok(value) = HeaderValue::from_str(&value) {
+        req.headers_mut()
+            .insert(crate::provider_runtime::HEADER_LAUNCH, value);
+    }
+    match router.oneshot(req).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
 }
 
 /// Serves `router` over `listener` with graceful shutdown without exposing `axum`
@@ -497,6 +675,15 @@ use response_items::*;
 
 mod messages;
 use messages::*;
+
+mod routing_api;
+use routing_api::*;
+
+mod agent_api;
+use agent_api::*;
+
+mod settings_api;
+use settings_api::*;
 
 mod messages_stream;
 use messages_stream::*;

@@ -151,7 +151,7 @@ pub(super) async fn claude_desktop_available_models<B: AcpBackend>(
     let (default_model_id, mut available) = state
         .telemetry
         .provider_registry()
-        .models_for_provider(&profile.id, &agy_models, &state.config.default_model);
+        .models_for_provider(&profile.id, &agy_models, &state.config.default_model.get());
     if available.is_empty() {
         let fallback = default_model_id.as_str().to_owned();
         available.push(liftgate_types::acp::AvailableModel {
@@ -176,22 +176,20 @@ pub(super) async fn handle_claude_desktop_models<B: AcpBackend>(
         Ok(plan) => plan,
         Err(err) => return err.into_anthropic_response(),
     };
-    let resolved_prov = match state
-        .telemetry
-        .provider_registry()
-        .resolve_for_request(uri.path(), &headers)
+    let resolved_prov = match RequestScope::from_request(uri.path(), &headers)
+        .and_then(|scope| preferred_profile(&state, &scope, &headers))
     {
-        Ok(r) => r,
+        Ok(profile) => profile,
         Err(err) => return err.into_anthropic_response(),
     };
     let (default_model_id, available) =
-        claude_desktop_available_models(&state, &resolved_prov.profile).await;
+        claude_desktop_available_models(&state, &resolved_prov).await;
     let default_base = liftgate_types::model::strip_known_effort_suffix(default_model_id.as_str());
 
-    let meta = ProviderModelMeta::new(&state, &resolved_prov.profile);
+    let meta = ProviderModelMeta::new(&state, &resolved_prov);
     let mut families = desktop_families(
         &state,
-        &resolved_prov.profile,
+        &resolved_prov,
         &available,
         session_slot_plan.as_ref(),
     );

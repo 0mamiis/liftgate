@@ -16,7 +16,7 @@ pub enum ProviderRegistryError {
     UnknownProvider { provider_id: String },
 
     #[error(
-        "invalid provider route `{spec}`; expected `<provider>`, `<provider>@<mode>` or `@<mode>`"
+        "invalid provider route `{spec}`; expected `<provider>`, `route:<id>`, `<provider>@<mode>`, `route:<id>@<mode>`, or `@<mode>`"
     )]
     InvalidRouteSpec { spec: String },
 
