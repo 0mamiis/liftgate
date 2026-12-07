@@ -912,6 +912,55 @@ fn simulations_try_failures_without_touching_live_cooldowns() {
 }
 
 #[test]
+fn traces_by_instance_include_requests_that_moved_away_from_it() {
+    let routing = Routing::in_memory(&dir(), NOW);
+    commit_ops(
+        &routing,
+        &[Op::CreateRoute {
+            id: rid("coding"),
+            name: None,
+            from: None,
+            root: Some(coding_root()),
+        }],
+        Apply::NextUserTurn,
+    );
+    let (mut routed, pick) = routing
+        .route(
+            RouteRequest {
+                target: Some((Target::Route(rid("coding")), RouteSource::Header)),
+                ..request("gemini-4-carbon-high", "sess:id:moved", true)
+            },
+            &dir(),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(pick.instance, pid("agy"));
+    let next = routing
+        .failed(
+            &mut routed,
+            ErrorClass::QuotaExhausted,
+            None,
+            NOW + 5,
+            &dir(),
+        )
+        .unwrap();
+    assert_eq!(next.instance, pid("anthropic"));
+    routing.succeeded(routed, Some(10), NOW + 6, None);
+
+    let by = |instance: &str| {
+        routing.traces(&TraceFilter {
+            instance: Some(pid(instance)),
+            ..TraceFilter::default()
+        })
+    };
+    // The instance it moved away from and the one that served it both list the trace.
+    assert_eq!(by("agy").len(), 1);
+    assert_eq!(by("anthropic").len(), 1);
+    assert_eq!(by("agy")[0].result.instance, Some(pid("anthropic")));
+    assert!(by("openai").is_empty());
+}
+
+#[test]
 fn failures_nothing_takes_over_cool_the_instance_and_fail_the_trace() {
     let routing = Routing::in_memory(&dir(), NOW);
     let (mut routed, pick) = routing
