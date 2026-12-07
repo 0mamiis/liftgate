@@ -127,6 +127,9 @@ pub struct ToolCallRecord {
     pub duration_ms: Option<u64>,
     pub input_bytes: usize,
     pub output_bytes: usize,
+    /// UTF-8 byte length of the gateway-forwarded output when spilled or rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_output_bytes: Option<usize>,
     pub input_tokens_est: u64,
     pub output_tokens_est: u64,
     pub input_preview: String,
@@ -175,9 +178,6 @@ pub struct ToolCallDetail {
     /// client tool result (`None` when forwarded unchanged after basic control-noise scrubbing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded_output: Option<String>,
-    /// UTF-8 byte length of the forwarded text before any per-field storage cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_output_bytes: Option<usize>,
     /// The per-field byte cap clipped the stored input.
     #[serde(default)]
     pub input_truncated: bool,

@@ -511,6 +511,7 @@ mod tests {
             payload_bytes: bytes,
             prompt_preview: "hi".to_owned(),
             rewrite_count: Some(0),
+            spill_count: None,
             error: None,
             tool_error_count: None,
             raw_request_bytes: None,

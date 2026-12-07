@@ -351,17 +351,27 @@ function RewriteItem({
 export function ContextRewritesView({
   rewrites,
   focus,
+  initialKind = "all",
   onLocate,
 }: {
   rewrites: readonly ContextRewrite[];
   /** Index into `rewrites` to open and scroll to. */
   focus?: number | null;
+  /** Rewrite kind to pre-select when jumping from a spill badge. */
+  initialKind?: string;
   onLocate?: (messageIndex: number) => void;
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.context.rewrites;
-  const [kind, setKind] = useState<string>("all");
+  const resolvedInitialKind =
+    initialKind !== "all" && rewrites.some((rw) => rw.kind === initialKind) ? initialKind : "all";
+  const [kind, setKind] = useState<string>(resolvedInitialKind);
   const [activeFocus, setActiveFocus] = useState<number | null>(focus ?? null);
+  useEffect(() => {
+    setKind(
+      initialKind !== "all" && rewrites.some((rw) => rw.kind === initialKind) ? initialKind : "all",
+    );
+  }, [initialKind, rewrites]);
   useEffect(() => {
     setActiveFocus(focus ?? null);
     if (focus != null) setKind("all");
@@ -416,7 +426,7 @@ export function ContextRewritesView({
           key={idx}
           rewrite={rewrite}
           focused={activeFocus === idx}
-          defaultOpen={rewrites.length <= 3 || activeFocus === idx}
+          defaultOpen={listed.length <= 3 || activeFocus === idx}
           onLocate={onLocate}
         />
       ))}

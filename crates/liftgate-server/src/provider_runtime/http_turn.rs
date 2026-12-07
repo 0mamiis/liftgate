@@ -244,9 +244,18 @@ pub(super) async fn execute_stateless_http_turn(
         &rendered_cow,
         resolved.optimization.strip_billing_noise,
     );
-    let tool_outputs = spill_limit
-        .map(|limit| compact_native_tool_results(&mut working_messages, limit))
+    let (tool_outputs, compacted_tool_results) = spill_limit
+        .map(|limit| request::compact_native_tool_results_observed(&mut working_messages, limit))
         .unwrap_or_default();
+    for item in &compacted_tool_results {
+        task_guard.record_observed_tool_result_spill(
+            &item.call_id,
+            &item.tool_name,
+            &item.original,
+            &item.forwarded,
+            item.in_current_delta,
+        );
+    }
     let harness_sys_block_count = sys_blocks.len();
 
     let bridge_rules = if resolved.optimization.code_mode_enhancements

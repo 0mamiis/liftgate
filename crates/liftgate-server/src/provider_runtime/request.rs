@@ -122,34 +122,109 @@ pub(crate) fn retain_outbound_media<'a>(
     out
 }
 
+pub(crate) struct CompactedNativeToolResult {
+    pub call_id: String,
+    pub tool_name: String,
+    pub original: String,
+    pub forwarded: String,
+    pub in_current_delta: bool,
+}
+
+pub(crate) fn find_tool_name_for_call_id<'a>(
+    messages: &'a [CanonicalMessage],
+    call_id: &str,
+) -> Option<&'a str> {
+    let target_suffix = liftgate_tool_virtualizer::strip_call_prefix(call_id);
+    messages.iter().rev().find_map(|msg| {
+        msg.parts.iter().find_map(|part| match part {
+            CanonicalPart::ToolCall {
+                call_id: id, name, ..
+            } if id == call_id
+                || (!target_suffix.is_empty()
+                    && liftgate_tool_virtualizer::strip_call_prefix(id) == target_suffix) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Keep oversized tool output available to the local reader for this request only. The
 /// content-addressed reference and excerpt are identical when a harness replays its history.
+#[cfg(test)]
 pub(super) fn compact_native_tool_results(
     messages: &mut [CanonicalMessage],
     limit: std::num::NonZeroUsize,
 ) -> HashMap<String, String> {
+    compact_native_tool_results_observed(messages, limit).0
+}
+
+pub(super) fn compact_native_tool_results_observed(
+    messages: &mut [CanonicalMessage],
+    limit: std::num::NonZeroUsize,
+) -> (HashMap<String, String>, Vec<CompactedNativeToolResult>) {
     use liftgate_types::session_key::{
         format_content_addressed_spill_filename, truncate_head_tail_lines,
     };
 
-    let mut outputs = HashMap::new();
-    for part in messages.iter_mut().flat_map(|msg| &mut msg.parts) {
-        if let CanonicalPart::ToolResult { output, .. } = part
-            && output.len() > limit.get()
-        {
-            let path = format_content_addressed_spill_filename("tool output", output);
-            let notice =
-                format!("\nUse read_context_spill with path `{path}` for the complete output.");
-            let mut excerpt = truncate_head_tail_lines(
-                output,
-                limit.get().saturating_sub(notice.len()),
-                "tool output",
-            );
-            excerpt.push_str(&notice);
-            outputs.insert(path, std::mem::replace(output, excerpt));
+    let trailing_start = messages
+        .iter()
+        .rposition(|m| m.role == CanonicalRole::Assistant)
+        .map_or(0, |idx| idx + 1);
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    for msg in messages.iter() {
+        for part in &msg.parts {
+            if let CanonicalPart::ToolCall { call_id, name, .. } = part {
+                tool_names.insert(call_id.clone(), name.clone());
+                let suffix = liftgate_tool_virtualizer::strip_call_prefix(call_id);
+                if !suffix.is_empty() {
+                    tool_names
+                        .entry(suffix.to_owned())
+                        .or_insert_with(|| name.clone());
+                }
+            }
         }
     }
-    outputs
+
+    let mut outputs = HashMap::new();
+    let mut compacted = Vec::new();
+    for (msg_idx, msg) in messages.iter_mut().enumerate() {
+        let in_current_delta = msg_idx >= trailing_start;
+        for part in &mut msg.parts {
+            if let CanonicalPart::ToolResult {
+                call_id, output, ..
+            } = part
+                && output.len() > limit.get()
+            {
+                let path = format_content_addressed_spill_filename("tool output", output);
+                let notice =
+                    format!("\nUse read_context_spill with path `{path}` for the complete output.");
+                let mut excerpt = truncate_head_tail_lines(
+                    output,
+                    limit.get().saturating_sub(notice.len()),
+                    "tool output",
+                );
+                excerpt.push_str(&notice);
+                let original = std::mem::replace(output, excerpt.clone());
+                let suffix = liftgate_tool_virtualizer::strip_call_prefix(call_id);
+                let tool_name = tool_names
+                    .get(call_id.as_str())
+                    .or_else(|| tool_names.get(suffix))
+                    .cloned()
+                    .unwrap_or_else(|| "tool".to_owned());
+                compacted.push(CompactedNativeToolResult {
+                    call_id: call_id.clone(),
+                    tool_name,
+                    original: original.clone(),
+                    forwarded: excerpt,
+                    in_current_delta,
+                });
+                outputs.insert(path, original);
+            }
+        }
+    }
+    (outputs, compacted)
 }
 
 pub(super) fn split_system_and_conversation_messages(

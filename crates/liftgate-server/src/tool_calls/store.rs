@@ -7,7 +7,6 @@ pub(super) struct ToolCallEntry {
     pub(super) client_arguments: Option<String>,
     pub(super) output_blocks: Vec<ToolOutputBlock>,
     pub(super) forwarded_output: Option<String>,
-    pub(super) forwarded_output_bytes: Option<usize>,
     pub(super) input_truncated: bool,
     pub(super) output_truncated: bool,
     pub(super) forwarded_output_truncated: bool,
@@ -249,7 +248,6 @@ impl ToolCallStore {
             client_arguments: entry.client_arguments.clone(),
             output_blocks: entry.output_blocks.clone(),
             forwarded_output: entry.forwarded_output.clone(),
-            forwarded_output_bytes: entry.forwarded_output_bytes,
             input_truncated: entry.input_truncated,
             output_truncated: entry.output_truncated,
             forwarded_output_truncated: entry.forwarded_output_truncated,
@@ -386,6 +384,7 @@ impl ToolCallStore {
                 duration_ms: None,
                 input_bytes,
                 output_bytes: 0,
+                forwarded_output_bytes: None,
                 input_tokens_est: estimate_tokens(input_bytes),
                 output_tokens_est: 0,
                 input_preview,
@@ -395,7 +394,6 @@ impl ToolCallStore {
             client_arguments: client_stored,
             output_blocks: Vec::new(),
             forwarded_output: None,
-            forwarded_output_bytes: None,
             input_truncated: wire_cut || client_cut,
             output_truncated: false,
             forwarded_output_truncated: false,
@@ -480,7 +478,7 @@ impl ToolCallStore {
         entry.output_truncated = cut;
         if fwd_stored.is_some() {
             entry.forwarded_output = fwd_stored;
-            entry.forwarded_output_bytes = fwd_bytes;
+            entry.record.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
         }
         let flush = if matches!(
@@ -588,7 +586,7 @@ impl ToolCallStore {
         entry.record.output_spilled |= spilled;
         if fwd_stored.is_some() {
             entry.forwarded_output = fwd_stored;
-            entry.forwarded_output_bytes = fwd_bytes;
+            entry.record.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
         }
         entry.record.revision = revision;

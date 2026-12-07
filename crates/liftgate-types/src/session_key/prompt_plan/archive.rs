@@ -618,13 +618,20 @@ pub(super) fn render_parts_into<S: TruncationSpillSink>(
                 } else if trimmed_output.len() > limits.max_tool_result_bytes {
                     let spilled =
                         spill.spill_truncated_content("archival tool output", raw_trimmed);
-                    truncate_middle_utf8_bytes_pre_spilled(
+                    let truncated = truncate_middle_utf8_bytes_pre_spilled(
                         trimmed_output,
                         limits.max_tool_result_bytes,
                         13,
                         20,
                         spilled.as_deref(),
-                    )
+                    );
+                    spill.record_spilled_tool_result(
+                        call_id,
+                        output,
+                        &truncated,
+                        spilled.is_some(),
+                    );
+                    truncated
                 } else {
                     trimmed_output.to_owned()
                 };

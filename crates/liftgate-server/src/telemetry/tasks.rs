@@ -201,6 +201,7 @@ impl ActiveTaskGuard {
     }
 
     /// Keeps a client tool result the gateway changed before forwarding, for full-context capture.
+    /// Returns `true` when this call had not yet been recorded on the current turn.
     pub fn record_tool_result_rewrite(
         &self,
         call_id: &str,
@@ -209,14 +210,21 @@ impl ActiveTaskGuard {
         original: &str,
         rewritten: &str,
         spilled: bool,
-    ) {
+    ) -> bool {
         let Some(capture) = self.text_capture.as_ref() else {
-            return;
+            return true;
         };
         let mut buf = match capture.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        let duplicate = buf.tool_result_rewrites.iter().any(|existing| {
+            existing.call_id == call_id
+                || (!nonce_suffix.is_empty() && existing.nonce_suffix == nonce_suffix)
+        });
+        if duplicate {
+            return false;
+        }
         let mut truncated = false;
         let bounded_original =
             bound_rewrite_text(original, &mut buf.tool_result_rewrite_bytes, &mut truncated);
@@ -237,6 +245,39 @@ impl ActiveTaskGuard {
             truncated,
         };
         buf.tool_result_rewrites.push(entry);
+        true
+    }
+
+    /// Records a tool result that was spilled outside the suspended MCP reply loop (native HTTP
+    /// turns, warm XML/unwound ACP turns, and cold-session replays) in both `ToolCallStore` and
+    /// full-context rewrite telemetry.
+    pub fn record_observed_tool_result_spill(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        original: &str,
+        forwarded: &str,
+        in_current_delta: bool,
+    ) {
+        let nonce_suffix = strip_call_prefix(call_id);
+        let first_for_turn = self.record_tool_result_rewrite(
+            call_id,
+            nonce_suffix,
+            tool_name,
+            original,
+            forwarded,
+            true,
+        );
+        let store_updated = self.hub.lock_inner().tool_calls.record_forwarded_output(
+            call_id,
+            Some(forwarded),
+            true,
+        );
+        if in_current_delta && first_for_turn {
+            self.record_mcp_tool_results(1, 1);
+        } else if store_updated {
+            self.hub.notify_change();
+        }
     }
 
     fn capture_text(&self, delta: &str, reasoning: bool) {

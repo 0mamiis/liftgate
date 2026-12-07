@@ -1,6 +1,94 @@
 use super::*;
 use liftgate_types::{error::ProtocolError, harness_prompt::DetectedHarness};
 
+/// [`TruncationSpillSink`] decorator that forwards outbound prompt-plan tool-result spills into
+/// `ToolCallStore` and full-context rewrite telemetry so archival and warm XML truncations expose
+/// the same visual diff as suspended MCP replies.
+pub(super) struct ObservedSpillSink<'a, S> {
+    inner: &'a mut S,
+    task_guard: &'a ActiveTaskGuard,
+    prior_messages: &'a [CanonicalMessage],
+    messages: &'a [CanonicalMessage],
+    current_delta_keys: HashSet<&'a str>,
+}
+
+impl<'a, S> ObservedSpillSink<'a, S> {
+    pub(super) fn new(
+        inner: &'a mut S,
+        task_guard: &'a ActiveTaskGuard,
+        prior_messages: &'a [CanonicalMessage],
+        messages: &'a [CanonicalMessage],
+        delta_start: usize,
+    ) -> Self {
+        let mut current_delta_keys = HashSet::new();
+        for msg in messages.get(delta_start..).unwrap_or_default() {
+            for part in &msg.parts {
+                if let CanonicalPart::ToolResult { call_id, .. } = part {
+                    current_delta_keys.insert(call_id.as_str());
+                    let suffix = strip_call_prefix(call_id);
+                    if !suffix.is_empty() {
+                        current_delta_keys.insert(suffix);
+                    }
+                }
+            }
+        }
+        Self {
+            inner,
+            task_guard,
+            prior_messages,
+            messages,
+            current_delta_keys,
+        }
+    }
+
+    pub(super) fn for_trailing_turn(
+        inner: &'a mut S,
+        task_guard: &'a ActiveTaskGuard,
+        messages: &'a [CanonicalMessage],
+    ) -> Self {
+        let trailing_start = messages
+            .iter()
+            .rposition(|m| m.role == CanonicalRole::Assistant)
+            .map_or(0, |idx| idx.saturating_add(1));
+        Self::new(inner, task_guard, &[], messages, trailing_start)
+    }
+}
+
+impl<S: liftgate_types::session_key::TruncationSpillSink>
+    liftgate_types::session_key::TruncationSpillSink for ObservedSpillSink<'_, S>
+{
+    fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String> {
+        self.inner.spill_truncated_content(kind_label, full_content)
+    }
+
+    fn record_spilled_tool_result(
+        &mut self,
+        call_id: &str,
+        original: &str,
+        forwarded: &str,
+        spilled: bool,
+    ) {
+        if !spilled {
+            return;
+        }
+        let tool_name = crate::provider_runtime::find_tool_name_for_call_id(self.messages, call_id)
+            .or_else(|| {
+                crate::provider_runtime::find_tool_name_for_call_id(self.prior_messages, call_id)
+            })
+            .unwrap_or("tool");
+        let suffix = strip_call_prefix(call_id);
+        let in_current_delta = self.current_delta_keys.contains(call_id)
+            || (!suffix.is_empty() && self.current_delta_keys.contains(suffix));
+        self.task_guard.record_observed_tool_result_spill(
+            call_id,
+            tool_name,
+            original,
+            forwarded,
+            in_current_delta,
+        );
+    }
+}
+
 /// The same full-history prompt, tool registration and lease setup serve both first
 /// checkout and recovery from a stalled worker.
 pub(super) struct ColdSessionPlan<'a> {
@@ -29,6 +117,7 @@ impl<'a> ColdSessionPlan<'a> {
         optimization: &OptimizationPolicy,
         harness: Option<DetectedHarness>,
         bridge: Option<(&LoopbackMcpServer, TaskProtocol)>,
+        task_guard: &ActiveTaskGuard,
         spill_store: &mut Option<SpillStore>,
     ) -> Result<Self, ProtocolError> {
         let nonce = gateway_process_tool_nonce();
@@ -91,13 +180,15 @@ impl<'a> ColdSessionPlan<'a> {
             req.render_message_slice_for_outbound(messages, 0, harness),
             optimization,
         );
+        let mut observed_spill =
+            ObservedSpillSink::for_trailing_turn(spill_store, task_guard, messages);
         let blocks = build_acp_prompt_plan_with_options(
             &outbound,
             &nonce,
             true,
             initial_tools_spill.as_deref(),
             optimization.strip_billing_noise,
-            spill_store,
+            &mut observed_spill,
         )?;
         Ok(Self {
             req,

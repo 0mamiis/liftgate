@@ -409,7 +409,7 @@ fn record_forwarded_output_retains_post_spill_text_and_tracks_bytes() {
     let detail = store.detail("call_spill_1").expect("detail");
     assert!(detail.record.output_spilled);
     assert_eq!(detail.forwarded_output.as_deref(), Some(forwarded));
-    assert_eq!(detail.forwarded_output_bytes, Some(forwarded.len()));
+    assert_eq!(detail.record.forwarded_output_bytes, Some(forwarded.len()));
     assert!(!detail.forwarded_output_truncated);
     assert_eq!(store.summary().stored_bytes, before_bytes + forwarded.len());
     // Idempotent repeat does not bump revision or double-charge bytes.

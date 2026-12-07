@@ -106,8 +106,12 @@ pub(crate) struct TurnCallSelection<'a> {
 }
 
 impl<'a> TurnCallSelection<'a> {
-    pub(crate) fn new(task_id: &str, messages: &'a [CanonicalMessage]) -> Self {
-        let result_keys = trailing_messages(messages)
+    pub(crate) fn with_extra_calls(
+        task_id: &str,
+        messages: &'a [CanonicalMessage],
+        extra_call_ids: &'a [String],
+    ) -> Self {
+        let mut result_keys: HashSet<&'a str> = trailing_messages(messages)
             .iter()
             .flat_map(|m| &m.parts)
             .filter_map(|part| match part {
@@ -115,6 +119,9 @@ impl<'a> TurnCallSelection<'a> {
                 _ => None,
             })
             .collect();
+        for id in extra_call_ids {
+            result_keys.insert(call_key(id));
+        }
         Self {
             task_key: capped_label(task_id),
             result_keys,

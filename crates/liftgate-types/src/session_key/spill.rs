@@ -10,6 +10,18 @@ use sha2::{Digest, Sha256};
 /// content is stored on disk.
 pub trait TruncationSpillSink {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String>;
+
+    /// Notified when an outbound `CanonicalPart::ToolResult` exceeded its inline budget and was
+    /// middle-truncated (with or without a persisted spill file) so telemetry can record the
+    /// forwarded excerpt for visual diff inspection.
+    fn record_spilled_tool_result(
+        &mut self,
+        _call_id: &str,
+        _original: &str,
+        _forwarded: &str,
+        _spilled: bool,
+    ) {
+    }
 }
 
 /// No-op [`TruncationSpillSink`] used when local spill persistence is not configured.
@@ -30,12 +42,34 @@ impl<S: TruncationSpillSink + ?Sized> TruncationSpillSink for &mut S {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String> {
         (**self).spill_truncated_content(kind_label, full_content)
     }
+
+    fn record_spilled_tool_result(
+        &mut self,
+        call_id: &str,
+        original: &str,
+        forwarded: &str,
+        spilled: bool,
+    ) {
+        (**self).record_spilled_tool_result(call_id, original, forwarded, spilled);
+    }
 }
 
 impl<S: TruncationSpillSink> TruncationSpillSink for Option<S> {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String> {
         self.as_mut()
             .and_then(|inner| inner.spill_truncated_content(kind_label, full_content))
+    }
+
+    fn record_spilled_tool_result(
+        &mut self,
+        call_id: &str,
+        original: &str,
+        forwarded: &str,
+        spilled: bool,
+    ) {
+        if let Some(inner) = self.as_mut() {
+            inner.record_spilled_tool_result(call_id, original, forwarded, spilled);
+        }
     }
 }
 

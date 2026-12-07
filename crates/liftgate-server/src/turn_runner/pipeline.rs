@@ -112,8 +112,20 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
         state.commentary_idle_deadline = None;
         state.truncated_tool_abort = None;
 
-        let first_activity_budget =
-            acp_first_activity_budget(session_reused, outbound_prompt_bytes);
+        let resident_context_tokens = if session_reused {
+            state
+                .peak_context_used
+                .max(state.latest_context_used)
+                .max(route_meta.previous_session_context_tokens)
+        } else {
+            0
+        };
+        let first_activity_budget = acp_first_activity_budget(
+            session_reused,
+            outbound_prompt_bytes,
+            resident_context_tokens,
+            is_high_reasoning_step(&active_model, req.reasoning_effort),
+        );
         let candidate_first_deadline = Instant::now() + first_activity_budget;
         let mut first_activity_deadline =
             (candidate_first_deadline < deadline).then_some(candidate_first_deadline);
@@ -494,6 +506,7 @@ pub(super) async fn run_turn_pipeline<B: AcpBackend>(
                     &optimization,
                     route_meta.distill_harness,
                     None,
+                    &task_guard,
                     &mut spill_store,
                 )
                 && let Some(old_lease) = lease.take()

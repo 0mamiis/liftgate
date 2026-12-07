@@ -752,6 +752,8 @@ export interface ToolCallRecord {
   duration_ms: number | null;
   input_bytes: number;
   output_bytes: number;
+  /** UTF-8 byte length of the gateway-forwarded output after spill truncation or rewrite. */
+  forwarded_output_bytes?: number | null;
   input_tokens_est: number;
   output_tokens_est: number;
   input_preview: string;
@@ -933,6 +935,8 @@ export interface ContextCaptureRecord {
   prompt_preview: string;
   /** Places lg rewrote the harness context before forwarding; absent on older captures. */
   rewrite_count?: number;
+  /** Subset of `rewrite_count` that spilled an oversized tool output; absent when zero. */
+  spill_count?: number;
   /** Bounded error preview; present only when the turn failed. */
   error?: string | null;
   /** Errored or preflight-rejected tool calls a completed turn carried; absent when none. */

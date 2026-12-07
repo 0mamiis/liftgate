@@ -1,3 +1,4 @@
+use super::cold_session::ObservedSpillSink;
 use super::*;
 
 /// Like [`execute_normalized_turn`], attributing telemetry to `provider_id` and `optimization`.
@@ -446,13 +447,20 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                         req.render_messages_for_outbound(0, outbound_harness),
                         &optimization,
                     );
+                    let mut observed_spill = ObservedSpillSink::new(
+                        &mut spill_store,
+                        &task_guard,
+                        &checkout.entry().accumulated_messages,
+                        &req.messages,
+                        0,
+                    );
                     let prompt_blocks = build_acp_prompt_plan_with_options(
                         &outbound_delta,
                         &checkout.entry().tool_nonce,
                         false,
                         tools_delta.as_deref(),
                         optimization.strip_billing_noise,
-                        &mut spill_store,
+                        &mut observed_spill,
                     )?;
                     let (mut guard, mut combined, mut combined_slots) =
                         checkout.into_lease_guard(combined_len);
@@ -604,13 +612,20 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                         req.render_messages_for_outbound(delta_start, outbound_harness),
                         &optimization,
                     );
+                    let mut observed_spill = ObservedSpillSink::new(
+                        &mut spill_store,
+                        &task_guard,
+                        &[],
+                        &req.messages,
+                        delta_start,
+                    );
                     let prompt_blocks = build_acp_prompt_plan_with_options(
                         &outbound_delta,
                         &checkout.entry().tool_nonce,
                         false,
                         tools_delta.as_deref(),
                         optimization.strip_billing_noise,
-                        &mut spill_store,
+                        &mut observed_spill,
                     )?;
                     let (mut guard, _, _) = checkout.into_lease_guard(req.messages.len());
                     guard.refresh_mcp_summary(req.client_tools.len());
@@ -698,13 +713,20 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
                     std::borrow::Cow::Borrowed(delta_slice),
                     &optimization,
                 );
+                let mut observed_spill = ObservedSpillSink::new(
+                    &mut spill_store,
+                    &task_guard,
+                    &[],
+                    &req.messages,
+                    delta_start,
+                );
                 let prompt_blocks = build_acp_prompt_plan_with_options(
                     &retained_delta,
                     &checkout.entry().tool_nonce,
                     false,
                     directive.as_deref(),
                     optimization.strip_billing_noise,
-                    &mut spill_store,
+                    &mut observed_spill,
                 )?;
                 let (mut guard, _, _) = checkout.into_lease_guard(req.messages.len());
                 guard.refresh_mcp_summary(req.client_tools.len());
@@ -771,6 +793,7 @@ pub async fn execute_normalized_turn_with_provider<B: AcpBackend>(
             &optimization,
             req.detected_harness,
             bridge,
+            &task_guard,
             &mut spill_store,
         )?;
         let (guard, prompt_blocks, route_meta) = plan

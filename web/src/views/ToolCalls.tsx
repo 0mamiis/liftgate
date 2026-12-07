@@ -229,11 +229,23 @@ function CallRow({
         </div>
       </div>
       <div className="lg-call-io">
-        <span>{formatBytes(rec.input_bytes)}</span>
-        <span className="text-fg-4"> → </span>
-        <span className={rec.output_bytes > 9600 ? "font-medium text-fg" : undefined}>
-          {formatBytes(rec.output_bytes)}
-        </span>
+        {rec.output_spilled &&
+        rec.forwarded_output_bytes != null &&
+        rec.forwarded_output_bytes < rec.output_bytes ? (
+          <span title={t.spilledTo(formatBytes(rec.forwarded_output_bytes))}>
+            <span className="text-fg-3 line-through">{formatBytes(rec.output_bytes)}</span>
+            <span className="text-fg-4"> → </span>
+            <span className="font-medium text-warn-fg">{formatBytes(rec.forwarded_output_bytes)}</span>
+          </span>
+        ) : (
+          <>
+            <span>{formatBytes(rec.input_bytes)}</span>
+            <span className="text-fg-4"> → </span>
+            <span className={rec.output_bytes > 9600 ? "font-medium text-fg" : undefined}>
+              {formatBytes(rec.output_bytes)}
+            </span>
+          </>
+        )}
       </div>
       <div className="lg-call-dur" data-tone={failed ? "err" : durTone}>
         {pending ? (
@@ -475,6 +487,18 @@ export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
   useEffect(() => {
     if (arg === null || toolCallsStatus !== "ready" || appliedArg.current === arg) return;
     appliedArg.current = arg;
+    if (arg === "spilled" || arg.startsWith("spilled:")) {
+      const query = arg.startsWith("spilled:") ? arg.slice("spilled:".length) : "";
+      const nextFilter: ToolCallFilter = { ...EMPTY_FILTER, spilledOnly: true, query };
+      const matches = filterToolCalls(records, nextFilter);
+      setFilter(nextFilter);
+      setPage(1);
+      if (matches[0]) {
+        setSelectedId(matches[0].call_id);
+        setSheetOpen(true);
+      }
+      return;
+    }
     const index = records.findIndex((r) => r.call_id === arg);
     if (index >= 0) {
       setFilter(EMPTY_FILTER);
@@ -612,6 +636,11 @@ export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
       onNext={selectedIndex >= 0 && selectedIndex < pageRecords.length - 1 ? () => move(1) : undefined}
       onOpenCatalog={(sessionId) => navigate("catalog", sessionId)}
       onFilterSession={(sessionId) => patchFilter({ session: sessionId })}
+      onOpenContextSpills={
+        snapshot?.context_capture
+          ? (taskId) => navigate("context", `${taskId}:spills`)
+          : undefined
+      }
     />
   ) : null;
 

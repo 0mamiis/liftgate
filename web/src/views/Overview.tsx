@@ -94,9 +94,11 @@ const TASK_PAGE_SIZE = 15;
 function ElasticCard({
   io,
   sessions,
+  onOpenSpills,
 }: {
   io: ElasticIoTelemetry;
   sessions: SessionSummary[];
+  onOpenSpills?: () => void;
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.overview.elastic;
@@ -111,7 +113,25 @@ function ElasticCard({
           value={formatPct(s.orchestrationRatio)}
           sub={t.callsOf(formatNumber(s.orchestrator), formatNumber(s.forwarded))}
         />
-        <Figure label={t.inline} value={formatPct(s.inlineRatio)} sub={t.spills(formatNumber(s.resultsSpilled))} />
+        <Figure
+          label={t.inline}
+          value={formatPct(s.inlineRatio)}
+          sub={
+            s.resultsSpilled > 0 && onOpenSpills ? (
+              <button
+                type="button"
+                className="lg-link text-[12px]"
+                title={t.openSpillsHint}
+                onClick={onOpenSpills}
+              >
+                {t.spills(formatNumber(s.resultsSpilled))}
+                <ArrowRight />
+              </button>
+            ) : (
+              t.spills(formatNumber(s.resultsSpilled))
+            )
+          }
+        />
         <Figure
           label={t.zeroRtt}
           value={formatNumber(s.zeroRttTotal)}
@@ -252,6 +272,22 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
   const parked = (pool?.idle_cached_sessions ?? 0) + (pool?.suspended_mcp_sessions ?? 0);
   const failed = metrics?.failed_requests ?? 0;
   const outcomes = useMemo(() => toolOutcomesByTask(toolCalls), [toolCalls]);
+  const spilledToolTasks = useMemo(() => {
+    const ids = new Set<string>();
+    for (const rec of toolCalls) {
+      if (rec.output_spilled) ids.add(rec.task_id);
+    }
+    return ids;
+  }, [toolCalls]);
+  const openTaskSpills = (taskId: string): void => {
+    if (spilledToolTasks.has(taskId)) {
+      navigate("tools", `spilled:${taskId}`);
+    } else if (capturedTasks.has(taskId)) {
+      navigate("context", `${taskId}:spills`);
+    } else {
+      navigate("tools", "spilled");
+    }
+  };
   const hasRowActions = toolSummary !== undefined || capturedTasks.size > 0;
 
   const pulse = useMemo(
@@ -447,7 +483,13 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
         </Card>
       </div>
 
-      {snapshot?.elastic_io && <ElasticCard io={snapshot.elastic_io} sessions={pool?.sessions ?? []} />}
+      {snapshot?.elastic_io && (
+        <ElasticCard
+          io={snapshot.elastic_io}
+          sessions={pool?.sessions ?? []}
+          onOpenSpills={toolSummary ? () => navigate("tools", "spilled") : undefined}
+        />
+      )}
 
       {activeTasks.length > 0 && (
         <Card title={t.inFlight(activeTasks.length)}>
@@ -711,7 +753,14 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
                         <span className="inline-flex flex-wrap items-center gap-1.5">
                           {task.phase !== "completed" && <PhasePill phase={task.phase} />}
                           <ToolOutcome counts={toolOutcome} />
-                          <TaskActivity task={task} />
+                          <TaskActivity
+                            task={task}
+                            onOpenSpills={
+                              (task.spilled_tool_results ?? 0) > 0 && (toolSummary || hasContext)
+                                ? () => openTaskSpills(task.task_id)
+                                : undefined
+                            }
+                          />
                         </span>
                       </td>
                       <td className="num whitespace-nowrap">
@@ -792,6 +841,11 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
         toolOutcome={selectedTask ? outcomes.get(selectedTask.task_id) : undefined}
         onClose={() => navigate("overview")}
         onOpenToolCalls={toolSummary ? (taskId) => navigate("tools", taskId) : undefined}
+        onOpenSpills={
+          selectedTask && (toolSummary || capturedTasks.has(selectedTask.task_id))
+            ? openTaskSpills
+            : undefined
+        }
         hasContext={selectedTask ? capturedTasks.has(selectedTask.task_id) : false}
         onOpenContext={captureSummary ? (taskId) => navigate("context", taskId) : undefined}
         hasLowCache={selectedTask ? lowCacheTasks.has(selectedTask.task_id) : false}

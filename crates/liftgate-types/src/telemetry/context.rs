@@ -121,6 +121,10 @@ pub struct ContextCaptureRecord {
     /// ([`FullContextPayload::rewrites`]); `None` on captures written before rewrite tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_count: Option<usize>,
+    /// Subset of [`Self::rewrite_count`] that spilled an oversized client tool result; omitted
+    /// when zero or on captures written before spill indexing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_count: Option<usize>,
     /// Bounded error preview; present only when the turn failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

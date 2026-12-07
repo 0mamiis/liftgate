@@ -807,16 +807,18 @@ async fn mcp_warm_session_silent_first_token_stall_replays_onto_fresh_session() 
     warm_stalled.notified().await;
     tokio::task::yield_now().await;
     tokio::time::pause();
-    // At 55s (< 60s warm budget), `sess_1` must still be alive so sub-minute retry jitter keeps cache.
-    tokio::time::advance(Duration::from_secs(55)).await;
+    // At 75s (> 60s tiny-turn baseline, < 110s scaled budget for 42k resident tokens on a
+    // `-high` reasoning model), `sess_1` must still be alive so long-context thinking / retry
+    // steps do not spuriously spawn a fresh cold session.
+    tokio::time::advance(Duration::from_secs(75)).await;
     tokio::task::yield_now().await;
     assert_eq!(
         backend.aborted_count.load(Ordering::SeqCst),
         0,
-        "55s pre-token wait must not prematurely abort warm session"
+        "75s pre-token wait on 42k-token high-reasoning warm session must not prematurely abort"
     );
-    // Crossing 60s triggers retirement of `sess_1` and cold replay onto `sess_2`.
-    tokio::time::advance(Duration::from_secs(6)).await;
+    // Crossing the 110s scaled budget triggers retirement of `sess_1` and cold replay onto `sess_2`.
+    tokio::time::advance(Duration::from_secs(36)).await;
     tokio::time::resume();
 
     let r2_events =
@@ -982,7 +984,14 @@ async fn mcp_resumed_continuation_silent_first_token_stall_replays_onto_fresh_se
     resumed_stalled.notified().await;
     tokio::task::yield_now().await;
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::advance(Duration::from_secs(75)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        backend.aborted_count.load(Ordering::SeqCst),
+        0,
+        "75s pre-token wait on resumed 43k-token high-reasoning MCP step must keep warm session"
+    );
+    tokio::time::advance(Duration::from_secs(37)).await;
     tokio::time::resume();
 
     let r2_events =
