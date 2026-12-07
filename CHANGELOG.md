@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-07
+
 ### Added
 
 - `scripts/readme-demo` records the README clips again: the dashboard clips from the dashboard's demo data, and the Routing and `lg` clips from a throwaway gateway with its own state, stand-in upstreams and scripted clients, so no account or real provider is needed ([scripts/readme-demo/README.md](scripts/readme-demo/README.md)).
