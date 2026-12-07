@@ -443,7 +443,8 @@ fn render_graph(report: &RouteGraphReport) {
     {
         ui::section("Models");
         let mut table = ui::new_table(&["Model", "Served by"]);
-        for m in &catalog.models {
+        // `model@instance` entries repeat a row's instances one by one.
+        for m in catalog.models.iter().filter(|m| !m.qualified) {
             let served = m
                 .served_by
                 .iter()
@@ -459,7 +460,12 @@ fn render_graph(report: &RouteGraphReport) {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            table.add_row(vec![Cell::new(&m.id), Cell::new(served)]);
+            let id = match (&m.label, m.group) {
+                (Some(label), true) => format!("{} (group: {label})", m.id),
+                (None, true) => format!("{} (group)", m.id),
+                _ => m.id.clone(),
+            };
+            table.add_row(vec![Cell::new(id), Cell::new(served)]);
         }
         println!("{table}");
     }

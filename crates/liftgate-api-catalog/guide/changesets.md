@@ -18,7 +18,7 @@ POST /api/changesets            {"scope": {"session": "self"}}      → a sessio
 |---|---|---|
 | `create_route` | `id`, `name?`, `from?` (copy a graph), `root?` | a new graph (an empty pool by default) |
 | `delete_route` | `id` | delete a graph no binding uses |
-| `set_route` | `route`, `set: {name?, preferred?, on_unknown_model?, qualified?}`, `clear?` | graph settings |
+| `set_route` | `route`, `set: {name?, preferred?, on_unknown_model?, listing?}`, `clear?` | graph settings (`listing`: `split`, `merged` or `all`, topic `routing`) |
 | `add` | `route`, `parent`, `index?`, `node` | a member into a pool, a stage into a chain |
 | `remove` | `route`, `node` | a node and everything under it |
 | `move` | `route`, `node`, `parent`, `index?` | move a node |
@@ -27,6 +27,8 @@ POST /api/changesets            {"scope": {"session": "self"}}      → a sessio
 | `unwrap` | `route`, `node` | replace a pool or chain by its children |
 | `paste` | `route`, `fragment` or `library` (a saved fragment's name), `at?`, `axis` (`horizontal`/`vertical`/`inside`) | copies with new ids |
 | `replace` | `route`, `document` | the whole graph |
+| `set_model_group` | `route`, `name`, `group: {label?, members: [{instance, model?, weight?}]}` | several instances' models as one model `name`, by weight; replaces the group of that name |
+| `remove_model_group` | `route`, `name` | delete a model group |
 | `set_default` | `route` | the default graph |
 | `bind_harness` | `harness`, `route` (`null`: follow the default) | a harness's graph |
 | `rebind` | `instance` (`null`: let the graph choose) | (session) move the session to an instance |
@@ -50,6 +52,16 @@ Example — add a fallback stage to the default graph:
 ```
 
 `undo` / `redo` step through batches (50 kept).
+
+Example — share `claude-opus-5-5` between two instances, three sessions on `kiro` for each on `anthropic`:
+
+```json
+{"ops": [
+  {"op": "set_model_group", "route": "default", "name": "claude-opus-5-5",
+   "group": {"members": [{"instance": "anthropic", "weight": 1},
+                         {"instance": "kiro", "weight": 3}]}}
+]}
+```
 
 ## Checking
 

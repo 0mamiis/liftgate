@@ -35,6 +35,10 @@ pub const MAX_EXPANDED_NODES: usize = 512;
 /// Bounds of a transition's `slow_start_ms`.
 pub const MIN_SLOW_START_MS: u64 = 1_000;
 pub const MAX_SLOW_START_MS: u64 = 600_000;
+/// Most model groups one graph holds.
+pub const MAX_MODEL_GROUPS: usize = 64;
+/// Most members one model group holds.
+pub const MAX_GROUP_MEMBERS: usize = 32;
 
 /// The harnesses a graph can be bound to, with their names; `other` is every client the
 /// gateway cannot name.
@@ -81,6 +85,9 @@ pub struct RouteGraph {
     pub on_unknown_model: Option<UnknownModel>,
     #[serde(default, skip_serializing_if = "CatalogOptions::is_default")]
     pub catalog: CatalogOptions,
+    /// Models made of several instances' models, by the name requests use.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_groups: BTreeMap<String, ModelGroup>,
     pub root: Node,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -108,6 +115,7 @@ impl RouteGraph {
             preferred: None,
             on_unknown_model: None,
             catalog: CatalogOptions::default(),
+            model_groups: BTreeMap::new(),
             root,
             extra: BTreeMap::new(),
         }
@@ -122,8 +130,12 @@ impl RouteGraph {
 /// Catalog options of a graph.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CatalogOptions {
-    /// Also lists `model@instance` for every model an instance serves, so a harness's model menu
-    /// can pick the instance.
+    /// How harness model menus list the models: [`ModelListing`]. Without it, `qualified`
+    /// decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<ModelListing>,
+    /// The listing of earlier versions: `true` lists every model once and once per instance
+    /// ([`ModelListing::All`]).
     #[serde(default)]
     pub qualified: bool,
     #[serde(flatten)]
@@ -133,7 +145,92 @@ pub struct CatalogOptions {
 impl CatalogOptions {
     #[must_use]
     pub fn is_default(&self) -> bool {
-        !self.qualified && self.extra.is_empty()
+        !self.qualified && self.listing.is_none() && self.extra.is_empty()
+    }
+
+    /// How harness model menus list the models.
+    #[must_use]
+    pub fn listing(&self) -> ModelListing {
+        match self.listing {
+            Some(ModelListing::Unknown) | None if self.qualified => ModelListing::All,
+            Some(ModelListing::Unknown) | None => ModelListing::Split,
+            Some(listing) => listing,
+        }
+    }
+}
+
+/// How harness model menus list a graph's models. A model group is always listed by its name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListing {
+    /// A model one instance serves under its own id; a model several serve once per instance,
+    /// as `model@instance`.
+    #[default]
+    Split,
+    /// Every model once, shared out among the instances that serve it by weight.
+    Merged,
+    /// Every model once, and once per instance as `model@instance`.
+    All,
+    /// A listing a newer version wrote: lists as `split`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ModelListing {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Merged => "merged",
+            Self::All => "all",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Several instances' models offered as one model. A request for the group's name goes to one
+/// of its members, by weight among those the graph's pools can reach; a session keeps the member
+/// it started on, as pools keep theirs. The group takes the name over: an instance that serves a
+/// model of that name but is not a member takes no request for it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelGroup {
+    /// What harness model menus call it; the group's name without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub members: Vec<GroupMember>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// One instance's model in a [`ModelGroup`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub instance: ProviderId,
+    /// The model the instance serves the group with; the group's name without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Share of the group's new sessions (default 1; 0 takes none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl GroupMember {
+    /// The model this member serves for group `name`.
+    #[must_use]
+    pub fn model_for<'a>(&'a self, name: &'a str) -> &'a str {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(name)
+    }
+
+    #[must_use]
+    pub fn weight_or_default(&self) -> u32 {
+        self.weight.unwrap_or(1)
     }
 }
 

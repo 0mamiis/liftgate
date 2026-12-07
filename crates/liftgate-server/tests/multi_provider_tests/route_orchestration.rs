@@ -1289,3 +1289,115 @@ async fn fragments_settings_and_stats_are_operations() {
     assert_eq!(status, StatusCode::OK);
     assert!(stats["classes"].is_object());
 }
+
+#[tokio::test]
+async fn menus_name_each_instance_and_list_model_groups() {
+    let (router, _telemetry, primary_calls, fallback_calls) = build_two_instance_router(
+        MockPromptBehavior::Succeed("from agy".to_owned()),
+        MockPromptBehavior::Succeed("from backup".to_owned()),
+    );
+    commit_ops(
+        &router,
+        json!([
+            {"op": "create_route", "id": "menu"},
+            {"op": "replace", "route": "menu", "document": {
+                "id": "menu",
+                "root": {"kind": "pool", "id": "main", "members": [
+                    {"kind": "instance", "id": "main.agy", "instance": "agy"},
+                    {"kind": "instance", "id": "main.backup", "instance": "agy-backup"}
+                ]}
+            }}
+        ]),
+    )
+    .await;
+    let ids = |models: &Value| -> Vec<String> {
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Both instances serve the model: one entry each, named after its instance.
+    let (status, models) = api(&router, "GET", "/p/route:menu/v1/models", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    let listed = ids(&models);
+    assert!(
+        listed.contains(&"gemini-4-carbon-high@agy".to_owned()),
+        "{models}"
+    );
+    assert!(
+        listed.contains(&"gemini-4-carbon-high@agy-backup".to_owned()),
+        "{models}"
+    );
+    assert!(
+        !listed.contains(&"gemini-4-carbon-high".to_owned()),
+        "{models}"
+    );
+    let card = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "gemini-4-carbon-high@agy")
+        .unwrap();
+    assert!(
+        card["display_name"].as_str().unwrap().contains(" · "),
+        "{card}"
+    );
+    // The shared model still answers a lookup, and Codex keeps it as a hidden entry.
+    let (status, _) = api(
+        &router,
+        "GET",
+        "/p/route:menu/v1/models/gemini-4-carbon-high",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, codex) = api(&router, "GET", "/p/route:menu/v1/codex-models", None, None).await;
+    let bare = codex["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "gemini-4-carbon-high")
+        .unwrap();
+    assert_eq!(bare["visibility"], "hide", "{bare}");
+
+    // A group lists first under its label and takes every request for its name.
+    commit_ops(
+        &router,
+        json!([{"op": "set_model_group", "route": "menu", "name": "carbon",
+                "group": {"label": "Carbon pool", "members": [
+                    {"instance": "agy-backup", "model": "gemini-4-carbon-high"}]}}]),
+    )
+    .await;
+    let (_, models) = api(&router, "GET", "/p/route:menu/v1/models", None, None).await;
+    assert_eq!(models["data"][0]["id"], "carbon", "{models}");
+    assert!(
+        models["data"][0]["display_name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Carbon pool"),
+        "{models}"
+    );
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/p/route:menu/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "model": "carbon", "input": "hi", "stream": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body =
+        String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("from backup"), "{body}");
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+}

@@ -209,8 +209,11 @@ pub(super) fn build_anthropic_messages_request(
             ),
         );
     }
-    let has_unsigned_assistant_thinking_gap =
-        wire_messages
+    let traits = claude_model_traits(&input.model);
+    // Extended thinking needs every assistant turn that ends in a tool call (and a prefilled
+    // last turn) to start with a thinking block; adaptive thinking does not.
+    let has_unsigned_assistant_thinking_gap = traits.thinking == ClaudeThinkingMode::Extended
+        && wire_messages
             .iter()
             .enumerate()
             .any(|(idx, (role, blocks))| {
@@ -230,15 +233,22 @@ pub(super) fn build_anthropic_messages_request(
                     .and_then(Value::as_str)
                     .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
             });
-    if input.align_cache_breakpoints
-        && let Some((_, blocks)) = wire_messages
+    if input.align_cache_breakpoints {
+        // The last user turn, and the one before it: that is where the previous request of a
+        // tool loop put its breakpoint, so its prefix is read back even when this turn added
+        // more blocks than the 20 the cache looks back over.
+        let mut user_turns = wire_messages
             .iter_mut()
             .rev()
-            .find(|(r, _)| *r == CanonicalRole::User)
-        && let Some(last_blk) = blocks.last_mut().and_then(Value::as_object_mut)
-    {
-        last_blk.insert("cache_control".to_owned(), ephemeral);
-        breakpoints += 1;
+            .filter(|(r, _)| *r == CanonicalRole::User);
+        for _ in 0..2 {
+            if let Some((_, blocks)) = user_turns.next()
+                && let Some(last_blk) = blocks.last_mut().and_then(Value::as_object_mut)
+            {
+                last_blk.insert("cache_control".to_owned(), ephemeral.clone());
+                breakpoints += 1;
+            }
+        }
     }
 
     let messages_json: Vec<Value> = wire_messages
@@ -263,7 +273,9 @@ pub(super) fn build_anthropic_messages_request(
     if !sys_blocks.is_empty() {
         body.insert("system".to_owned(), Value::Array(sys_blocks));
     }
-    if let Some(name) = input.forced_web_tool {
+    // Opus 5.5, Sonnet 5.5, Fable / Mythos 5.1+ refuse a forced `tool_choice` on every request.
+    let forced_tool = input.forced_web_tool.filter(|_| traits.forced_tool_choice);
+    if let Some(name) = forced_tool {
         body.insert(
             "tool_choice".to_owned(),
             json!({"type":"tool", "name":name}),
@@ -272,30 +284,18 @@ pub(super) fn build_anthropic_messages_request(
     if !tools_json.is_empty() {
         body.insert("tools".to_owned(), Value::Array(tools_json));
     }
-    if input.thinking_disabled {
-        body.insert("thinking".to_owned(), json!({"type":"disabled"}));
-        if let Some(eff) = input.effort {
-            body.insert(
-                "output_config".to_owned(),
-                json!({"effort":eff.as_suffix()}),
-            );
-        }
-    } else if let Some(eff) = input.effort {
-        let budget = match eff {
-            ReasoningEffort::Low => 2_048u64,
-            ReasoningEffort::Medium => 8_192,
-            ReasoningEffort::High => 16_384,
-            ReasoningEffort::XHigh => 24_576,
-        };
-        if max_tokens > budget + 1_024 && !has_unsigned_assistant_thinking_gap {
-            body.insert(
-                "thinking".to_owned(),
-                json!({
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }),
-            );
-        }
+    let thinking = thinking_config(
+        traits,
+        input.effort,
+        input.thinking_disabled,
+        max_tokens,
+        has_unsigned_assistant_thinking_gap || forced_tool.is_some(),
+    );
+    if let Some(thinking) = thinking {
+        body.insert("thinking".to_owned(), thinking);
+    }
+    if let Some(effort) = input.effort.and_then(|e| traits.effort_value(e)) {
+        body.insert("output_config".to_owned(), json!({ "effort": effort }));
     }
 
     let raw_bytes =
@@ -331,6 +331,56 @@ pub(super) fn build_anthropic_messages_request(
             cache_breakpoints_aligned: breakpoints,
         },
     ))
+}
+
+/// The `thinking` field for a model with `traits`, or `None` to leave it out. It depends only
+/// on the request's effort and switches, never on the history, so it stays the same from one
+/// turn of a conversation to the next and the cached prefix with it. `extended_blocked`: the
+/// history or a forced tool call rules extended thinking out.
+fn thinking_config(
+    traits: ClaudeModelTraits,
+    effort: Option<ReasoningEffort>,
+    disabled: bool,
+    max_tokens: u64,
+    extended_blocked: bool,
+) -> Option<Value> {
+    let disabled_value = json!({ "type": "disabled" });
+    match traits.thinking {
+        ClaudeThinkingMode::Extended => {
+            if disabled {
+                return Some(disabled_value);
+            }
+            let budget = match effort? {
+                ReasoningEffort::Low => 2_048u64,
+                ReasoningEffort::Medium => 8_192,
+                ReasoningEffort::High => 16_384,
+                ReasoningEffort::XHigh => 24_576,
+            };
+            (max_tokens > budget + 1_024 && !extended_blocked)
+                .then(|| json!({ "type": "enabled", "budget_tokens": budget }))
+        }
+        ClaudeThinkingMode::Adaptive => {
+            // Claude 5 models omit the thinking text unless asked; it is billed either way.
+            let adaptive = json!({ "type": "adaptive", "display": "summarized" });
+            if disabled {
+                let above_high = effort
+                    .and_then(|e| traits.effort_value(e))
+                    .is_some_and(|e| matches!(e, "xhigh" | "max"));
+                return Some(match traits.thinking_off {
+                    ClaudeThinkingOff::Disabled => disabled_value,
+                    ClaudeThinkingOff::DisabledUpToHigh if !above_high => disabled_value,
+                    ClaudeThinkingOff::BetweenToolsUpToHigh if !above_high => {
+                        json!({ "type": "between_tools" })
+                    }
+                    ClaudeThinkingOff::DisabledUpToHigh
+                    | ClaudeThinkingOff::BetweenToolsUpToHigh
+                    | ClaudeThinkingOff::Never => adaptive,
+                });
+            }
+            // Models that think only when asked (Claude 4.6 – 4.8) think when an effort is set.
+            (traits.thinks_by_default || effort.is_some()).then_some(adaptive)
+        }
+    }
 }
 
 #[derive(Default)]

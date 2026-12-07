@@ -144,7 +144,10 @@ export function Coverage({
             <tbody>
               {rows.map((row) => (
                 <tr key={row.model}>
-                  <td className="lg-num whitespace-nowrap">{row.model}</td>
+                  <td className="lg-num whitespace-nowrap" title={row.group ? t.groupRow : undefined}>
+                    {row.model}
+                    {row.group && <span className="lg-chip ml-2">{m.routing.modelGroups.badge}</span>}
+                  </td>
                   {columns.map((c) => {
                     const share = row.shares[c.id];
                     const off = c.node ? excluded(c.node, row.model) : false;
@@ -152,10 +155,10 @@ export function Coverage({
                       <td key={c.id} className="lg-num">
                         <button
                           type="button"
-                          disabled={!c.node}
+                          disabled={!c.node || row.group}
                           className={cn(
                             "min-w-12 rounded-md px-1.5 py-0.5 text-left",
-                            c.node && "hover:bg-surface-2",
+                            c.node && !row.group && "hover:bg-surface-2",
                             share === undefined && "text-fg-4",
                             off && "line-through",
                           )}

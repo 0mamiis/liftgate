@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use liftgate_route_graph::{
-    AllCooling, AttemptOutcome, CKind, CNode, CandidateStatus, CompiledGraph, CooldownScope,
-    CooldownSpec, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_FAILOVER_MS, ErrorClass, FailoverVia,
-    InstanceDirectory, NodeId, PoolDecision, ReturnPolicy, Select, SessionRoute, Stick,
-    TraceCandidate, TraceStep, UnknownModel, When, leaf_serves, split_qualified_model,
+    AllCooling, AttemptOutcome, CKind, CNode, CandidateStatus, CompiledGraph, CompiledGroup,
+    CooldownScope, CooldownSpec, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_FAILOVER_MS, ErrorClass,
+    FailoverVia, InstanceDirectory, NodeId, PoolDecision, ReturnPolicy, Select, SessionRoute,
+    Stick, TraceCandidate, TraceStep, UnknownModel, When, leaf_serves, split_qualified_model,
 };
 use liftgate_types::provider::{OptimizationPolicy, ProviderId};
 use thiserror::Error;
@@ -86,6 +86,8 @@ pub struct Plan {
     requested: Option<String>,
     /// Without an `@instance` qualifier.
     model: Option<String>,
+    /// The model group the model names: only its members take the request, by its weights.
+    group: Option<CompiledGroup>,
     only: Option<ProviderId>,
     unknown_model: bool,
     session: SessionRoute,
@@ -127,6 +129,13 @@ impl Plan {
             },
             None => (None, None),
         };
+        // `group@instance` picks the member on that instance; `model@instance` for an instance
+        // the group does not take in is that instance's own model.
+        let group = model
+            .as_deref()
+            .and_then(|m| graph.group(m))
+            .filter(|g| only.as_ref().is_none_or(|i| g.member(i).is_some()))
+            .cloned();
         let (max_attempts, max_failover_ms) = match graph.node(CompiledGraph::ROOT).map(|n| &n.kind)
         {
             Some(CKind::Chain {
@@ -143,6 +152,7 @@ impl Plan {
             graph,
             requested,
             model,
+            group,
             only,
             unknown_model: false,
             session: req.session,
@@ -428,10 +438,24 @@ impl Plan {
                 CKind::Instance { instance, models } => {
                     self.only.as_ref().is_none_or(|only| only == instance)
                         && dir.ready(instance)
-                        && leaf_serves(models, dir.serves(instance, model), model).is_some()
+                        && match &self.group {
+                            Some(group) => group.member(instance).is_some(),
+                            None => {
+                                leaf_serves(models, dir.serves(instance, model), model).is_some()
+                            }
+                        }
                 }
                 CKind::Pool { .. } | CKind::Chain { .. } | CKind::Inert => false,
             })
+    }
+
+    /// A member's weight in its pool for this request: a leaf of a model group's request
+    /// weighs what its instance's member does.
+    fn weight_of(&self, member: &CNode) -> u32 {
+        match (&self.group, member.instance()) {
+            (Some(group), Some(instance)) => group.member(instance).map_or(0, |m| m.weight),
+            _ => member.weight_for(self.model.as_deref()),
+        }
     }
 
     /// The model a leaf serves the request with: `Some(None)` passes the requested one through.
@@ -449,7 +473,10 @@ impl Plan {
         let Some(model) = self.model.as_deref() else {
             return Some(None);
         };
-        let served = if self.unknown_model {
+        let served = if let Some(group) = &self.group {
+            // A group's request goes to its members only, each with its own model.
+            group.member(instance)?.model.as_str()
+        } else if self.unknown_model {
             models
                 .map
                 .get(model)
@@ -572,7 +599,7 @@ impl Plan {
         let mut probes = Vec::with_capacity(members.len());
         for &m in members {
             let member = graph.node(m)?;
-            let weight = member.weight_for(self.model.as_deref());
+            let weight = self.weight_of(member);
             let probe = self.probe(m, health, dir);
             let status = match (&probe, &member.kind) {
                 (Some(p), _) if p.cooling.is_some() => CandidateStatus::Cooling,

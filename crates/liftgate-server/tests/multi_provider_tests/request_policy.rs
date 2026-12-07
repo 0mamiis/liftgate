@@ -168,9 +168,10 @@ async fn anthropic_disabled_thinking_does_not_enable_native_extended_thinking() 
     assert_eq!(seen[1]["output_config"]["effort"], "high");
     assert_eq!(
         seen[2]["thinking"],
-        json!({ "type": "enabled", "budget_tokens": 2048 }),
-        "adaptive + low effort still enables native thinking"
+        json!({ "type": "adaptive", "display": "summarized" }),
+        "adaptive + low effort thinks adaptively on Claude 4.6"
     );
+    assert_eq!(seen[2]["output_config"]["effort"], "low");
 }
 
 #[tokio::test]

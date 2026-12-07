@@ -140,20 +140,17 @@ pub fn build_codex_model_catalog_with_tool_mode(
     default_model: &str,
     tool_mode: Option<&str>,
 ) -> CodexModelCatalogResponse {
-    build_codex_model_catalog_with_limits(
-        available,
-        default_model,
-        tool_mode,
-        "Antigravity ACP",
-        |slug| {
-            let (window, compact) = crate::model::context_limits(slug);
+    build_codex_model_catalog_with_limits(available, default_model, tool_mode, |slug| {
+        let (window, compact) = crate::model::context_limits(slug);
+        CodexCatalogModel::listed(
             CodexCatalogLimits {
                 context_window: window,
                 max_context_window: window,
                 auto_compact_token_limit: compact,
-            }
-        },
-    )
+            },
+            "Antigravity ACP".to_owned(),
+        )
+    })
 }
 
 /// Context limits written into one Codex catalog entry.
@@ -166,15 +163,44 @@ pub struct CodexCatalogLimits {
     pub auto_compact_token_limit: u64,
 }
 
-/// Builds a Codex `model_catalog_json` document whose per-model limits come from `limits_for`
-/// and whose descriptions name `provider_label`.
+/// What one Codex catalog entry says beyond its id and name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexCatalogModel {
+    pub limits: CodexCatalogLimits,
+    /// Who serves it, named in its description (`Kiro Gateway`, `Anthropic Platform 50% ·
+    /// Kiro Gateway 50%`).
+    pub via: String,
+    /// Shown in the picker. A hidden entry still describes a model a session may run on.
+    pub listed: bool,
+    /// The provider takes the effort as a request field, so every level applies; otherwise
+    /// the levels are the model's `-low` / `-medium` / `-high` / `-xhigh` variants.
+    pub effort_field: bool,
+    /// Picker position, before the built-in order (equal keys keep it).
+    pub order: u32,
+}
+
+impl CodexCatalogModel {
+    /// A listed entry served by `via`, with effort variants and no position of its own.
+    #[must_use]
+    pub const fn listed(limits: CodexCatalogLimits, via: String) -> Self {
+        Self {
+            limits,
+            via,
+            listed: true,
+            effort_field: false,
+            order: 0,
+        }
+    }
+}
+
+/// Builds a Codex `model_catalog_json` document whose per-model limits, description and
+/// picker place come from `meta_for`.
 #[must_use]
 pub fn build_codex_model_catalog_with_limits(
     available: &[AvailableModel],
     default_model: &str,
     tool_mode: Option<&str>,
-    provider_label: &str,
-    limits_for: impl Fn(&str) -> CodexCatalogLimits,
+    meta_for: impl Fn(&str) -> CodexCatalogModel,
 ) -> CodexModelCatalogResponse {
     let resolved_tool_mode = match tool_mode.map(str::trim) {
         None | Some("") => Some("code_mode"),
@@ -189,7 +215,7 @@ pub fn build_codex_model_catalog_with_limits(
         }
         Some(_) => Some("code_mode"),
     };
-    let mut ordered: Vec<(u8, usize, &str, String)> = available
+    let mut ordered: Vec<(u32, u8, usize, &str, String, CodexCatalogModel)> = available
         .iter()
         .enumerate()
         .map(|(idx, m)| {
@@ -200,23 +226,37 @@ pub fn build_codex_model_catalog_with_limits(
                 m.name.trim().to_owned()
             };
             let tier = codex_catalog_sort_tier(id, default_model);
-            (tier, idx, id, display)
+            let meta = meta_for(id);
+            // The default model first, hidden entries last.
+            let order = match (tier, meta.listed) {
+                (0, _) => 0,
+                (_, true) => meta.order.saturating_add(1),
+                (_, false) => u32::MAX,
+            };
+            (order, tier, idx, id, display, meta)
         })
         .collect();
 
     if ordered.is_empty() && !default_model.trim().is_empty() {
         let def = default_model.trim();
-        ordered.push((0, 0, def, def.to_owned()));
+        ordered.push((0, 0, 0, def, def.to_owned(), meta_for(def)));
     }
 
-    ordered.sort_by_key(|(tier, idx, _, _)| (*tier, *idx));
+    ordered.sort_by_key(|(order, tier, idx, ..)| (*order, *tier, *idx));
+    let listed: Vec<&str> = ordered
+        .iter()
+        .filter(|(.., meta)| meta.listed)
+        .map(|(_, _, _, id, ..)| *id)
+        .collect();
 
     let models = ordered
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(rank, (_, _, slug, display_name))| {
-            let lower = slug.to_ascii_lowercase();
-            let limits = limits_for(slug);
+        .map(|(rank, (_, _, _, slug, display_name, meta))| {
+            let slug = *slug;
+            let (model_part, _) = split_instance_qualifier(slug);
+            let lower = model_part.to_ascii_lowercase();
+            let limits = meta.limits;
             let window = limits.context_window;
             let context_window = i64::try_from(window).unwrap_or(i64::MAX);
             let max_context_window =
@@ -233,19 +273,19 @@ pub fn build_codex_model_catalog_with_limits(
                 "high"
             };
             let supported_reasoning_levels =
-                supported_reasoning_levels_for_model(slug, default_effort, available);
+                supported_reasoning_levels_for_model(slug, default_effort, &listed, meta);
             let ctx_k = context_window / 1_000;
-            let description = format!("{ctx_k}k ctx · {provider_label} ({slug})");
+            let description = format!("{ctx_k}k ctx · {} ({slug})", meta.via);
             let priority = i32::try_from(rank).unwrap_or(i32::MAX);
 
             CodexModelCatalogEntry {
                 slug: slug.to_owned(),
-                display_name,
+                display_name: display_name.clone(),
                 description,
                 default_reasoning_level: default_effort,
                 supported_reasoning_levels,
                 shell_type: "shell_command",
-                visibility: "list",
+                visibility: if meta.listed { "list" } else { "hide" },
                 supported_in_api: true,
                 priority,
                 base_instructions: CODEX_AGY_BASE_INSTRUCTIONS,
@@ -298,24 +338,27 @@ fn codex_reasoning_preset(effort: &'static str) -> CodexReasoningPreset {
 fn supported_reasoning_levels_for_model(
     slug: &str,
     default_effort: &'static str,
-    available: &[AvailableModel],
+    listed: &[&str],
+    meta: &CodexCatalogModel,
 ) -> Vec<CodexReasoningPreset> {
     const ORDERED_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-    let base = crate::model::strip_known_effort_suffix(slug);
-    if available.is_empty() {
+    if meta.effort_field || listed.is_empty() {
         return ORDERED_EFFORTS
             .into_iter()
             .map(codex_reasoning_preset)
             .collect();
     }
+    // `model-high@instance`: the variants are the same instance's.
+    let (model, instance) = split_instance_qualifier(slug);
+    let base = crate::model::strip_known_effort_suffix(model);
 
     let mut levels = Vec::with_capacity(4);
     for effort in ORDERED_EFFORTS {
-        let candidate = format!("{base}-{effort}");
-        if available
-            .iter()
-            .any(|m| m.model_id.trim().eq_ignore_ascii_case(&candidate))
-        {
+        let candidate = match instance {
+            Some(instance) => format!("{base}-{effort}@{instance}"),
+            None => format!("{base}-{effort}"),
+        };
+        if listed.iter().any(|m| m.eq_ignore_ascii_case(&candidate)) {
             levels.push(codex_reasoning_preset(effort));
         }
     }
@@ -324,6 +367,24 @@ fn supported_reasoning_levels_for_model(
         levels.push(codex_reasoning_preset(default_effort));
     }
     levels
+}
+
+/// `model@instance` as `(model, Some(instance))`; any other id as `(id, None)`. Only a suffix
+/// that reads as an instance id counts (`claude-opus-4-5@20251101` keeps its `@`).
+fn split_instance_qualifier(slug: &str) -> (&str, Option<&str>) {
+    match slug.rsplit_once('@') {
+        Some((model, instance))
+            if !model.is_empty()
+                && instance
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                && crate::provider::ProviderId::try_new(instance).is_ok() =>
+        {
+            (model, Some(instance))
+        }
+        _ => (slug, None),
+    }
 }
 
 fn codex_catalog_sort_tier(model_id: &str, default_model: &str) -> u8 {

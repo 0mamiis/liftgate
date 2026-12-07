@@ -102,14 +102,53 @@ fn graph() -> Value {
             "name": { "type": "string" },
             "preferred": { "type": "string", "description": "Instance that takes requests for models no member serves." },
             "on_unknown_model": { "type": "string", "enum": ["preferred", "reject"] },
-            "catalog": { "type": "object", "properties": { "qualified": { "type": "boolean", "description": "Also list `model@instance` entries." } } },
+            "catalog": {
+                "type": "object",
+                "properties": {
+                    "listing": {
+                        "type": "string",
+                        "enum": ["split", "merged", "all"],
+                        "description": "How harness model menus list the models: `split` (default) lists a model several instances serve once per instance as `model@instance`, `merged` lists every model once, `all` both. Model groups are always listed."
+                    },
+                    "qualified": { "type": "boolean", "description": "Earlier versions' listing: `true` reads as `listing: all`." }
+                }
+            },
+            "model_groups": {
+                "type": "object",
+                "description": "Models made of several instances' models, by the name requests use (no `@`). A request for the name goes to one member, by weight; a session keeps its member. The group takes the name over from instances that are not members.",
+                "additionalProperties": { "$ref": "#/$defs/model_group" }
+            },
             "root": { "$ref": "#/$defs/node" }
         }
     })
 }
 
+fn model_group() -> Value {
+    json!({
+        "type": "object",
+        "required": ["members"],
+        "properties": {
+            "label": { "type": "string", "description": "What harness model menus call it." },
+            "members": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "items": {
+                    "type": "object",
+                    "required": ["instance"],
+                    "properties": {
+                        "instance": { "type": "string", "description": "Instance id; each instance once." },
+                        "model": { "type": "string", "description": "The model the instance serves (default: the group's name)." },
+                        "weight": { "type": "integer", "minimum": 0, "description": "Share of new sessions (default 1, 0 takes none)." }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn defs() -> Value {
-    json!({ "node": node(), "when": when(), "graph": graph() })
+    json!({ "node": node(), "when": when(), "graph": graph(), "model_group": model_group() })
 }
 
 fn op_item() -> Value {
@@ -122,14 +161,16 @@ fn op_item() -> Value {
                 "type": "string",
                 "enum": [
                     "create_route", "delete_route", "set_route", "add", "remove", "move", "update",
-                    "wrap", "unwrap", "paste", "replace", "set_default", "bind_harness",
-                    "rebind", "reset_overlay", "use_route", "rebase_overlay"
+                    "wrap", "unwrap", "paste", "replace", "set_model_group", "remove_model_group",
+                    "set_default", "bind_harness", "rebind", "reset_overlay", "use_route",
+                    "rebase_overlay"
                 ],
-                "description": "create_route {id, name?, from?, root?}; delete_route {id}; set_route {route?, set: {name?, preferred?, on_unknown_model?, qualified?}, clear?}; add {route?, parent, index?, node}; remove {route?, node}; move {route?, node, parent, index?}; update {route?, node, set: {<node fields>}, clear?: [field]}; wrap {route?, nodes, kind: pool|chain, id?}; unwrap {route?, node}; paste {route?, fragment | library, at?, axis: horizontal|vertical|inside}; replace {route?, document}; set_default {route}; bind_harness {harness, route|null}; (session) rebind {instance|null}; (session) reset_overlay; (session) use_route {route|null}; (session) rebase_overlay: make the tuned graph again from the current version of the graph it was copied from."
+                "description": "create_route {id, name?, from?, root?}; delete_route {id}; set_route {route?, set: {name?, preferred?, on_unknown_model?, listing?: split|merged|all}, clear?}; add {route?, parent, index?, node}; remove {route?, node}; move {route?, node, parent, index?}; update {route?, node, set: {<node fields>}, clear?: [field]}; wrap {route?, nodes, kind: pool|chain, id?}; unwrap {route?, node}; paste {route?, fragment | library, at?, axis: horizontal|vertical|inside}; replace {route?, document}; set_model_group {route?, name, group: {label?, members: [{instance, model?, weight?}]}}: several instances' models as one model `name`, shared out by weight (replaces the group of that name); remove_model_group {route?, name}; set_default {route}; bind_harness {harness, route|null}; (session) rebind {instance|null}; (session) reset_overlay; (session) use_route {route|null}; (session) rebase_overlay: make the tuned graph again from the current version of the graph it was copied from."
             },
             "route": { "type": ["string", "null"], "description": "Graph id." },
             "id": { "type": "string" },
-            "name": { "type": "string" },
+            "name": { "type": "string", "description": "(create_route) The graph's name; (set_model_group, remove_model_group) the group's name." },
+            "group": { "$ref": "#/$defs/model_group", "description": "(set_model_group) The group." },
             "from": { "type": "string", "description": "(create_route) Copy this graph." },
             "root": { "$ref": "#/$defs/node" },
             "parent": { "type": "string", "description": "Node id of the pool or chain." },

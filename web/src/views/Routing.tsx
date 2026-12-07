@@ -8,6 +8,7 @@ import { ChangesSheet, ConfirmDialog, DraftBar, GraphDiffLines } from "@/compone
 import { useDraft } from "@/components/routing/draft";
 import { GraphEditor } from "@/components/routing/GraphEditor";
 import { authorLabel, classLabel } from "@/components/routing/labels";
+import { ModelGroups } from "@/components/routing/ModelGroups";
 import { parseArg, type RoutingTab, routingHash, TABS } from "@/components/routing/nav";
 import { RouteMap } from "@/components/routing/RouteMap";
 import { SessionsTab } from "@/components/routing/Sessions";
@@ -21,7 +22,17 @@ import { harnessMeta } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
 import { sortProviders } from "@/lib/provider";
 import { fragmentSummary, remaining, type RoutingApi } from "@/lib/routing";
-import type { GraphCatalog, GraphDiff, HarnessInfo, InstanceView, Overview, RoutingEvent, RoutingSettings, SavedFragment } from "@/types/routing";
+import type {
+  GraphCatalog,
+  GraphDiff,
+  HarnessInfo,
+  InstanceView,
+  ModelListing,
+  Overview,
+  RoutingEvent,
+  RoutingSettings,
+  SavedFragment,
+} from "@/types/routing";
 
 const go = (tab: RoutingTab, sub?: string | null): void => {
   window.location.hash = routingHash(tab, sub);
@@ -381,15 +392,21 @@ function GraphsTab({
                   ]}
                 />
               </label>
-              <label className="mt-5 inline-flex items-center gap-2 text-[13px]">
-                <input
-                  type="checkbox"
-                  checked={graph.catalog?.qualified ?? false}
-                  onChange={(e) => void draft.edit([{ op: "set_route", route: id, set: { qualified: e.target.checked } }])}
+              <label className="flex flex-col gap-1">
+                <span className="lg-label" title={t.listingHint}>{t.listing}</span>
+                <Select
+                  value={graph.catalog?.listing ?? (graph.catalog?.qualified ? "all" : "split")}
+                  onChange={(v) => void draft.edit([{ op: "set_route", route: id, set: { listing: v as ModelListing } }])}
+                  ariaLabel={t.listing}
+                  options={[
+                    { value: "split", label: t.listings.split },
+                    { value: "merged", label: t.listings.merged },
+                    { value: "all", label: t.listings.all },
+                  ]}
                 />
-                {t.qualified}
               </label>
             </div>
+            <ModelGroups api={api} graph={graph} draft={draft} instances={instances} />
             <GraphEditor api={api} graph={graph} draft={draft} instances={instances} now={now} graphs={overview.graphs} />
           </div>
         </section>
@@ -647,14 +664,19 @@ function HarnessModels({ api, harness, onClose }: { api: RoutingApi; harness: Ha
             </tr>
           </thead>
           <tbody>
-            {(catalog?.models ?? []).map((model) => (
+            {(catalog?.models ?? [])
+              .filter((model) => model.listed !== false)
+              .map((model) => (
               <tr key={model.id}>
-                <td className="lg-num">{model.id}</td>
+                <td className="lg-num">
+                  {model.id}
+                  {model.group && <span className="lg-chip ml-2">{model.label || t.group}</span>}
+                </td>
                 <td className="lg-num text-fg-3">
                   {model.served_by.map((s) => s.instance + " " + Math.round(s.share * 100) + "%").join(", ")}
                 </td>
               </tr>
-            ))}
+              ))}
           </tbody>
         </table>
       </div>

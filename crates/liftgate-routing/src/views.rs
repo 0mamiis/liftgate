@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use liftgate_route_graph::{
-    AttemptOutcome, CKind, CNode, CompiledGraph, HARNESSES, InstanceDirectory, NodeId, RouteGraph,
-    RouteId, RouteSource, RouteTrace, SessionRoute, TraceGraphRef, TraceStatus, TraceStep,
-    leaf_serves,
+    AttemptOutcome, CKind, CNode, CompiledGraph, CompiledGroup, HARNESSES, InstanceDirectory,
+    ModelListing, NodeId, RouteGraph, RouteId, RouteSource, RouteTrace, SessionRoute,
+    TraceGraphRef, TraceStatus, TraceStep, leaf_serves,
 };
 use liftgate_route_orchestrator::Cooldown;
 use liftgate_routing_store::{CommitRecord, StoreError};
@@ -195,6 +195,9 @@ pub struct TraceFilter {
 pub struct GraphCatalog {
     pub route: String,
     pub revision: u64,
+    /// How harness model menus list the models (`listed` on each).
+    #[serde(default)]
+    pub listing: ModelListing,
     pub models: Vec<CatalogModel>,
 }
 
@@ -205,6 +208,34 @@ pub struct CatalogModel {
     /// A `model@instance` entry.
     #[serde(default)]
     pub qualified: bool,
+    /// A model group: `served_by` are its members, shared out by its weights.
+    #[serde(default)]
+    pub group: bool,
+    /// The group's own name for harness model menus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Harness model menus list it. Requests can name every entry, listed or not.
+    #[serde(default = "listed_by_default")]
+    pub listed: bool,
+}
+
+const fn listed_by_default() -> bool {
+    true
+}
+
+impl CatalogModel {
+    /// The distinct instances serving it, those that can take requests when any can.
+    #[must_use]
+    pub fn instances(&self) -> Vec<&ProviderId> {
+        let ready = self.served_by.iter().any(|s| s.ready);
+        let mut out: Vec<&ProviderId> = Vec::new();
+        for serve in self.served_by.iter().filter(|s| s.ready || !ready) {
+            if !out.contains(&&serve.instance) {
+                out.push(&serve.instance);
+            }
+        }
+        out
+    }
 }
 
 /// One leaf serving a model.
@@ -626,7 +657,8 @@ impl Routing {
     }
 }
 
-/// The models of a compiled graph, by first appearance.
+/// The models of a compiled graph: its model groups first, then every model by first
+/// appearance, and `model@instance` entries where the graph's listing needs them.
 #[must_use]
 pub fn catalog_of(graph: &CompiledGraph, dir: &impl InstanceDirectory) -> GraphCatalog {
     let mut models: Vec<CatalogModel> = Vec::new();
@@ -700,7 +732,16 @@ pub fn catalog_of(graph: &CompiledGraph, dir: &impl InstanceDirectory) -> GraphC
             continue;
         };
         for (name, served_as) in names {
-            let share = share_of(graph, leaf, name, &offered);
+            let share = share_of(
+                graph,
+                leaf,
+                |l| {
+                    offered
+                        .get(&l)
+                        .is_some_and(|names| names.iter().any(|(n, _)| n == name))
+                },
+                |n| n.weight_for(Some(name)),
+            );
             let serve = CatalogServe {
                 instance: instance.clone(),
                 node: node.id.clone(),
@@ -720,50 +761,112 @@ pub fn catalog_of(graph: &CompiledGraph, dir: &impl InstanceDirectory) -> GraphC
                         id: name.clone(),
                         served_by: vec![serve],
                         qualified: false,
+                        group: false,
+                        label: None,
+                        listed: true,
                     });
                 }
             }
         }
     }
-    if graph.qualified {
-        let qualified: Vec<CatalogModel> = models
-            .iter()
-            .flat_map(|m| {
-                m.served_by.iter().map(|s| CatalogModel {
-                    id: format!("{}@{}", m.id, s.instance),
-                    served_by: vec![CatalogServe {
-                        share: 1.0,
-                        ..s.clone()
-                    }],
-                    qualified: true,
-                })
-            })
-            .collect();
-        models.extend(qualified);
+    let listing = graph.listing;
+    // Per instance: one entry for each instance serving a model, where the listing asks for it.
+    let mut qualified: Vec<CatalogModel> = Vec::new();
+    for model in &mut models {
+        let several = model.instances().len() > 1;
+        let (bare_listed, per_instance) = match listing {
+            ModelListing::Merged => (true, false),
+            ModelListing::All => (true, true),
+            ModelListing::Split | ModelListing::Unknown => (!several, several),
+        };
+        model.listed = bare_listed;
+        if !per_instance {
+            continue;
+        }
+        let mut seen: Vec<&ProviderId> = Vec::new();
+        for serve in &model.served_by {
+            if seen.contains(&&serve.instance) {
+                continue;
+            }
+            seen.push(&serve.instance);
+            qualified.push(CatalogModel {
+                id: format!("{}@{}", model.id, serve.instance),
+                served_by: vec![CatalogServe {
+                    share: 1.0,
+                    ..serve.clone()
+                }],
+                qualified: true,
+                group: false,
+                label: None,
+                listed: true,
+            });
+        }
     }
+    // Model groups come first; one takes the place of the model of its name.
+    let groups: Vec<CatalogModel> = graph.groups().map(|g| group_entry(graph, g, dir)).collect();
+    models.retain(|m| graph.group(&m.id).is_none());
+    let models = groups.into_iter().chain(models).chain(qualified).collect();
     GraphCatalog {
         route: graph.id.clone(),
         revision: graph.revision,
+        listing,
         models,
     }
 }
 
-/// A leaf's share of `model` among the members of its pool that offer it.
-/// The share of new sessions for `model` that `leaf` gets within its stage: its share in its pool,
-/// times that pool's share in the pool above it, up to the chain stage (or the root).
+/// A model group's entry: every leaf of one of its instances serves it, with the member's model.
+fn group_entry(
+    graph: &CompiledGraph,
+    group: &CompiledGroup,
+    dir: &impl InstanceDirectory,
+) -> CatalogModel {
+    let member_leaf = |leaf: usize| {
+        graph
+            .node(leaf)
+            .and_then(CNode::instance)
+            .is_some_and(|i| group.member(i).is_some())
+    };
+    let weight = |node: &CNode| match node.instance() {
+        Some(instance) => group.member(instance).map_or(0, |m| m.weight),
+        None => node.weight_for(Some(&group.name)),
+    };
+    let served_by = graph
+        .leaves_under(CompiledGraph::ROOT)
+        .into_iter()
+        .filter(|&leaf| member_leaf(leaf))
+        .filter_map(|leaf| {
+            let node = graph.node(leaf)?;
+            let instance = node.instance()?;
+            let member = group.member(instance)?;
+            Some(CatalogServe {
+                instance: instance.clone(),
+                node: node.id.clone(),
+                served_as: (member.model != group.name).then(|| member.model.clone()),
+                share: share_of(graph, leaf, member_leaf, weight),
+                ready: dir.ready(instance),
+            })
+        })
+        .collect();
+    CatalogModel {
+        id: group.name.clone(),
+        served_by,
+        qualified: false,
+        group: true,
+        label: group.label.clone(),
+        listed: true,
+    }
+}
+
+/// The share of new sessions for a model that `leaf` gets within its stage: its share in its
+/// pool, times that pool's share in the pool above it, up to the chain stage (or the root).
+/// `offers` tells the leaves that serve the model, `weight` a member's weight for it.
 fn share_of(
     graph: &CompiledGraph,
     leaf: usize,
-    model: &str,
-    offered: &BTreeMap<usize, Vec<(String, Option<String>)>>,
+    offers_leaf: impl Fn(usize) -> bool,
+    weight: impl Fn(&CNode) -> u32,
 ) -> f64 {
-    let offers = |member: usize| {
-        graph.leaves_under(member).iter().any(|l| {
-            offered
-                .get(l)
-                .is_some_and(|names| names.iter().any(|(n, _)| n == model))
-        })
-    };
+    let offers = |member: usize| graph.leaves_under(member).into_iter().any(&offers_leaf);
     let mut share = 1.0;
     let mut at = leaf;
     while let Some(node) = graph.node(at)
@@ -775,12 +878,12 @@ fn share_of(
             .iter()
             .filter(|&&m| offers(m))
             .filter_map(|&m| graph.node(m))
-            .map(|m| u64::from(m.weight_for(Some(model))))
+            .map(|m| u64::from(weight(m)))
             .sum();
         if total == 0 {
             return 0.0;
         }
-        share *= f64::from(node.weight_for(Some(model))) / total as f64;
+        share *= f64::from(weight(node)) / total as f64;
         at = parent_at;
     }
     share

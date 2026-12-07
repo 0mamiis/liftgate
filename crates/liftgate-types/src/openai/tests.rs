@@ -628,3 +628,82 @@ fn preserves_heartbeat_and_untagged_host_outputs() -> Result<(), ProtocolError> 
     ]);
     Ok(())
 }
+
+#[test]
+fn codex_catalog_takes_descriptions_visibility_and_efforts_from_each_entry() {
+    let available = vec![
+        AvailableModel {
+            model_id: "claude-opus-5-5".to_owned(),
+            name: "Claude Opus 5.5 · Kiro Gateway + Anthropic Platform".to_owned(),
+        },
+        AvailableModel {
+            model_id: "claude-opus-5-5@anthropic".to_owned(),
+            name: "Claude Opus 5.5 · Anthropic Platform".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-high@agy".to_owned(),
+            name: "Gemini 4 Carbon (High) · Google Antigravity".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-low@agy".to_owned(),
+            name: "Gemini 4 Carbon (Low) · Google Antigravity".to_owned(),
+        },
+    ];
+    let limits = CodexCatalogLimits {
+        context_window: 500_000,
+        max_context_window: 1_000_000,
+        auto_compact_token_limit: 425_000,
+    };
+    let catalog = build_codex_model_catalog_with_limits(&available, "gpt-6", None, |slug| {
+        let native = !slug.starts_with("gemini");
+        CodexCatalogModel {
+            limits,
+            via: if native {
+                "Anthropic Platform"
+            } else {
+                "Antigravity ACP"
+            }
+            .to_owned(),
+            listed: slug != "claude-opus-5-5",
+            effort_field: native,
+            order: u32::from(!native),
+        }
+    });
+    let entry = |slug: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|m| m.slug == slug)
+            .expect("entry present")
+    };
+    let efforts = |slug: &str| -> Vec<&'static str> {
+        entry(slug)
+            .supported_reasoning_levels
+            .iter()
+            .map(|p| p.effort)
+            .collect()
+    };
+    // An unlisted entry stays as a hidden one, last.
+    assert_eq!(entry("claude-opus-5-5").visibility, "hide");
+    assert_eq!(
+        catalog.models.last().map(|m| m.slug.as_str()),
+        Some("claude-opus-5-5")
+    );
+    // A provider that takes the effort as a field offers every level.
+    assert_eq!(
+        efforts("claude-opus-5-5@anthropic"),
+        ["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        entry("claude-opus-5-5@anthropic").description,
+        "500k ctx · Anthropic Platform (claude-opus-5-5@anthropic)"
+    );
+    // Effort variants of one instance's model are its levels.
+    assert_eq!(efforts("gemini-4-carbon-high@agy"), ["low", "high"]);
+    assert_eq!(
+        entry("gemini-4-carbon-low@agy").default_reasoning_level,
+        "low"
+    );
+    // Entries keep the order they are given: the Anthropic one before the agy ones.
+    assert_eq!(catalog.models[0].slug, "claude-opus-5-5@anthropic");
+}

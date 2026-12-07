@@ -602,8 +602,8 @@ async fn anthropic_extended_thinking_preserves_signed_blocks_across_continuation
 
     let reqs = seen_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 3);
-    // Step 1 (local 0-RTT continuation) must keep thinking enabled and replay signed + redacted blocks!
-    assert_eq!(reqs[1]["thinking"]["type"], "enabled");
+    // Step 1 (local 0-RTT continuation) must keep thinking on and replay signed + redacted blocks!
+    assert_eq!(reqs[1]["thinking"]["type"], "adaptive");
     let step1_asst = &reqs[1]["messages"][1]["content"];
     assert_eq!(step1_asst[0]["type"], "thinking");
     assert_eq!(step1_asst[0]["signature"], "EqQB_sig_step0");
@@ -611,8 +611,8 @@ async fn anthropic_extended_thinking_preserves_signed_blocks_across_continuation
     assert_eq!(step1_asst[1]["data"], "EmwK_redacted_0");
     assert_eq!(step1_asst[2]["type"], "tool_use");
 
-    // Step 2 (client Turn 2 continuation) must also keep thinking enabled and replay signed + redacted blocks!
-    assert_eq!(reqs[2]["thinking"]["type"], "enabled");
+    // Step 2 (client Turn 2 continuation) must also keep thinking on and replay signed + redacted blocks!
+    assert_eq!(reqs[2]["thinking"]["type"], "adaptive");
     let step2_asst = &reqs[2]["messages"][1]["content"];
     assert_eq!(step2_asst[0]["type"], "thinking");
     assert_eq!(step2_asst[0]["signature"], "EqQB_sig_step0");

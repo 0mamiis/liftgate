@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Model groups. A route graph can offer several instances' models as one model (`model_groups`): requests for the group's name are shared out by each member's weight, a session stays on its member, and failover and cooldowns work as for any model. The name can be a real model's, which the group then takes over (`claude-opus-5-5` on `anthropic` 1 : `kiro` 3), or one of your own joining models the instances name differently; `<group>@<instance>` picks one member. Edit groups under **Model groups** on a graph in the Routing dashboard (**Start from a model several instances serve…** fills in its instances), or with the `set_model_group` / `remove_model_group` edits through REST (`POST /api/changesets/{id}/ops`) and MCP; like every routing change they wait for a commit.
+
+### Changed
+
+- Harness model menus name each model's instance. A model several instances serve is listed once per instance as `model@instance` (`Claude Opus 5.5 · Kiro Gateway`), so the same model can be picked on either; a model one instance serves keeps its id with the instance in its name, and model groups come first. Requests for the plain id still route by weight, and Codex keeps it as a hidden catalog entry so running sessions keep their metadata. A graph's **Model menus** setting (`catalog.listing`: `split`, the default, `merged` for one entry per model as before, or `all`) changes this; `catalog.qualified: true` reads as `all`.
+- Codex's model picker offers every reasoning effort (`low` to `xhigh`) for models of providers that take the effort as a request field (OpenAI, Anthropic, Gemini, Codex app-server) instead of only `high`, and each entry's description names the instances serving it with their shares.
+
+### Fixed
+
+- Anthropic Platform requests from Pi and Codex no longer fail with `"thinking.type.enabled" is not supported for this model`. Each Claude model now gets the thinking settings it accepts: adaptive thinking with `output_config.effort` on Claude 4.6 and newer (`xhigh` becomes `max` where a model has no `xhigh`), `between_tools` instead of `disabled` on Sonnet 5.5, thinking kept on where it cannot be turned off (Opus 5.5, Fable, Mythos), and extended thinking with a token budget on Claude 4.5 and older, which take no effort. Claude 5 models return their thinking summaries (`display: "summarized"`), and a forced `tool_choice` is left out on the models that refuse it (Opus 5.5, Sonnet 5.5, Fable and Mythos 5.1 and newer).
+- Prompt caching on Anthropic Messages endpoints stays warm across tool loops. Thinking on Claude 4.6 and newer no longer switches off when an earlier assistant turn has no signed thinking block (a change to the thinking settings drops every message from the cache); and the user turn before the last one carries a cache breakpoint too, so a turn that adds more than 20 blocks still reads the previous prefix back.
+
 ## [0.3.22] - 2026-12-07
 
 ### Added

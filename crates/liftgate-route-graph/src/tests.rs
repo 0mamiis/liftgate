@@ -937,3 +937,121 @@ fn trace_words_are_their_wire_names() {
         assert_eq!(serde_json::to_value(via).unwrap(), json!(via.as_str()));
     }
 }
+
+#[test]
+fn model_groups_validate_edit_diff_and_compile() {
+    let mut config = RoutingConfig::builtin();
+    let route = RouteId::default_route();
+    let set = |name: &str, group: serde_json::Value| Op::SetModelGroup {
+        route: Some(route.clone()),
+        name: name.to_owned(),
+        group: serde_json::from_value(group).unwrap(),
+    };
+    let before = config.clone();
+    apply_config_op(
+        &mut config,
+        &set(
+            " carbon ",
+            json!({ "members": [
+                { "instance": "agy", "model": "gemini-4-carbon-high", "weight": 2 },
+                { "instance": "agy-2", "model": "gemini-4-carbon-high" }
+            ]}),
+        ),
+    )
+    .unwrap();
+    let graph = config.graphs.get(&route).unwrap();
+    assert!(
+        graph.model_groups.contains_key("carbon"),
+        "the name is trimmed"
+    );
+    assert!(validate_graph_in(graph, &config.graphs, &dir()).is_ok());
+    let diff = diff_configs(&before, &config);
+    assert_eq!(diff.graphs[0].fields, ["model_groups.carbon"]);
+
+    let compiled = CompiledGraph::compile(graph, &dir().instances(), None);
+    let group = compiled.group("carbon").unwrap();
+    assert_eq!(group.members.len(), 2);
+    assert_eq!(group.member(&pid("agy")).map(|m| m.weight), Some(2));
+    assert_eq!(group.member(&pid("agy-2")).map(|m| m.weight), Some(1));
+
+    // A member naming the group's own model keeps none; the group's name is its model.
+    apply_config_op(
+        &mut config,
+        &set(
+            "gpt-5.4",
+            json!({ "members": [{ "instance": "openai", "model": "gpt-5.4" }] }),
+        ),
+    )
+    .unwrap();
+    let graph = config.graphs.get(&route).unwrap();
+    assert_eq!(graph.model_groups["gpt-5.4"].members[0].model, None);
+
+    // Broken groups are errors; a model the instance does not list is a warning.
+    let mut broken = graph.clone();
+    broken.model_groups = serde_json::from_value(json!({
+        "a@b": { "members": [{ "instance": "openai" }] },
+        "empty": { "members": [] },
+        "twice": { "members": [{ "instance": "openai" }, { "instance": "openai" }] },
+        "zero": { "members": [{ "instance": "openai", "weight": 0 }] },
+        "ghost": { "members": [{ "instance": "nobody" }] },
+        "unlisted": { "members": [{ "instance": "openai", "model": "gpt-9" }] }
+    }))
+    .unwrap();
+    let report = validate_graph_in(&broken, &config.graphs, &dir());
+    let errors: Vec<IssueCode> = report.errors.iter().map(|i| i.code).collect();
+    for code in [
+        IssueCode::InvalidGroupName,
+        IssueCode::EmptyGroup,
+        IssueCode::DuplicateGroupMember,
+        IssueCode::NoPositiveWeight,
+        IssueCode::UnknownInstance,
+    ] {
+        assert!(errors.contains(&code), "{code:?} in {errors:?}");
+    }
+    let warnings: Vec<IssueCode> = report.warnings.iter().map(|i| i.code).collect();
+    assert!(warnings.contains(&IssueCode::GroupModelNotServed));
+
+    // A member whose instance the graph leaves out never takes the group's requests.
+    let mut narrow = RouteGraph::empty(rid("narrow"), String::new());
+    narrow.root.members = vec![Node::instance(nid("o"), pid("openai"))];
+    narrow.model_groups = serde_json::from_value(json!({
+        "pair": { "members": [{ "instance": "openai", "model": "gpt-5.4" },
+                              { "instance": "anthropic", "model": "claude-sonnet-4-6" }] }
+    }))
+    .unwrap();
+    let report = validate_graph_in(&narrow, &config.graphs, &dir());
+    assert!(report.is_ok());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|i| i.code == IssueCode::GroupMemberUnreachable)
+    );
+
+    // Removing a group that is not there is refused.
+    let op = Op::RemoveModelGroup {
+        route: Some(route.clone()),
+        name: "nothing".to_owned(),
+    };
+    assert_eq!(
+        apply_config_op(&mut config, &op),
+        Err(OpError::UnknownModelGroup("nothing".to_owned()))
+    );
+    apply_config_op(
+        &mut config,
+        &Op::RemoveModelGroup {
+            route: Some(route.clone()),
+            name: "carbon".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // The listing: `qualified` from earlier versions reads as `all`; `listing` wins.
+    let mut catalog: CatalogOptions = serde_json::from_value(json!({ "qualified": true })).unwrap();
+    assert_eq!(catalog.listing(), ModelListing::All);
+    catalog.listing = Some(ModelListing::Merged);
+    assert_eq!(catalog.listing(), ModelListing::Merged);
+    assert_eq!(CatalogOptions::default().listing(), ModelListing::Split);
+    let unknown: CatalogOptions = serde_json::from_value(json!({ "listing": "later" })).unwrap();
+    assert_eq!(unknown.listing(), ModelListing::Split);
+}

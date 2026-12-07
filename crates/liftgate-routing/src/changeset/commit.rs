@@ -383,7 +383,7 @@ impl Routing {
         }];
         if draft.graph.preferred.is_some()
             || draft.graph.on_unknown_model.is_some()
-            || draft.graph.catalog.qualified
+            || !draft.graph.catalog.is_default()
         {
             ops.push(Op::SetRoute {
                 route: Some(save.id.clone()),
@@ -391,9 +391,17 @@ impl Routing {
                     name: None,
                     preferred: draft.graph.preferred.clone(),
                     on_unknown_model: draft.graph.on_unknown_model,
-                    qualified: Some(draft.graph.catalog.qualified),
+                    listing: Some(draft.graph.catalog.listing()),
+                    qualified: None,
                 },
                 clear: Vec::new(),
+            });
+        }
+        for (name, group) in &draft.graph.model_groups {
+            ops.push(Op::SetModelGroup {
+                route: Some(save.id.clone()),
+                name: name.clone(),
+                group: group.clone(),
             });
         }
         if let Some(harness) = &save.bind_harness {

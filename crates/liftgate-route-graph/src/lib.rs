@@ -26,7 +26,9 @@ mod trace;
 mod validate;
 mod walk;
 
-pub use compile::{CKind, CNode, CompiledGraph, leaf_serves, split_qualified_model};
+pub use compile::{
+    CKind, CNode, CompiledGraph, CompiledGroup, GroupServe, leaf_serves, split_qualified_model,
+};
 pub use diff::{
     ConfigDiff, GraphChange, GraphDiff, HarnessChange, NodeChange, diff_configs, diff_graphs,
 };
@@ -38,10 +40,11 @@ pub use fragment::{Axis, FRAGMENT_MARKER, Fragment};
 pub use ids::{IdAllocator, MAX_NODE_ID_BYTES, NodeId, NodeIdError};
 pub use model::{
     AllCooling, AutoMembers, AutoSource, Bindings, CatalogOptions, CooldownScope, CooldownSpec,
-    DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_FAILOVER_MS, HARNESSES, MAX_DEPTH, MAX_EXPANDED_NODES,
-    MAX_GRAPHS, MAX_NODES, MAX_REFERENCE_DEPTH, MAX_SLOW_START_MS, MAX_STAGES, MIN_SLOW_START_MS,
-    ModelRule, Node, NodeKind, ReturnPolicy, RouteGraph, RoutingConfig, Select, Stick,
-    UnknownModel, When, is_known_harness, normalize_harness,
+    DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_FAILOVER_MS, GroupMember, HARNESSES, MAX_DEPTH,
+    MAX_EXPANDED_NODES, MAX_GRAPHS, MAX_GROUP_MEMBERS, MAX_MODEL_GROUPS, MAX_NODES,
+    MAX_REFERENCE_DEPTH, MAX_SLOW_START_MS, MAX_STAGES, MIN_SLOW_START_MS, ModelGroup,
+    ModelListing, ModelRule, Node, NodeKind, ReturnPolicy, RouteGraph, RoutingConfig, Select,
+    Stick, UnknownModel, When, is_known_harness, normalize_harness,
 };
 pub use ops::{
     GraphField, GraphPatch, NodeField, NodePatch, Op, OpEffect, OpError, apply_config_op,

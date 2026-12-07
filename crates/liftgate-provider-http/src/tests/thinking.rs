@@ -81,7 +81,12 @@ fn anthropic_signed_and_redacted_thinking_blocks_roundtrip_and_quota_402_classif
     let (spec, _) = crate::build_driver_http_request(&anth_in).expect("anthropic build");
     let body_json: Value =
         serde_json::from_slice(spec.body.as_deref().expect("body")).expect("json");
-    assert_eq!(body_json["thinking"]["type"], "enabled");
+    // Claude 4.6 thinks adaptively, its depth set by effort.
+    assert_eq!(
+        body_json["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert_eq!(body_json["output_config"]["effort"], "high");
     let asst_content = body_json["messages"][1]["content"]
         .as_array()
         .expect("assistant content");
@@ -90,6 +95,148 @@ fn anthropic_signed_and_redacted_thinking_blocks_roundtrip_and_quota_402_classif
     assert_eq!(asst_content[1]["type"], "redacted_thinking");
     assert_eq!(asst_content[1]["data"], "EmwK_redacted_opaque_xyz");
     assert_eq!(asst_content[2]["type"], "tool_use");
+
+    anthropic_thinking_follows_each_models_rules(&anth_in);
+}
+
+fn anthropic_body(input: &crate::NativeDriverInput) -> Value {
+    let (spec, _) = crate::build_driver_http_request(input).expect("anthropic build");
+    serde_json::from_slice(spec.body.as_deref().expect("body")).expect("json")
+}
+
+/// Each model gets the `thinking`, `output_config` and `tool_choice` its API accepts.
+fn anthropic_thinking_follows_each_models_rules(base: &crate::NativeDriverInput) {
+    use liftgate_types::canonical::ReasoningEffort;
+    let with = |model: &str, effort: Option<ReasoningEffort>, disabled: bool| {
+        let mut input = base.clone();
+        model.clone_into(&mut input.model);
+        input.effort = effort;
+        input.thinking_disabled = disabled;
+        input
+    };
+    let adaptive = json!({"type": "adaptive", "display": "summarized"});
+
+    // Opus 5.5 and Fable 5.2 only think adaptively and cannot turn thinking off.
+    for model in [
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-opus-5.5-high",
+    ] {
+        let body = anthropic_body(&with(model, Some(ReasoningEffort::XHigh), false));
+        assert_eq!(body["thinking"], adaptive, "{model}");
+        assert_eq!(body["output_config"]["effort"], "xhigh", "{model}");
+        let off = anthropic_body(&with(model, Some(ReasoningEffort::Low), true));
+        assert_eq!(off["thinking"], adaptive, "{model}");
+        // Thinking is on without a field too, so the config stays the same without an effort.
+        let plain = anthropic_body(&with(model, None, false));
+        assert_eq!(plain["thinking"], adaptive, "{model}");
+        assert!(plain.get("output_config").is_none(), "{model}");
+    }
+
+    // Sonnet 5.5 turns up-front thinking off with `between_tools`, at effort `high` or below.
+    let sonnet = anthropic_body(&with(
+        "claude-sonnet-5-5",
+        Some(ReasoningEffort::High),
+        true,
+    ));
+    assert_eq!(sonnet["thinking"], json!({"type": "between_tools"}));
+    let sonnet = anthropic_body(&with(
+        "claude-sonnet-5-5",
+        Some(ReasoningEffort::XHigh),
+        true,
+    ));
+    assert_eq!(sonnet["thinking"], adaptive);
+    // Haiku 5.5 takes `disabled` at `high` or below.
+    let haiku = anthropic_body(&with(
+        "claude-haiku-5-5",
+        Some(ReasoningEffort::Medium),
+        true,
+    ));
+    assert_eq!(haiku["thinking"], json!({"type": "disabled"}));
+    assert_eq!(haiku["output_config"]["effort"], "medium");
+
+    // Opus 4.6 has no `xhigh`: the next level up is `max`. It thinks only when asked.
+    let opus_4_6 = anthropic_body(&with(
+        "claude-opus-4-6",
+        Some(ReasoningEffort::XHigh),
+        false,
+    ));
+    assert_eq!(opus_4_6["output_config"]["effort"], "max");
+    assert!(
+        anthropic_body(&with("claude-opus-4-6", None, false))
+            .get("thinking")
+            .is_none()
+    );
+
+    // Haiku 4.5 keeps extended thinking with a budget, and takes no effort.
+    let haiku_4_5 = anthropic_body(&with(
+        "claude-haiku-4-5-20251001",
+        Some(ReasoningEffort::High),
+        false,
+    ));
+    assert_eq!(
+        haiku_4_5["thinking"],
+        json!({"type": "enabled", "budget_tokens": 16_384})
+    );
+    assert!(haiku_4_5.get("output_config").is_none());
+    let haiku_off = anthropic_body(&with(
+        "claude-haiku-4-5-20251001",
+        Some(ReasoningEffort::High),
+        true,
+    ));
+    assert_eq!(haiku_off["thinking"], json!({"type": "disabled"}));
+    assert!(haiku_off.get("output_config").is_none());
+
+    // A forced web tool is dropped on models that refuse it, and rules extended thinking out
+    // where it is kept.
+    let mut forced = with("claude-opus-5-5", Some(ReasoningEffort::High), false);
+    forced.forced_web_tool = Some("web_search");
+    let body = anthropic_body(&forced);
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(body["thinking"], adaptive);
+    "claude-opus-4-7".clone_into(&mut forced.model);
+    assert_eq!(
+        anthropic_body(&forced)["tool_choice"],
+        json!({"type": "tool", "name": "web_search"})
+    );
+    "claude-sonnet-4-5-20250929".clone_into(&mut forced.model);
+    let legacy = anthropic_body(&forced);
+    assert_eq!(legacy["tool_choice"]["type"], "tool");
+    assert!(legacy.get("thinking").is_none());
+
+    // Adaptive thinking does not depend on the history: an assistant tool call without a
+    // thinking block (a turn another model answered) leaves the config as it was.
+    let mut gap = with("claude-opus-5-5", Some(ReasoningEffort::High), false);
+    gap.messages[1]
+        .parts
+        .retain(|p| matches!(p, CanonicalPart::ToolCall { .. }));
+    assert_eq!(anthropic_body(&gap)["thinking"], adaptive);
+    "claude-haiku-4-5-20251001".clone_into(&mut gap.model);
+    assert!(anthropic_body(&gap).get("thinking").is_none());
+
+    // The last two user turns carry a breakpoint, as do the system prompt and the tools.
+    let mut aligned = base.clone();
+    aligned.align_cache_breakpoints = true;
+    aligned.messages.push(CanonicalMessage {
+        role: CanonicalRole::Assistant,
+        parts: vec![CanonicalPart::Text("Read it.".to_owned())],
+    });
+    aligned.messages.push(CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: vec![CanonicalPart::Text("Now the lock file".to_owned())],
+    });
+    let (spec, metrics) = crate::build_driver_http_request(&aligned).expect("anthropic build");
+    let body: Value = serde_json::from_slice(spec.body.as_deref().expect("body")).expect("json");
+    assert_eq!(metrics.cache_breakpoints_aligned, 3);
+    let marked = |i: usize| {
+        body["messages"][i]["content"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .is_some_and(|b| b.get("cache_control").is_some())
+    };
+    assert!(!marked(0));
+    assert!(marked(2));
+    assert!(marked(4));
 }
 
 #[test]

@@ -795,3 +795,113 @@ fn least_busy_and_quota_policies_read_the_directory() {
         );
     }
 }
+
+/// The default graph with a group sharing `gemini-4-carbon-high` 1:3 between agy and agy-2
+/// and a group `fast` joining two instances' differently named models.
+fn grouped() -> Arc<CompiledGraph> {
+    let mut raw = RouteGraph::builtin_default();
+    raw.model_groups = serde_json::from_value(json!({
+        "gemini-4-carbon-high": { "members": [
+            { "instance": "agy", "weight": 1 },
+            { "instance": "agy-2", "weight": 3 }
+        ]},
+        "fast": { "label": "Fast", "members": [
+            { "instance": "openai", "model": "gpt-5-mini" },
+            { "instance": "agy", "model": "gemini-4-hydrogen-low", "weight": 0 }
+        ]}
+    }))
+    .unwrap();
+    Arc::new(CompiledGraph::compile(
+        &raw,
+        &dir().instances(),
+        Some(pid("agy")),
+    ))
+}
+
+#[test]
+fn a_model_group_shares_its_name_among_its_members_by_weight() {
+    let health = Health::new();
+    let g = grouped();
+    let mut on_agy_2 = 0;
+    for seed in 0..400 {
+        let mut plan = Plan::new(
+            Arc::clone(&g),
+            request("gemini-4-carbon-high", SessionRoute::default(), seed),
+            &dir(),
+        );
+        let pick = plan.first(&health, &dir()).unwrap();
+        assert!(pick.instance == pid("agy") || pick.instance == pid("agy-2"));
+        if pick.instance == pid("agy-2") {
+            on_agy_2 += 1;
+        }
+    }
+    assert!((250..350).contains(&on_agy_2), "about 3 in 4: {on_agy_2}");
+
+    // Each member serves its own model; a weight of 0 takes no new session.
+    for seed in 0..20 {
+        let mut plan = Plan::new(
+            Arc::clone(&g),
+            request("fast", SessionRoute::default(), seed),
+            &dir(),
+        );
+        assert!(!plan.unknown_model());
+        let pick = plan.first(&health, &dir()).unwrap();
+        assert_eq!(pick.instance, pid("openai"));
+        assert_eq!(pick.model.as_deref(), Some("gpt-5-mini"));
+    }
+    // `group@instance` picks that member, with its model.
+    let mut plan = Plan::new(
+        Arc::clone(&g),
+        request("fast@agy", SessionRoute::default(), 1),
+        &dir(),
+    );
+    let pick = plan.first(&health, &dir()).unwrap();
+    assert_eq!(pick.instance, pid("agy"));
+    assert_eq!(pick.model.as_deref(), Some("gemini-4-hydrogen-low"));
+
+    // The members keep the group's requests when one cools down: the other takes them.
+    health.cool_down(
+        crate::health::Cooldown {
+            instance: pid("openai"),
+            model: None,
+            error: ErrorClass::RateLimited,
+            until_ms: NOW + 60_000,
+            trace: None,
+        },
+        NOW,
+    );
+    let mut plan = Plan::new(
+        Arc::clone(&g),
+        request("fast", SessionRoute::default(), 1),
+        &dir(),
+    );
+    assert_eq!(plan.first(&health, &dir()).unwrap().instance, pid("agy"));
+}
+
+#[test]
+fn a_model_group_takes_its_name_over_but_not_other_instances_own_models() {
+    let health = Health::new();
+    let mut raw = RouteGraph::builtin_default();
+    raw.model_groups = serde_json::from_value(json!({
+        "gemini-4-carbon-high": { "members": [{ "instance": "agy-2" }] }
+    }))
+    .unwrap();
+    let g = Arc::new(CompiledGraph::compile(&raw, &dir().instances(), None));
+    for seed in 0..20 {
+        let mut plan = Plan::new(
+            Arc::clone(&g),
+            request("gemini-4-carbon-high", SessionRoute::default(), seed),
+            &dir(),
+        );
+        assert_eq!(plan.first(&health, &dir()).unwrap().instance, pid("agy-2"));
+    }
+    // `model@instance` on an instance the group leaves out is that instance's own model.
+    let mut plan = Plan::new(
+        Arc::clone(&g),
+        request("gemini-4-carbon-high@agy", SessionRoute::default(), 1),
+        &dir(),
+    );
+    let pick = plan.first(&health, &dir()).unwrap();
+    assert_eq!(pick.instance, pid("agy"));
+    assert_eq!(pick.model.as_deref(), Some("gemini-4-carbon-high"));
+}

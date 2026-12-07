@@ -72,8 +72,28 @@ export interface RouteGraph {
   revision?: number;
   preferred?: string;
   on_unknown_model?: "preferred" | "reject";
-  catalog?: { qualified?: boolean };
+  catalog?: { listing?: ModelListing; qualified?: boolean };
+  /** Models made of several instances' models, by the name requests use. */
+  model_groups?: Record<string, ModelGroup>;
   root: RouteNode;
+}
+
+/** How harness model menus list a graph's models. */
+export type ModelListing = "split" | "merged" | "all";
+
+/** One instance's model in a model group. */
+export interface GroupMember {
+  instance: string;
+  /** The model the instance serves; the group's name when unset. */
+  model?: string;
+  /** Share of new sessions (default 1, 0 takes none). */
+  weight?: number;
+}
+
+/** Several instances' models offered as one model, shared out by weight. */
+export interface ModelGroup {
+  label?: string;
+  members: GroupMember[];
 }
 
 export interface Fragment {
@@ -285,10 +305,23 @@ export interface CatalogServe {
   ready: boolean;
 }
 
+export interface CatalogModel {
+  id: string;
+  served_by: CatalogServe[];
+  /** A `model@instance` entry. */
+  qualified?: boolean;
+  /** A model group: `served_by` are its members. */
+  group?: boolean;
+  label?: string;
+  /** Harness model menus list it (requests can name every entry). */
+  listed?: boolean;
+}
+
 export interface GraphCatalog {
   route: string;
   revision: number;
-  models: Array<{ id: string; served_by: CatalogServe[]; qualified?: boolean }>;
+  listing?: ModelListing;
+  models: CatalogModel[];
 }
 
 export type RouteSourceKind = "path" | "header" | "overlay" | "session" | "harness" | "default" | "unknown";
@@ -388,6 +421,8 @@ export type Op =
   | { op: "unwrap"; route?: string; node: string }
   | { op: "paste"; route?: string; fragment?: Fragment; library?: string; at?: string; axis: "horizontal" | "vertical" | "inside" }
   | { op: "replace"; route?: string; document: RouteGraph }
+  | { op: "set_model_group"; route?: string; name: string; group: ModelGroup }
+  | { op: "remove_model_group"; route?: string; name: string }
   | { op: "set_default"; route: string }
   | { op: "bind_harness"; harness: string; route: string | null }
   | { op: "rebind"; instance: string | null }
