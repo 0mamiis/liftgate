@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
-import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, ScrollText, Trash2, TrendingDown } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, Scissors, ScrollText, Trash2, TrendingDown } from "lucide-react";
 import { CodeBlock, ProseBlock } from "@/components/CodeBlock";
 import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
@@ -8,7 +8,8 @@ import { MessageTimeline } from "@/components/MessageTimeline";
 import { AcpRequestView } from "@/components/PayloadViews";
 import { RequestStructureView } from "@/components/RequestStructure";
 import { InspectorTitle } from "@/components/ToolCallInspector";
-import { ToolInputView, ToolOutputView } from "@/components/ToolExchange";
+import { ToolInputView } from "@/components/ToolExchange";
+import { ToolResultComparison } from "@/components/ToolResultComparison";
 import { Sheet } from "@/components/ui/dialog";
 import {
   Button,
@@ -61,6 +62,7 @@ interface CaptureFilter {
   session: string;
   model: string;
   rewrittenOnly: boolean;
+  spilledOnly: boolean;
   lowCacheOnly: boolean;
   failedOnly: boolean;
   /** Case-insensitive substring over ids, model, and prompt preview. */
@@ -73,6 +75,7 @@ const EMPTY_CAPTURE_FILTER: CaptureFilter = {
   session: "all",
   model: "all",
   rewrittenOnly: false,
+  spilledOnly: false,
   lowCacheOnly: false,
   failedOnly: false,
   query: "",
@@ -97,6 +100,7 @@ function matchesCapture(rec: ContextCaptureRecord, filter: CaptureFilter, thresh
   if (filter.session !== "all" && rec.session_id !== filter.session) return false;
   if (filter.model !== "all" && rec.resolved_model !== filter.model) return false;
   if (filter.rewrittenOnly && (rec.rewrite_count ?? 0) === 0) return false;
+  if (filter.spilledOnly && (rec.spill_count ?? 0) === 0) return false;
   if (filter.failedOnly && !hasFailure(rec)) return false;
   if (filter.lowCacheOnly && !(typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps)) {
     return false;
@@ -123,7 +127,46 @@ function tally(
   return out;
 }
 
-/** Tool calls kept with a failed turn, one collapsible card each. */
+function CapturedToolCallCard({
+  call,
+  defaultOpen,
+}: {
+  call: ToolCallDetail;
+  defaultOpen: boolean;
+}): React.JSX.Element {
+  const { m } = useI18n();
+  const t = m.context.sheet;
+  const ti = m.tools.inspector;
+
+  return (
+    <details className="rounded-md border border-line bg-surface" open={defaultOpen}>
+      <summary className="flex cursor-pointer items-center gap-2 px-3 py-2">
+        <span className="min-w-0 flex-1">
+          <InspectorTitle record={call} />
+        </span>
+        {call.output_spilled && (
+          <Pill tone="warn" icon={<Scissors />}>
+            {ti.spilled}
+          </Pill>
+        )}
+        <span className="lg-num text-[11.5px] text-fg-4">{shortId(call.call_id)}</span>
+      </summary>
+      <div className="flex flex-col gap-3 px-3 pb-3">
+        <ToolResultComparison call={call} />
+        <ToolInputView
+          toolName={call.client_tool_name ?? call.wire_tool_name}
+          raw={call.client_arguments ?? call.wire_arguments}
+          isOrchestrator={call.is_orchestrator}
+          language={call.code_language}
+          label={t.toolCallArgs}
+          maxHeight={320}
+        />
+      </div>
+    </details>
+  );
+}
+
+/** Tool calls saved with a failed turn, one collapsible card each. */
 function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.context.sheet;
@@ -131,34 +174,11 @@ function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.El
     <div className="flex flex-col gap-3">
       <p className="lg-hint m-0">{t.toolCallsHint}</p>
       {calls.map((call, idx) => (
-        <details
+        <CapturedToolCallCard
           key={call.call_id}
-          className="rounded-md border border-line bg-surface"
-          open={idx === calls.length - 1 || call.status === "error"}
-        >
-          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2">
-            <span className="min-w-0 flex-1">
-              <InspectorTitle record={call} />
-            </span>
-            <span className="lg-num text-[11.5px] text-fg-4">{shortId(call.call_id)}</span>
-          </summary>
-          <div className="flex flex-col gap-3 px-3 pb-3">
-            <ToolInputView
-              toolName={call.client_tool_name ?? call.wire_tool_name}
-              raw={call.client_arguments ?? call.wire_arguments}
-              isOrchestrator={call.is_orchestrator}
-              language={call.code_language}
-              label={t.toolCallArgs}
-              maxHeight={320}
-            />
-            <ToolOutputView
-              blocks={call.output_blocks}
-              toolName={call.client_tool_name ?? call.wire_tool_name}
-              failed={call.status === "error"}
-              maxHeight={320}
-            />
-          </div>
-        </details>
+          call={call}
+          defaultOpen={idx === calls.length - 1 || call.status === "error" || Boolean(call.output_spilled)}
+        />
       ))}
     </div>
   );
@@ -196,16 +216,20 @@ function RawRequestView({
 function ContextSheet({
   record,
   thresholdBps,
+  initialTab = "timeline",
+  initialRewriteKind = "all",
   onClose,
 }: {
   record: ContextCaptureRecord | null;
   thresholdBps: number;
+  initialTab?: TabId;
+  initialRewriteKind?: string;
   onClose: () => void;
 }): React.JSX.Element {
   const { client } = useGateway();
   const { m } = useI18n();
   const t = m.context.sheet;
-  const [tab, setTab] = useState<TabId>("timeline");
+  const [tab, setTab] = useState<TabId>(initialTab);
   // Cross-links between the timeline and the rewrite comparisons.
   const [focusMessage, setFocusMessage] = useState<number | null>(null);
   const [focusRewrite, setFocusRewrite] = useState<number | null>(null);
@@ -215,10 +239,10 @@ function ContextSheet({
     `context|${taskId ?? ""}`,
   );
   useEffect(() => {
-    setTab("timeline");
+    setTab(initialTab);
     setFocusMessage(null);
     setFocusRewrite(null);
-  }, [taskId]);
+  }, [taskId, initialTab]);
   const payload = detail.data?.payload ?? null;
   const rewrites = payload?.rewrites ?? [];
   const tracksRewrites = payload?.rewrites !== undefined || record?.rewrite_count !== undefined;
@@ -378,6 +402,7 @@ function ContextSheet({
             <ContextRewritesView
               rewrites={rewrites}
               focus={focusRewrite}
+              initialKind={initialRewriteKind}
               onLocate={(messageIndex) => {
                 setFocusMessage(messageIndex);
                 setTab("timeline");
@@ -600,14 +625,25 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
     live?.revision ?? -1,
   );
   const [selected, setSelected] = useState<ContextCaptureRecord | null>(null);
+  const [sheetPreset, setSheetPreset] = useState<{ tab: TabId; rewriteKind: string }>({
+    tab: "timeline",
+    rewriteKind: "all",
+  });
   const [banner, setBanner] = useState<Banner | null>(null);
   const thresholdBps = snapshot?.cache_telemetry?.low_cache_threshold_bps ?? 5000;
   const summary = live ?? captures.data?.summary;
   const records = useMemo(() => captures.data?.records ?? [], [captures.data]);
-  // `#/context/<task_id>` opens that turn's saved full context directly.
-  const linked = arg !== null ? (records.find((r) => r.task_id === arg) ?? null) : null;
+  const argSpillsFocus = arg !== null && arg.endsWith(":spills");
+  const linkedTaskId =
+    arg === null || arg === "spilled"
+      ? null
+      : argSpillsFocus
+        ? arg.slice(0, -":spills".length)
+        : arg;
+  // `#/context/<task_id>` (or `:spills`) opens that turn's saved full context directly.
+  const linked = linkedTaskId !== null ? (records.find((r) => r.task_id === linkedTaskId) ?? null) : null;
   const open = selected ?? linked;
-  const linkMissing = arg !== null && captures.status === "ready" && linked === null;
+  const linkMissing = linkedTaskId !== null && captures.status === "ready" && linked === null;
   const fo = m.overview.filters;
   const fv = t.filters;
   const [filter, setFilter] = useState<CaptureFilter>(EMPTY_CAPTURE_FILTER);
@@ -618,9 +654,15 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
     filter.session !== "all" ||
     filter.model !== "all" ||
     filter.rewrittenOnly ||
+    filter.spilledOnly ||
     filter.lowCacheOnly ||
     filter.failedOnly ||
     filter.query.trim() !== "";
+  useEffect(() => {
+    if (arg === "spilled") {
+      setFilter((prev) => ({ ...prev, spilledOnly: true }));
+    }
+  }, [arg]);
   const filtered = useMemo(
     () => records.filter((rec) => matchesCapture(rec, filter, thresholdBps)),
     [records, filter, thresholdBps],
@@ -635,6 +677,7 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
       bySession: tally(without({ session: "all" }), (rec) => rec.session_id),
       byModel: tally(without({ model: "all" }), (rec) => rec.resolved_model),
       rewritten: without({ rewrittenOnly: false }).filter((rec) => (rec.rewrite_count ?? 0) > 0).length,
+      spilled: without({ spilledOnly: false }).filter((rec) => (rec.spill_count ?? 0) > 0).length,
       failed: without({ failedOnly: false }).filter(hasFailure).length,
       lowCache: without({ lowCacheOnly: false }).filter(
         (rec) => typeof rec.cache_hit_rate_bps === "number" && rec.cache_hit_rate_bps < thresholdBps,
@@ -705,9 +748,9 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
         </Note>
       )}
 
-      {linkMissing && (
+      {linkMissing && linkedTaskId !== null && (
         <Note icon={<CircleAlert />}>
-          {t.linkMissing(arg)}
+          {t.linkMissing(linkedTaskId)}
         </Note>
       )}
 
@@ -755,6 +798,19 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                   <GitCompare />
                   {fv.rewritten}
                   <span className="lg-seg-count">{facets.rewritten}</span>
+                </button>
+              )}
+              {(facets.spilled > 0 || filter.spilledOnly) && (
+                <button
+                  type="button"
+                  className="lg-chip"
+                  aria-pressed={filter.spilledOnly}
+                  title={fv.spilledHint}
+                  onClick={() => patchFilter({ spilledOnly: !filter.spilledOnly })}
+                >
+                  <Scissors />
+                  {fv.spilled}
+                  <span className="lg-seg-count">{facets.spilled}</span>
                 </button>
               )}
               {(facets.failed > 0 || filter.failedOnly) && (
@@ -859,9 +915,15 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                     key={rec.task_id}
                     data-clickable="true"
                     tabIndex={0}
-                    onClick={() => setSelected(rec)}
+                    onClick={() => {
+                      setSheetPreset({ tab: "timeline", rewriteKind: "all" });
+                      setSelected(rec);
+                    }}
                     onKeyDown={(ev) => {
-                      if (ev.key === "Enter") setSelected(rec);
+                      if (ev.key === "Enter") {
+                        setSheetPreset({ tab: "timeline", rewriteKind: "all" });
+                        setSelected(rec);
+                      }
                     }}
                   >
                     <td className="lg-num whitespace-nowrap text-[12px] text-fg-3">
@@ -945,8 +1007,27 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
                       <span className="text-fg-4">{t.delta(rec.delta_message_count)}</span>
                     </td>
                     <td className="num hide-sm">
-                      {rec.rewrite_count ? (
-                        <Pill tone="warn">{rec.rewrite_count}</Pill>
+                      {rec.rewrite_count || rec.spill_count ? (
+                        <span className="inline-flex items-center justify-end gap-1">
+                          {rec.spill_count ? (
+                            <button
+                              type="button"
+                              className="lg-pill-btn"
+                              title={t.spilledPillHint}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setSheetPreset({ tab: "rewrites", rewriteKind: "tool_result_spilled" });
+                                setSelected(rec);
+                              }}
+                              onKeyDown={(ev) => ev.stopPropagation()}
+                            >
+                              <Pill tone="warn" icon={<Scissors />}>
+                                {t.spilledPill(rec.spill_count)}
+                              </Pill>
+                            </button>
+                          ) : null}
+                          {rec.rewrite_count ? <Pill>{rec.rewrite_count}</Pill> : null}
+                        </span>
                       ) : (
                         <span className="text-fg-4">—</span>
                       )}
@@ -968,8 +1049,13 @@ export function ContextView({ arg, navigate }: ViewProps): React.JSX.Element {
       <ContextSheet
         record={open}
         thresholdBps={thresholdBps}
+        initialTab={selected === null && argSpillsFocus ? "rewrites" : sheetPreset.tab}
+        initialRewriteKind={
+          selected === null && argSpillsFocus ? "tool_result_spilled" : sheetPreset.rewriteKind
+        }
         onClose={() => {
           setSelected(null);
+          setSheetPreset({ tab: "timeline", rewriteKind: "all" });
           if (arg !== null) navigate("context");
         }}
       />

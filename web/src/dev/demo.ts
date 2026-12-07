@@ -701,6 +701,7 @@ function materialize(
   const detail: ToolCallDetail = {
     call_id: `call_${hex(12)}`,
     task_id: taskIdFor(session, turn),
+    result_task_id: pending ? null : taskIdFor(session, turn),
     session_id: session.id,
     turn_index: turn,
     step_index: step,
@@ -750,7 +751,6 @@ const toRecord = (d: ToolCallDetail): ToolCallRecord => {
     client_arguments: _c,
     output_blocks: _o,
     forwarded_output: _fo,
-    forwarded_output_bytes: _fb,
     input_truncated: _i,
     output_truncated: _t,
     forwarded_output_truncated: _ft,
@@ -1685,6 +1685,7 @@ export function createDemoClient(): GatewayClient {
       const turn = Number.parseInt([...turnTask.entries()].find(([, id]) => id === task.task_id)?.[0].split(":")[1] ?? "1", 10);
       const prompt = (task.usage?.inputTokens ?? 0) + (task.usage?.cachedReadTokens ?? 0);
       const session = sessionOf(task.session_id);
+      const rewrites = session ? buildPayload(session, turn, task.task_id).rewrites ?? [] : [];
       return {
         task_id: task.task_id,
         recorded_at_unix_ms: task.finished_at_unix_ms ?? task.started_at_unix_ms,
@@ -1699,7 +1700,8 @@ export function createDemoClient(): GatewayClient {
         delta_message_count: 4,
         payload_bytes: prompt * 4 + 20_000,
         prompt_preview: task.prompt_preview,
-        rewrite_count: session ? buildPayload(session, turn, task.task_id).rewrites?.length : 0,
+        rewrite_count: rewrites.length,
+        spill_count: rewrites.filter((rw) => rw.kind === "tool_result_spilled").length,
       };
     });
   // One failed turn, so the failure filter, error note and tool-call tab have something to show.

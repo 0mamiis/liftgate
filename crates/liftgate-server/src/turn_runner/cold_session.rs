@@ -29,6 +29,7 @@ impl<'a> ColdSessionPlan<'a> {
         optimization: &OptimizationPolicy,
         harness: Option<DetectedHarness>,
         bridge: Option<(&LoopbackMcpServer, TaskProtocol)>,
+        task_guard: &ActiveTaskGuard,
         spill_store: &mut Option<SpillStore>,
     ) -> Result<Self, ProtocolError> {
         let nonce = gateway_process_tool_nonce();
@@ -91,14 +92,16 @@ impl<'a> ColdSessionPlan<'a> {
             req.render_message_slice_for_outbound(messages, 0, harness),
             optimization,
         );
+        let mut observed_spill = ObservedSpillSink::new(spill_store, task_guard, &[], messages);
         let blocks = build_acp_prompt_plan_with_options(
             &outbound,
             &nonce,
             true,
             initial_tools_spill.as_deref(),
             optimization.strip_billing_noise,
-            spill_store,
+            &mut observed_spill,
         )?;
+        observed_spill.finish();
         Ok(Self {
             req,
             messages,

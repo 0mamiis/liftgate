@@ -1,5 +1,5 @@
 import * as React from "react";
-import { ArrowRight, CircleAlert, LoaderCircle, ScrollText, TrendingDown, Wrench } from "lucide-react";
+import { ArrowRight, CircleAlert, LoaderCircle, Scissors, ScrollText, TrendingDown, Wrench } from "lucide-react";
 import { ProseBlock } from "@/components/CodeBlock";
 import { LiveOutput } from "@/components/LiveOutput";
 import { SegmentedBar } from "@/components/charts";
@@ -76,17 +76,41 @@ function activityItems(
 }
 
 /** Side activity of a turn as quiet tags: only what actually happened shows up. */
-export function TaskActivity({ task }: { task: TaskSnapshot }): React.JSX.Element | null {
+export function TaskActivity({
+  task,
+  onOpenSpills,
+}: {
+  task: TaskSnapshot;
+  onOpenSpills?: () => void;
+}): React.JSX.Element | null {
   const { m } = useI18n();
   const shown = activityItems(task, m);
   if (shown.length === 0) return null;
   return (
     <span className="inline-flex flex-wrap gap-1">
-      {shown.map((item) => (
-        <Tag key={item.key} title={item.hint}>
-          {item.label} {item.count}
-        </Tag>
-      ))}
+      {shown.map((item) =>
+        item.key === "spills" && onOpenSpills ? (
+          <button
+            key={item.key}
+            type="button"
+            className="lg-pill-btn"
+            title={m.overview.sheet.openSpillsHint}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              onOpenSpills();
+            }}
+            onKeyDown={(ev) => ev.stopPropagation()}
+          >
+            <Tag>
+              {item.label} {item.count}
+            </Tag>
+          </button>
+        ) : (
+          <Tag key={item.key} title={item.hint}>
+            {item.label} {item.count}
+          </Tag>
+        ),
+      )}
     </span>
   );
 }
@@ -136,6 +160,7 @@ export function TaskSheet({
   toolOutcome,
   onClose,
   onOpenToolCalls,
+  onOpenSpills,
   hasContext = false,
   onOpenContext,
   hasLowCache = false,
@@ -148,6 +173,8 @@ export function TaskSheet({
   onClose: () => void;
   /** Jump to the tool-call stream filtered to this turn. */
   onOpenToolCalls?: (taskId: string) => void;
+  /** Jump directly to the before/after diffs of tool outputs spilled in this turn. */
+  onOpenSpills?: (taskId: string) => void;
   /** True when the full context capture store holds a record for this turn. */
   hasContext?: boolean;
   /** Jump to the captured full context for this turn. */
@@ -163,10 +190,12 @@ export function TaskSheet({
   const toolCounts = task ? countBy(task.client_tool_calls, (n) => n) : [];
   const live = task !== null && task.finished_at_unix_ms === null;
   const toolCallCount = toolOutcome?.total ?? task?.client_tool_calls.length ?? 0;
+  const spilledCount = task?.spilled_tool_results ?? 0;
   const canJumpContext = hasContext && onOpenContext !== undefined;
   const canJumpTools = onOpenToolCalls !== undefined && toolCallCount > 0;
+  const canJumpSpills = onOpenSpills !== undefined && spilledCount > 0;
   const canJumpLowCache = hasLowCache && onOpenLowCache !== undefined;
-  const hasJumps = canJumpContext || canJumpTools || canJumpLowCache;
+  const hasJumps = canJumpContext || canJumpTools || canJumpSpills || canJumpLowCache;
   return (
     <Sheet
       open={task !== null}
@@ -227,6 +256,19 @@ export function TaskSheet({
                   >
                     <Wrench />
                     {t.openTools(toolCallCount)}
+                  </Button>
+                )}
+                {canJumpSpills && (
+                  <Button
+                    size="sm"
+                    title={t.openSpillsHint}
+                    onClick={() => {
+                      onClose();
+                      onOpenSpills(task.task_id);
+                    }}
+                  >
+                    <Scissors />
+                    {t.openSpills(spilledCount)}
                   </Button>
                 )}
                 {canJumpLowCache && (
@@ -331,7 +373,17 @@ export function TaskSheet({
                 )}
                 <span className="inline-flex flex-wrap items-center gap-1.5">
                   <ToolOutcome counts={toolOutcome} />
-                  <TaskActivity task={task} />
+                  <TaskActivity
+                    task={task}
+                    onOpenSpills={
+                      canJumpSpills
+                        ? () => {
+                            onClose();
+                            onOpenSpills(task.task_id);
+                          }
+                        : undefined
+                    }
+                  />
                 </span>
               </div>
             </section>

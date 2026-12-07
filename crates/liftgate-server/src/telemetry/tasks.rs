@@ -217,6 +217,25 @@ impl ActiveTaskGuard {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        // Bound metadata as well as retained text, even for a long replay of tiny results.
+        let key = if nonce_suffix.is_empty() {
+            call_id
+        } else {
+            nonce_suffix
+        };
+        if buf.rewrite_keys.contains(key) {
+            return;
+        }
+        if buf.tool_result_rewrite_bytes >= CONTEXT_REWRITE_BUDGET.total
+            || buf.rewrite_keys.len() >= 256
+            || key.len() > 1024
+            || call_id.len() > 1024
+            || tool_name.len() > 1024
+        {
+            buf.structure_truncated = true;
+            return;
+        }
+        buf.rewrite_keys.insert(key.to_owned());
         let mut truncated = false;
         let bounded_original =
             bound_rewrite_text(original, &mut buf.tool_result_rewrite_bytes, &mut truncated);
@@ -237,6 +256,75 @@ impl ActiveTaskGuard {
             truncated,
         };
         buf.tool_result_rewrites.push(entry);
+    }
+
+    /// Replays keep their own rewrite, but only the receiving request can change the live call.
+    pub fn record_observed_tool_result_spill(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        original: &str,
+        forwarded: &str,
+    ) {
+        let nonce_suffix = strip_call_prefix(call_id);
+        self.record_tool_result_rewrite(
+            call_id,
+            nonce_suffix,
+            tool_name,
+            original,
+            forwarded,
+            true,
+        );
+        let mut guard = self.hub.lock_inner();
+        let change = guard
+            .tool_calls
+            .record_observed_spill(call_id, &self.task_id, forwarded);
+        if change.newly_spilled
+            && let Some(task) = guard.owned_task_mut(&self.task_id, self.owner)
+        {
+            task.spilled_tool_results = task.spilled_tool_results.saturating_add(1);
+        }
+        drop(guard);
+        if change.changed {
+            self.hub.notify_change();
+        }
+    }
+
+    /// Attaches the exact MCP reply to the request that answered this call.
+    pub fn finish_client_tool_call(
+        &self,
+        call_id: &str,
+        raw: &str,
+        forwarded: &str,
+        is_error: bool,
+        spilled: bool,
+        images: Vec<crate::tool_calls::ToolOutputImage>,
+    ) {
+        let mut guard = self.hub.lock_inner();
+        let changed = match guard.tool_calls.is_pending(call_id) {
+            Some(true) => {
+                let mut outcome = ToolCallOutcome::from_client(raw, is_error);
+                outcome.spilled = spilled;
+                outcome.forwarded_output = Some(forwarded.to_owned());
+                outcome.images = images;
+                guard
+                    .tool_calls
+                    .complete(call_id, &self.task_id, outcome, unix_timestamp_ms())
+            }
+            Some(false) => guard.tool_calls.record_forwarded_output(
+                call_id,
+                &self.task_id,
+                Some(forwarded),
+                spilled,
+            ),
+            None => false,
+        };
+        let flush = guard.tool_calls.take_pending_failure_flush();
+        drop(guard);
+        self.hub.flush_pending_tool_failures(flush);
+        if changed {
+            self.hub.notify_change();
+        }
     }
 
     fn capture_text(&self, delta: &str, reasoning: bool) {

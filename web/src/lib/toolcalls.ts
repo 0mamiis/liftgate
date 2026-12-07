@@ -374,6 +374,7 @@ export function parsePatch(text: string): ParsedPatch {
 /* ---------- filtering & aggregation ---------- */
 
 export interface ToolCallFilter {
+  resultTask?: string;
   query: string;
   harness: string;
   kind: ToolKind | "all";
@@ -397,7 +398,7 @@ export function isFilterActive(f: ToolCallFilter): boolean {
     f.harness !== "all" ||
     f.kind !== "all" ||
     f.session !== "all" ||
-    f.errorsOnly ||
+    !!f.resultTask || f.errorsOnly ||
     f.spilledOnly
   );
 }
@@ -405,6 +406,7 @@ export function isFilterActive(f: ToolCallFilter): boolean {
 export function filterToolCalls(records: ToolCallRecord[], f: ToolCallFilter): ToolCallRecord[] {
   const q = f.query.trim().toLowerCase();
   return records.filter((rec) => {
+    if (f.resultTask && rec.result_task_id !== f.resultTask) return false;
     if (f.errorsOnly && !isFailure(rec)) return false;
     if (f.spilledOnly && !rec.output_spilled) return false;
     if (f.harness !== "all" && rec.harness_profile !== f.harness) return false;

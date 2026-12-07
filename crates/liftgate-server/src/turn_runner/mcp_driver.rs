@@ -136,9 +136,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
         'step_loop: loop {
             let step_started_ms = unix_timestamp_ms();
+            // A resumed step sends only its delta; the worker already holds the conversation.
             let first_activity_budget = acp_first_activity_budget(
                 reused_existing_worker,
                 estimate_acp_blocks_bytes(&step.outbound_blocks),
+                peak_context_used
+                    .max(usage.latest_context_used)
+                    .max(step.route_meta.previous_session_context_tokens),
+                is_high_reasoning_step(&active_model, step.req.reasoning_effort),
             );
             let candidate_first_deadline = Instant::now() + first_activity_budget;
             let mut first_activity_deadline =
@@ -533,6 +538,7 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
                             &step.optimization,
                             step.route_meta.distill_harness,
                             Some((server, protocol)),
+                            &step.task_guard,
                             &mut cur_spill_store,
                         )
                     {

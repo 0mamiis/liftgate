@@ -383,6 +383,11 @@ pub enum CliError {
     )]
     NoHomeDirectory,
 
+    #[error(
+        "Codex provider, endpoint and login overrides conflict with this gateway launch; use `lg cx -P <instance>` to select a Liftgate provider"
+    )]
+    CodexGatewayOverride,
+
     #[error("invalid provider id `{raw}`")]
     InvalidProviderId {
         raw: String,
@@ -721,6 +726,9 @@ pub enum CliError {
 
     #[error(transparent)]
     HarnessConfig(HarnessError),
+
+    #[error(transparent)]
+    CodexHome(#[from] liftgate_codex_home::CodexHomeError),
 
     /// The error of a command whose engine lives in a crate of its own, with the hint it gives.
     #[error(transparent)]

@@ -1,5 +1,29 @@
 use super::*;
 
+/// A restored built-in OpenAI provider probes WebSocket first. Codex recognizes 426 as
+/// the signal to send its turn via HTTP/SSE; a normal GET is still method-not-allowed.
+pub(super) async fn handle_responses_transport<B: AcpBackend>(
+    State(state): State<AppState<B>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = check_auth(&headers, state.config.api_key.as_deref()) {
+        return err.into_openai_response();
+    }
+    if headers
+        .get(header::UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            [(header::UPGRADE, "HTTP/1.1")],
+            "Use POST with text/event-stream",
+        )
+            .into_response()
+    } else {
+        (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+    }
+}
+
 pub(super) async fn handle_get_provider_response<B: AcpBackend>(
     State(state): State<AppState<B>>,
     headers: HeaderMap,

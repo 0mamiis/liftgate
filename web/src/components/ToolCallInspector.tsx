@@ -1,10 +1,11 @@
 import * as React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   CircleAlert,
   Filter,
+  GitCompare,
   Library,
   LoaderCircle,
   Scissors,
@@ -13,8 +14,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { CopyButton } from "@/components/CopyButton";
-import { DiffBlock, sizeChange } from "@/components/ContextRewrites";
-import { RouteFlow, ToolGlyph, ToolInputView, ToolOutputView } from "@/components/ToolExchange";
+import { ToolResultComparison } from "@/components/ToolResultComparison";
+import { RouteFlow, ToolGlyph, ToolInputView } from "@/components/ToolExchange";
 import { Button, Figure, HarnessBadge, Latency, Note, Pill, Segmented } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { useRevisionResource } from "@/hooks/useResource";
@@ -113,6 +114,7 @@ export function ToolCallInspector({
   onNext,
   onOpenCatalog,
   onFilterSession,
+  onOpenContextSpills,
 }: {
   record: ToolCallRecord;
   /** "12 / 60" style position inside the visible list. */
@@ -121,6 +123,7 @@ export function ToolCallInspector({
   onNext?: () => void;
   onOpenCatalog?: (sessionId: string) => void;
   onFilterSession?: (sessionId: string) => void;
+  onOpenContextSpills?: (taskId: string) => void;
 }): React.JSX.Element {
   const { client } = useGateway();
   const { m } = useI18n();
@@ -133,14 +136,6 @@ export function ToolCallInspector({
     `${record.status}|${record.revision}`,
   );
   const [argView, setArgView] = useState<"client" | "wire">("client");
-  const [outView, setOutView] = useState<"raw" | "diff" | "forwarded">(
-    record.output_spilled ? "diff" : "raw",
-  );
-  const outputSectionRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (record.output_spilled) setOutView("diff");
-  }, [record.output_spilled]);
-
   const full = detail.status === "ready" ? detail.data : null;
   const shown = full ?? previewDetail(record);
   const loading = full === null && (detail.status === "loading" || detail.status === "idle");
@@ -152,22 +147,40 @@ export function ToolCallInspector({
   const showWire = unwrapped && argView === "wire";
   const inputRaw = showWire ? shown.wire_arguments : (shown.client_arguments ?? shown.wire_arguments);
   const inputTool = showWire ? record.wire_tool_name : displayToolName(record);
-  const failed = isFailure(record);
-  const primaryOutputText = shown.output_blocks
-    .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
   const forwardedOutput = full?.forwarded_output ?? null;
-  const hasForwardedDiff =
-    forwardedOutput !== null && forwardedOutput !== primaryOutputText;
-  const effectiveOutView = hasForwardedDiff ? outView : "raw";
   const forwardedBytes =
-    full?.forwarded_output_bytes ?? (forwardedOutput !== null ? byteLength(forwardedOutput) : null);
-  const spillChange =
-    hasForwardedDiff && forwardedBytes !== null
-      ? sizeChange(record.output_bytes, forwardedBytes)
-      : null;
-  const imageBlocks = shown.output_blocks.filter((b) => b.type === "image");
+    full?.forwarded_output_bytes ??
+    record.forwarded_output_bytes ??
+    (forwardedOutput !== null ? byteLength(forwardedOutput) : null);
+  const resultTask = record.result_task_id;
+
+  const inputSection = (
+    <>
+      <ToolInputView
+        key={`${record.call_id}-${showWire ? "wire" : "client"}`}
+        toolName={inputTool}
+        raw={inputRaw}
+        isOrchestrator={record.is_orchestrator}
+        language={record.code_language}
+        aside={
+          unwrapped ? (
+            <Segmented<"client" | "wire">
+              ariaLabel={t.argView}
+              value={argView}
+              onChange={setArgView}
+              options={[
+                { value: "client", label: t.unwrapped },
+                { value: "wire", label: t.wire },
+              ]}
+            />
+          ) : undefined
+        }
+      />
+      {full?.input_truncated && <p className="lg-hint m-0">{t.inputTruncated}</p>}
+    </>
+  );
+
+  const outputSection = <ToolResultComparison call={shown} />;
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -185,12 +198,17 @@ export function ToolCallInspector({
         />
         <Figure
           label={t.output}
-          value={formatBytes(record.output_bytes)}
+          value={
+            record.output_spilled && forwardedBytes !== null
+              ? `${formatBytes(record.output_bytes)} → ${formatBytes(forwardedBytes)}`
+              : formatBytes(record.output_bytes)
+          }
           sub={`≈ ${formatNumber(record.output_tokens_est)} tokens`}
         />
       </div>
       {(record.v4a_auto_repaired || record.output_sanitized || record.output_spilled) && (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
           {record.v4a_auto_repaired && (
             <Pill tone="accent" icon={<Sparkles />} title={t.v4aHint}>
               {t.v4a}
@@ -202,25 +220,19 @@ export function ToolCallInspector({
             </Pill>
           )}
           {record.output_spilled && (
-            hasForwardedDiff ? (
-              <button
-                type="button"
-                className="lg-pill-btn"
-                title={t.spilledJumpHint}
-                onClick={() => {
-                  setOutView("diff");
-                  outputSectionRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-                }}
-              >
-                <Pill tone="warn" icon={<Scissors />}>
-                  {t.spilled}
-                </Pill>
-              </button>
-            ) : (
-              <Pill tone="warn" icon={<Scissors />} title={t.spilledHint}>
-                {t.spilled}
-              </Pill>
-            )
+            <Pill tone="warn" icon={<Scissors />} title={t.spilledHint}>{t.spilled}</Pill>
+          )}
+          </div>
+          {record.output_spilled && resultTask && onOpenContextSpills && (
+            <Button
+              size="sm"
+              variant="ghost"
+              title={t.openContextDiffHint}
+              onClick={() => onOpenContextSpills(resultTask)}
+            >
+              <GitCompare />
+              {t.openContextDiff}
+            </Button>
           )}
         </div>
       )}
@@ -239,81 +251,15 @@ export function ToolCallInspector({
           <span />
           <span />
         </div>
+      ) : record.output_spilled ? (
+        <>
+          {outputSection}
+          {inputSection}
+        </>
       ) : (
         <>
-        <ToolInputView
-          key={`${record.call_id}-${showWire ? "wire" : "client"}`}
-          toolName={inputTool}
-          raw={inputRaw}
-          isOrchestrator={record.is_orchestrator}
-          language={record.code_language}
-          aside={
-            unwrapped ? (
-              <Segmented<"client" | "wire">
-                ariaLabel={t.argView}
-                value={argView}
-                onChange={setArgView}
-                options={[
-                  { value: "client", label: t.unwrapped },
-                  { value: "wire", label: t.wire },
-                ]}
-              />
-            ) : undefined
-          }
-        />
-        {full?.input_truncated && <p className="lg-hint m-0">{t.inputTruncated}</p>}
-
-        <section ref={outputSectionRef} className="flex min-w-0 flex-col gap-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <h3 className="lg-section-title m-0">{t.output}</h3>
-              {hasForwardedDiff && forwardedBytes !== null && (
-                <span className="lg-num text-[12px] text-fg-3">
-                  {formatBytes(record.output_bytes)} → {formatBytes(forwardedBytes)}
-                  {spillChange && (
-                    <span className={spillChange.shrank ? "ml-1.5 text-ok-fg" : "ml-1.5 text-warn-fg"}>
-                      {spillChange.shrank ? "−" : "+"}
-                      {spillChange.pct}
-                    </span>
-                  )}
-                </span>
-              )}
-            </div>
-            {hasForwardedDiff && record.status !== "pending" && (
-              <Segmented<"raw" | "diff" | "forwarded">
-                ariaLabel={t.outputView}
-                value={effectiveOutView}
-                onChange={setOutView}
-                options={[
-                  { value: "raw", label: t.outOriginal },
-                  { value: "diff", label: t.outDiff },
-                  { value: "forwarded", label: t.outForwarded },
-                ]}
-              />
-            )}
-          </div>
-          {record.status === "pending" ? (
-            <p className="lg-hint m-0 flex items-center gap-1.5">
-              <LoaderCircle className="lg-spin h-3.5 w-3.5" />
-              {t.waiting}
-            </p>
-          ) : effectiveOutView === "diff" && forwardedOutput !== null ? (
-            <DiffBlock original={primaryOutputText} rewritten={forwardedOutput} maxHeight={460} />
-          ) : effectiveOutView === "forwarded" && forwardedOutput !== null ? (
-            <ToolOutputView
-              toolName={displayToolName(record)}
-              blocks={[
-                { type: "text", bytes: forwardedBytes ?? byteLength(forwardedOutput), text: forwardedOutput },
-                ...imageBlocks,
-              ]}
-              failed={failed}
-            />
-          ) : (
-            <ToolOutputView toolName={displayToolName(record)} blocks={shown.output_blocks} failed={failed} />
-          )}
-          {full?.output_truncated && <p className="lg-hint m-0">{t.outputTruncated}</p>}
-          {full?.forwarded_output_truncated && <p className="lg-hint m-0">{t.forwardedTruncated}</p>}
-        </section>
+          {inputSection}
+          {outputSection}
         </>
       )}
 

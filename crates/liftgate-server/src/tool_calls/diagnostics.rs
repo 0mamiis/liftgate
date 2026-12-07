@@ -98,30 +98,9 @@ fn trailing_messages(messages: &[CanonicalMessage]) -> &[CanonicalMessage] {
     messages.get(start..).unwrap_or_default()
 }
 
-/// One selector shared by the count and detail passes. Matching only needs IDs, not
-/// result text or image dimensions.
-pub(crate) struct TurnCallSelection<'a> {
-    task_key: String,
-    result_keys: HashSet<&'a str>,
-}
-
-impl<'a> TurnCallSelection<'a> {
-    pub(crate) fn new(task_id: &str, messages: &'a [CanonicalMessage]) -> Self {
-        let result_keys = trailing_messages(messages)
-            .iter()
-            .flat_map(|m| &m.parts)
-            .filter_map(|part| match part {
-                CanonicalPart::ToolResult { call_id, .. } => Some(call_key(call_id)),
-                _ => None,
-            })
-            .collect();
-        Self {
-            task_key: capped_label(task_id),
-            result_keys,
-        }
-    }
-
-    pub(super) fn matches(&self, entry: &ToolCallEntry) -> bool {
-        entry.record.task_id == self.task_key || self.result_keys.contains(entry.key.as_str())
+impl ToolCallEntry {
+    /// Only the emitting and receiving requests own this detail, not later replays of its ID.
+    pub(super) fn belongs_to(&self, task_id: &str) -> bool {
+        self.record.task_id == task_id || self.record.result_task_id.as_deref() == Some(task_id)
     }
 }

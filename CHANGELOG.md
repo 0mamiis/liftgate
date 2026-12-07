@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-07
+
 ### Added
 
 - `scripts/readme-demo` records the README clips again: the dashboard clips from the dashboard's demo data, and the Routing and `lg` clips from a throwaway gateway with its own state, stand-in upstreams and scripted clients, so no account or real provider is needed ([scripts/readme-demo/README.md](scripts/readme-demo/README.md)).
@@ -11,10 +13,16 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - The READMEs show 0.3.21: new clips of the Routing view (a fallback stage added, simulated and committed, then a request moved after a quota error traced), the Providers and Scheduler views, `lg route` and `lg trace` in the terminal and the `lg` command center, the other dashboard clips recorded again, and route graphs in the feature list, the quick start and how a request is routed. Each clip says where it comes from.
+- Open a spilled Tool Calls row to compare its original and forwarded output. Overview links each request to its own spill diffs, and Context can filter captures by spill count. Historical replays keep their own rewrites without overwriting the live call or duplicating its full details.
 
 ### Fixed
 
 - `lg trace --instance <id>` and `GET /api/traces?instance=<id>` list every request that tried the instance, as documented, including ones that failed over from it to another instance; they used to match only the instance that ended the request.
+- Warm ACP turns and resumed MCP tool calls allow more time for the first activity when the session already holds a large context. A genuinely silent warm request can still replay once; answering an internal tool does not re-arm that watchdog in the same HTTP step.
+- Full-context capture records forwarded tool-result excerpts from native HTTP and ACP prompt compaction as well as suspended MCP replies.
+- `lg cx` lets Codex restore a saved thread's provider instead of forcing `agy` on attach. Both `openai` and `agy` send inference to the selected Liftgate endpoint with gateway credentials. A Responses WebSocket probe can fall back to HTTP streaming without starting another thread.
+- `lg cx` runs Codex in a private home per Codex home and gateway endpoint (`<state-dir>/codex-cli/`). It keeps your `config.toml`, `[profiles.*]` tables and `-p <name>` profile files without their endpoint and login settings, and the projects you trust there across launches. `-c` overrides of endpoint or login settings, at the root or in a profile, are rejected; other settings such as `stream_max_retries` pass through. On Windows, shared folders are directory junctions, so no symbolic-link permission is needed; a file Codex created where a link belongs is kept instead of failing the launch.
+- A spilled tool result is counted once, and a later observation of its excerpt no longer replaces the exact forwarded reply. When compacting history clips one entry, the spill excerpts of the other entries stay recorded. Overview's spill link opens the request's context capture, or its Tool Calls rows when only those hold the spills.
 
 ## [0.3.21] - 2026-12-07
 

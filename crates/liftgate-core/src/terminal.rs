@@ -68,6 +68,7 @@ fn is_sensitive_env_var(key: &str, value: &str) -> bool {
     !value.is_empty()
         && value != crate::cli::PLACEHOLDER_API_KEY
         && (key.eq_ignore_ascii_case("AGY_GATEWAY_API_KEY")
+            || key.eq_ignore_ascii_case("LIFTGATE_API_KEY")
             || key.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
             || key.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
             || key.eq_ignore_ascii_case("OPENAI_API_KEY"))

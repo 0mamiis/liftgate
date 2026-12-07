@@ -80,6 +80,9 @@ pub struct ToolCallRecord {
     /// Buffer revision at which this record last changed (used for incremental `?since=` polling).
     pub revision: u64,
     pub task_id: String,
+    /// Request that returned the tool result, distinct from the request that emitted the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_task_id: Option<String>,
     #[serde(default = "default_provider_id_string")]
     pub provider_id: String,
     #[serde(default)]
@@ -127,6 +130,9 @@ pub struct ToolCallRecord {
     pub duration_ms: Option<u64>,
     pub input_bytes: usize,
     pub output_bytes: usize,
+    /// UTF-8 byte length of the gateway-forwarded output when spilled or rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_output_bytes: Option<usize>,
     pub input_tokens_est: u64,
     pub output_tokens_est: u64,
     pub input_preview: String,
@@ -175,9 +181,6 @@ pub struct ToolCallDetail {
     /// client tool result (`None` when forwarded unchanged after basic control-noise scrubbing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded_output: Option<String>,
-    /// UTF-8 byte length of the forwarded text before any per-field storage cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_output_bytes: Option<usize>,
     /// The per-field byte cap clipped the stored input.
     #[serde(default)]
     pub input_truncated: bool,

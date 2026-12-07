@@ -10,6 +10,24 @@ use sha2::{Digest, Sha256};
 /// content is stored on disk.
 pub trait TruncationSpillSink {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String>;
+
+    /// Stages the excerpt that replaced a persisted tool result; a later budget pass that rewrites
+    /// the excerpt again discards it.
+    fn record_spilled_tool_result(&mut self, _call_id: &str, _forwarded: &str) {}
+
+    /// How many excerpts are staged; a position to discard from later.
+    fn observation_checkpoint(&self) -> usize {
+        0
+    }
+
+    /// Drops the excerpts staged between two [`Self::observation_checkpoint`]s.
+    fn discard_observations(&mut self, _staged: std::ops::Range<usize>) {}
+
+    /// Drops every excerpt staged since `checkpoint`.
+    fn discard_observations_since(&mut self, checkpoint: usize) {
+        let end = self.observation_checkpoint();
+        self.discard_observations(checkpoint..end);
+    }
 }
 
 /// No-op [`TruncationSpillSink`] used when local spill persistence is not configured.
@@ -30,12 +48,41 @@ impl<S: TruncationSpillSink + ?Sized> TruncationSpillSink for &mut S {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String> {
         (**self).spill_truncated_content(kind_label, full_content)
     }
+
+    fn record_spilled_tool_result(&mut self, call_id: &str, forwarded: &str) {
+        (**self).record_spilled_tool_result(call_id, forwarded);
+    }
+
+    fn observation_checkpoint(&self) -> usize {
+        (**self).observation_checkpoint()
+    }
+
+    fn discard_observations(&mut self, staged: std::ops::Range<usize>) {
+        (**self).discard_observations(staged);
+    }
 }
 
 impl<S: TruncationSpillSink> TruncationSpillSink for Option<S> {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String> {
         self.as_mut()
             .and_then(|inner| inner.spill_truncated_content(kind_label, full_content))
+    }
+
+    fn record_spilled_tool_result(&mut self, call_id: &str, forwarded: &str) {
+        if let Some(inner) = self.as_mut() {
+            inner.record_spilled_tool_result(call_id, forwarded);
+        }
+    }
+
+    fn observation_checkpoint(&self) -> usize {
+        self.as_ref()
+            .map_or(0, TruncationSpillSink::observation_checkpoint)
+    }
+
+    fn discard_observations(&mut self, staged: std::ops::Range<usize>) {
+        if let Some(inner) = self {
+            inner.discard_observations(staged);
+        }
     }
 }
 

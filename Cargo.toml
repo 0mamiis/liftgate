@@ -36,6 +36,7 @@ members = [
     "crates/liftgate-scheduler",
     "crates/liftgate-task-runner",
     "crates/liftgate-timing-wheel",
+    "crates/liftgate-codex-home",
     "crates/liftgate-harness",
     "crates/liftgate-launcher-history",
     "crates/liftgate-auto-update",
@@ -56,7 +57,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.21"
+version = "0.3.22"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -101,6 +102,7 @@ liftgate-scheduler = { path = "crates/liftgate-scheduler", default-features = fa
 liftgate-task-runner = { path = "crates/liftgate-task-runner", default-features = false }
 liftgate-timing-wheel = { path = "crates/liftgate-timing-wheel", default-features = false }
 liftgate-launcher-history = { path = "crates/liftgate-launcher-history" }
+liftgate-codex-home = { path = "crates/liftgate-codex-home" }
 liftgate-harness = { path = "crates/liftgate-harness", default-features = false }
 liftgate-auto-update = { path = "crates/liftgate-auto-update", default-features = false }
 liftgate-auto-update-tui = { path = "crates/liftgate-auto-update-tui", default-features = false }
@@ -126,6 +128,7 @@ crossterm = { version = "0.29.0", default-features = false, features = ["events"
 dunce = { version = "1.0.5", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 http-body-util = { version = "0.1.5", default-features = false }
+junction = { version = "2.1.0", default-features = false }
 libc = { version = "0.2.191", default-features = false }
 owo-colors = { version = "4.4.0", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
@@ -134,6 +137,7 @@ serde_json = { version = "1.0.154", default-features = false, features = ["std",
 sha2 = { version = "0.11.1", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+toml = { version = "1.2.0", default-features = false, features = ["std", "serde", "parse", "display"] }
 tokio = { version = "1.54.1", default-features = false }
 tokio-stream = { version = "0.1.19", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }

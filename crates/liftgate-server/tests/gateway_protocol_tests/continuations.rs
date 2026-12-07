@@ -2,32 +2,50 @@ use super::*;
 
 #[tokio::test]
 async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_records_spill_diff() {
-    let backend = Arc::new(MockAcpBackend::new(vec![MockScript::McpInteractive {
-        steps: vec![
-            McpMockStep::CallTool {
-                usage_used: 5_000,
-                thoughts: vec![],
-                pre_text_templates: vec![],
-                mcp_name: "exec_command".to_owned(),
-                arguments: json!({ "cmd": "cat large.log" }),
-                expect_reply_substrings: vec!["Gateway truncated tool_result:exec_command:"],
-            },
-            McpMockStep::FinalReply {
-                usage_used: 6_200,
-                thoughts: vec![],
-                chunks_template: vec!["Summarized spilled log.".to_owned()],
-                final_usage: AcpUsage {
-                    input_tokens: 1_500,
-                    output_tokens: 80,
-                    cached_read_tokens: 4_500,
-                    cached_write_tokens: 0,
-                    thought_tokens: 20,
-                    total_tokens: 6_100,
+    let backend = Arc::new(MockAcpBackend::new(vec![
+        MockScript::McpInteractive {
+            steps: vec![
+                McpMockStep::CallTool {
+                    usage_used: 5_000,
+                    thoughts: vec![],
+                    pre_text_templates: vec![],
+                    mcp_name: "exec_command".to_owned(),
+                    arguments: json!({ "cmd": "cat large.log" }),
+                    expect_reply_substrings: vec!["Gateway truncated tool_result:exec_command:"],
                 },
-            },
-        ],
-        cancelled_usage: AcpUsage::default(),
-    }]));
+                McpMockStep::FinalReply {
+                    usage_used: 6_200,
+                    thoughts: vec![],
+                    chunks_template: vec!["Summarized spilled log.".to_owned()],
+                    final_usage: AcpUsage {
+                        input_tokens: 1_500,
+                        output_tokens: 80,
+                        cached_read_tokens: 4_500,
+                        cached_write_tokens: 0,
+                        thought_tokens: 20,
+                        total_tokens: 6_100,
+                    },
+                },
+            ],
+            cancelled_usage: AcpUsage::default(),
+        },
+        MockScript::McpInteractive {
+            steps: vec![McpMockStep::FinalReply {
+                usage_used: 7_400,
+                thoughts: vec![],
+                chunks_template: vec!["Cold replay also recorded archival spill.".to_owned()],
+                final_usage: AcpUsage {
+                    input_tokens: 7_400,
+                    output_tokens: 40,
+                    cached_read_tokens: 0,
+                    cached_write_tokens: 0,
+                    thought_tokens: 10,
+                    total_tokens: 7_450,
+                },
+            }],
+            cancelled_usage: AcpUsage::default(),
+        },
+    ]));
 
     let root = std::env::temp_dir().join(format!(
         "liftgate-spill-rewrite-e2e-{}",
@@ -53,7 +71,7 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
             ..Default::default()
         },
     ));
-    let mut telemetry_rx = state.telemetry.subscribe();
+    let telemetry = Arc::clone(&state.telemetry);
     let app = build_router(state);
 
     let codex_tools = json!([
@@ -127,6 +145,8 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
         get_json(&app, &format!("/api/telemetry/tool-calls/{call_id}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(call_detail["output_spilled"], true);
+    assert_eq!(call_detail["task_id"], r1["id"]);
+    assert_eq!(call_detail["result_task_id"], r2["id"]);
     let raw_stored = call_detail["output_blocks"][0]["text"].as_str().unwrap();
     let fwd_stored = call_detail["forwarded_output"].as_str().unwrap();
     assert_eq!(raw_stored, big_output);
@@ -135,22 +155,21 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
         call_detail["forwarded_output_bytes"].as_u64().unwrap()
             < call_detail["output_bytes"].as_u64().unwrap()
     );
+    let (_, call_list) = get_json(&app, "/api/telemetry/tool-calls").await;
+    let listed_call = call_list["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rec| rec["call_id"] == call_id)
+        .expect("spilled call in list");
+    assert_eq!(
+        listed_call["forwarded_output_bytes"],
+        call_detail["forwarded_output_bytes"]
+    );
 
-    loop {
-        let (_, listed) = get_json(&app, "/api/telemetry/context-captures").await;
-        if listed["records"].as_array().is_some_and(|recs| {
-            recs.iter()
-                .any(|rec| rec["task_id"] == r2["id"] && rec["rewrite_count"] == 2)
-        }) {
-            break;
-        }
-        match telemetry_rx.recv().await {
-            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                panic!("telemetry notification channel closed before r2 capture committed");
-            }
-        }
-    }
+    tokio::time::timeout(Duration::from_secs(5), telemetry.context_captures_written())
+        .await
+        .unwrap();
 
     let (status, ctx_detail) = get_json(
         &app,
@@ -161,6 +180,7 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctx_detail["record"]["spill_count"], 1);
     let rewrites = ctx_detail["payload"]["rewrites"].as_array().unwrap();
     assert_eq!(rewrites.len(), 2);
     assert_eq!(rewrites[0]["kind"], "prompt_distilled");
@@ -173,6 +193,75 @@ async fn resumed_mcp_continuation_without_tools_preserves_distill_harness_and_re
             .unwrap()
             .contains("Gateway truncated tool_result:exec_command:")
     );
+    assert_eq!(rewrites[1]["original"], big_output);
+    assert_eq!(rewrites[1]["rewritten"], fwd_stored);
+    assert!(
+        ctx_detail["payload"]["tool_calls"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+
+    // Cold full-history turn carrying an archival oversized tool result also records its spill
+    // rewrite and `spill_count` via `ObservedSpillSink`.
+    let archival_output = (1..=2_400)
+        .map(|i| format!("archival line {i:04}: {}", "payload ".repeat(7)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (status, r3) = post_json(
+        &app,
+        "/v1/responses",
+        json!({
+            "model": "gpt-5.4",
+            "stream": false,
+            "store": true,
+            "instructions": codex_base_prompt,
+            "tools": codex_tools,
+            "input": [
+                { "type": "message", "role": "user", "content": "Inspect archival.log" },
+                {
+                    "type": "function_call",
+                    "call_id": "call_archival_spill_1",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cat archival.log\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_archival_spill_1",
+                    "output": archival_output
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Read archival log." }]
+                },
+                { "type": "message", "role": "user", "content": "Any errors in archival.log?" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), telemetry.context_captures_written())
+        .await
+        .unwrap();
+    let (status, r3_ctx) = get_json(
+        &app,
+        &format!(
+            "/api/telemetry/context-captures/{}",
+            r3["id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r3_ctx["record"]["spill_count"], 1);
+    let r3_rewrites = r3_ctx["payload"]["rewrites"].as_array().unwrap();
+    assert!(r3_rewrites.iter().any(|rw| {
+        rw["kind"] == "tool_result_spilled"
+            && rw["call_id"] == "call_archival_spill_1"
+            && rw["tool_name"] == "exec_command"
+            && rw["rewritten"]
+                .as_str()
+                .is_some_and(|s| s.contains("full content saved at"))
+    }));
 
     let _ = std::fs::remove_dir_all(&root);
 }

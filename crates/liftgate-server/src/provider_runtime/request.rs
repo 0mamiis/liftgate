@@ -122,31 +122,57 @@ pub(crate) fn retain_outbound_media<'a>(
     out
 }
 
+pub(crate) fn find_tool_name_for_call_id<'a>(
+    messages: &'a [CanonicalMessage],
+    call_id: &str,
+) -> Option<&'a str> {
+    let target_suffix = liftgate_tool_virtualizer::strip_call_prefix(call_id);
+    messages.iter().rev().find_map(|msg| {
+        msg.parts.iter().find_map(|part| match part {
+            CanonicalPart::ToolCall {
+                call_id: id, name, ..
+            } if id == call_id
+                || (!target_suffix.is_empty()
+                    && liftgate_tool_virtualizer::strip_call_prefix(id) == target_suffix) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Keep oversized tool output available to the local reader for this request only. The
 /// content-addressed reference and excerpt are identical when a harness replays its history.
 pub(super) fn compact_native_tool_results(
     messages: &mut [CanonicalMessage],
     limit: std::num::NonZeroUsize,
+    mut observe: impl FnMut(&str, &str, &str),
 ) -> HashMap<String, String> {
     use liftgate_types::session_key::{
         format_content_addressed_spill_filename, truncate_head_tail_lines,
     };
 
     let mut outputs = HashMap::new();
-    for part in messages.iter_mut().flat_map(|msg| &mut msg.parts) {
-        if let CanonicalPart::ToolResult { output, .. } = part
-            && output.len() > limit.get()
-        {
-            let path = format_content_addressed_spill_filename("tool output", output);
-            let notice =
-                format!("\nUse read_context_spill with path `{path}` for the complete output.");
-            let mut excerpt = truncate_head_tail_lines(
-                output,
-                limit.get().saturating_sub(notice.len()),
-                "tool output",
-            );
-            excerpt.push_str(&notice);
-            outputs.insert(path, std::mem::replace(output, excerpt));
+    for msg in messages {
+        for part in &mut msg.parts {
+            if let CanonicalPart::ToolResult {
+                call_id, output, ..
+            } = part
+                && output.len() > limit.get()
+            {
+                let path = format_content_addressed_spill_filename("tool output", output);
+                let notice =
+                    format!("\nUse read_context_spill with path `{path}` for the complete output.");
+                let mut excerpt = truncate_head_tail_lines(
+                    output,
+                    limit.get().saturating_sub(notice.len()),
+                    "tool output",
+                );
+                excerpt.push_str(&notice);
+                observe(call_id, output, &excerpt);
+                outputs.insert(path, std::mem::replace(output, excerpt));
+            }
         }
     }
     outputs

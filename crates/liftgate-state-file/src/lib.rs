@@ -1,5 +1,5 @@
-//! Owner-only (`0600`) JSON state files: a unique sibling temp file, `sync_all`, then `rename`,
-//! so a crash never leaves a half-written file. Reads come in two kinds: lenient for caches,
+//! Owner-only (`0600`) state files: a unique sibling temp file, `sync_all`, then `rename`, so a
+//! crash never leaves a half-written file. JSON gets typed helpers; other formats write bytes. Reads come in two kinds: lenient for caches,
 //! strict for files a person may have edited, which are reported, never replaced, when corrupt.
 
 #![forbid(unsafe_code)]
@@ -88,7 +88,7 @@ pub fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), St
             source,
         })?;
     bytes.push(b'\n');
-    write_bytes_private(path, &bytes)
+    write_private(path, &bytes)
 }
 
 /// Removes `path`; a missing file is fine.
@@ -103,7 +103,26 @@ pub fn remove_if_exists(path: &Path) -> Result<(), StateFileError> {
     }
 }
 
-fn write_bytes_private(target: &Path, bytes: &[u8]) -> Result<(), StateFileError> {
+/// Creates `dir` and its missing parents; on Unix those it creates are readable by their owner
+/// only.
+pub fn create_private_dir_all(dir: &Path) -> Result<(), StateFileError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|source| StateFileError::CreateDir {
+            path: dir.to_path_buf(),
+            source,
+        })
+}
+
+/// `bytes`, atomically replacing `target`, readable by its owner only.
+pub fn write_private(target: &Path, bytes: &[u8]) -> Result<(), StateFileError> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

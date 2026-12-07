@@ -7,6 +7,7 @@ const zh = {
     callsOf: (a: string, b: string) => `${a} / ${b} 次调用`,
     inline: "输出未超内联上限",
     spills: (n: string) => `${n} 次 Spill`,
+    openSpillsHint: "查看所有已 Spill 工具调用的前后差异对照",
     zeroRtt: "0-RTT 本地闭环",
     zeroRttParts: (search: number, spill: number, preflight: number) =>
       `检索 ${search} · 分片读 ${spill} · 预检 ${preflight}`,
@@ -142,6 +143,8 @@ const zh = {
     openContextHint: "在「上下文」页打开该轮已保存的完整上下文",
     openTools: (n: number) => `工具调用（${n}）`,
     openToolsHint: "在「工具调用」页查看该轮的所有工具输入输出",
+    openSpills: (n: number) => `Spill 差异（${n}）`,
+    openSpillsHint: "直接对比该轮工具输出在 Spill 截断前后的差异",
     openLowCache: "低命中诊断",
     openLowCacheHint: "在「缓存」页打开该轮的低命中报告",
     rowTools: "查看该轮工具调用",
@@ -162,6 +165,7 @@ const en: OverviewMessages = {
     callsOf: (a, b) => `${a} of ${b} calls`,
     inline: "Outputs within the inline limit",
     spills: (n) => `${n} spilled`,
+    openSpillsHint: "Inspect before/after diffs of all spilled tool calls",
     zeroRtt: "0-RTT local replies",
     zeroRttParts: (search, spill, preflight) =>
       `Search ${search} · spill reads ${spill} · preflight ${preflight}`,
@@ -298,6 +302,8 @@ const en: OverviewMessages = {
     openContextHint: "Open this turn's captured full context on the Context page",
     openTools: (n) => `Tool calls (${n})`,
     openToolsHint: "Inspect every tool call from this turn on the Tool calls page",
+    openSpills: (n) => `Spill diffs (${n})`,
+    openSpillsHint: "Compare what was spilled vs forwarded to the model in this turn",
     openLowCache: "Low-cache report",
     openLowCacheHint: "Open this turn's low-cache report on the Cache page",
     rowTools: "Inspect this turn's tool calls",

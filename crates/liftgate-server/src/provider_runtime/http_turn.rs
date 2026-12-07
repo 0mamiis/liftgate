@@ -245,7 +245,12 @@ pub(super) async fn execute_stateless_http_turn(
         resolved.optimization.strip_billing_noise,
     );
     let tool_outputs = spill_limit
-        .map(|limit| compact_native_tool_results(&mut working_messages, limit))
+        .map(|limit| {
+            compact_native_tool_results(&mut working_messages, limit, |id, original, forwarded| {
+                let name = find_tool_name_for_call_id(&rendered_cow, id).unwrap_or("tool");
+                task_guard.record_observed_tool_result_spill(id, name, original, forwarded);
+            })
+        })
         .unwrap_or_default();
     let harness_sys_block_count = sys_blocks.len();
 

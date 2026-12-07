@@ -244,6 +244,10 @@ pub fn merge_isolated_codex_app_config_toml(
     out.push_str(&format!("model = {primary_model:?}\n"));
     out.push_str("model_provider = \"agy\"\n");
     out.push_str(&format!("model_catalog_json = {catalog_slash:?}\n"));
+    // Older tasks may have the built-in `openai` identity. Codex restores that ID even
+    // when the default is `agy`; both must use this isolated home's gateway login.
+    let base_v1 = format!("{}/v1", gateway_base_url.trim_end_matches('/'));
+    out.push_str(&format!("openai_base_url = {base_v1:?}\n"));
     out.push_str("cli_auth_credentials_store = \"file\"\n");
     out.push_str("forced_login_method = \"api\"\n");
     out.push_str("check_for_update_on_startup = false\n");
@@ -273,7 +277,6 @@ pub fn merge_isolated_codex_app_config_toml(
         out.push('\n');
     }
 
-    let base_v1 = format!("{}/v1", gateway_base_url.trim_end_matches('/'));
     out.push_str("\n[model_providers.agy]\n");
     out.push_str("name = \"Liftgate\"\n");
     out.push_str(&format!("base_url = {base_v1:?}\n"));

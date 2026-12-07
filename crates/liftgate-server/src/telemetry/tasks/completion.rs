@@ -329,7 +329,6 @@ impl ActiveTaskGuard {
     ) -> Option<PendingContextCapture> {
         let capture = self.text_capture.as_ref()?;
         let diag = diagnostics?;
-        let selection = TurnCallSelection::new(&self.task_id, diag.messages);
         let (
             slot,
             ticket,
@@ -341,7 +340,7 @@ impl ActiveTaskGuard {
             // A turn that completes while carrying errored tool calls (results answered with an
             // error, preflight rejections) is kept like a failed turn.
             let tool_errors = if guard.context_store.captures_failures() {
-                guard.tool_calls.error_count_for_task(&selection)
+                guard.tool_calls.error_count_for_task(&self.task_id)
             } else {
                 0
             };
@@ -374,7 +373,7 @@ impl ActiveTaskGuard {
             };
             let tool_calls = if error.is_some() || tool_errors > 0 {
                 guard.tool_calls.details_for_task(
-                    &selection,
+                    &self.task_id,
                     MAX_FAILURE_TOOL_CALLS,
                     MAX_FAILURE_TOOL_CALL_BYTES,
                 )
@@ -397,17 +396,11 @@ impl ActiveTaskGuard {
             reasoning_truncated,
             output_truncated,
             tool_result_rewrites,
-            tool_result_rewrite_bytes: _,
             forwarded_tools,
             injected_system,
             structure_truncated,
-        } = {
-            let mut buf = match capture.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            std::mem::take(&mut *buf)
-        };
+            ..
+        } = std::mem::take(&mut *capture.lock().unwrap_or_else(|p| p.into_inner()));
         let request = build_full_request_payload(
             &self.task_id,
             now_ms,
@@ -433,12 +426,18 @@ impl ActiveTaskGuard {
             payload_bytes: 0,
             prompt_preview,
             rewrite_count: None,
+            spill_count: None,
             error: error.map(|e| truncate_chars(e.trim(), MAX_CAPTURED_ERROR_PREVIEW_CHARS)),
             tool_error_count: (tool_errors > 0).then_some(tool_errors),
             raw_request_bytes: None,
         };
         let (rewrites, rewrites_truncated) = collect_context_rewrites(diag, tool_result_rewrites);
+        let spill_count = rewrites
+            .iter()
+            .filter(|rw| rw.kind == ContextRewriteKind::ToolResultSpilled)
+            .count();
         record.rewrite_count = Some(rewrites.len());
+        record.spill_count = (spill_count > 0).then_some(spill_count);
         let upstream_wire = match self.upstream_wire.lock() {
             Ok(mut g) => g.take(),
             Err(p) => p.into_inner().take(),
@@ -548,6 +547,7 @@ impl ActiveTaskGuard {
             payload_bytes: 0,
             prompt_preview: String::new(),
             rewrite_count: None,
+            spill_count: None,
             error: Some(truncate_chars(
                 error.trim(),
                 MAX_CAPTURED_ERROR_PREVIEW_CHARS,

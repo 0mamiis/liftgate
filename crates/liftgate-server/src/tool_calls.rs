@@ -6,7 +6,7 @@
 //! stored field is clipped to a per-field cap, and the whole buffer is bounded by record count
 //! and total bytes, evicting the oldest records first.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 pub use liftgate_tool_failures::{
@@ -185,6 +185,15 @@ impl ToolOutputImage {
 }
 
 /// How a call ended.
+/// What attaching forwarded output to a call changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardedOutputChange {
+    /// The record changed, so listings see a new revision.
+    pub changed: bool,
+    /// The call was not marked spilled before.
+    pub newly_spilled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolCallOutcome {
     pub status: ToolCallStatus,

@@ -50,7 +50,7 @@ use crate::context_capture::{
 use crate::provider_runtime::ProviderRuntimeRegistry;
 use crate::tool_calls::{
     PendingLedgerFlush, ToolCallLimits, ToolCallOutcome, ToolCallStart, ToolCallStore,
-    ToolCallTaskContext, ToolFailureEntry, ToolFailureLedgerLimits, TurnCallSelection,
+    ToolCallTaskContext, ToolFailureEntry, ToolFailureLedgerLimits,
 };
 use crate::usage_ledger::{PreparedLedger, PriceBook, PriceUpdate, UsageLedger};
 

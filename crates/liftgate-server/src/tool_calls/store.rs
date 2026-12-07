@@ -7,7 +7,6 @@ pub(super) struct ToolCallEntry {
     pub(super) client_arguments: Option<String>,
     pub(super) output_blocks: Vec<ToolOutputBlock>,
     pub(super) forwarded_output: Option<String>,
-    pub(super) forwarded_output_bytes: Option<usize>,
     pub(super) input_truncated: bool,
     pub(super) output_truncated: bool,
     pub(super) forwarded_output_truncated: bool,
@@ -49,6 +48,7 @@ impl ToolCallEntry {
             self.key.as_str(),
             record.call_id.as_str(),
             record.task_id.as_str(),
+            record.result_task_id.as_deref().unwrap_or_default(),
             record.session_id.as_deref().unwrap_or_default(),
             record.model_id.as_str(),
             record.harness_profile.as_str(),
@@ -205,14 +205,14 @@ impl ToolCallStore {
     /// Number of errored or preflight-rejected calls among those emitted by `task_id` plus the
     /// calls answered by `result_call_ids` (no payload copies).
     #[must_use]
-    pub(crate) fn error_count_for_task(&self, selection: &TurnCallSelection<'_>) -> usize {
+    pub(crate) fn error_count_for_task(&self, task_id: &str) -> usize {
         self.entries
             .iter()
             .filter(|e| {
                 matches!(
                     e.record.status,
                     ToolCallStatus::Error | ToolCallStatus::PreflightRejected
-                ) && selection.matches(e)
+                ) && e.belongs_to(task_id)
             })
             .count()
     }
@@ -223,14 +223,14 @@ impl ToolCallStore {
     #[must_use]
     pub(crate) fn details_for_task(
         &self,
-        selection: &TurnCallSelection<'_>,
+        task_id: &str,
         max_entries: usize,
         byte_budget: usize,
     ) -> (Vec<ToolCallDetail>, bool) {
         let mut out = Vec::new();
         let mut used = 0_usize;
         let mut truncated = false;
-        for entry in self.entries.iter().filter(|e| selection.matches(e)) {
+        for entry in self.entries.iter().filter(|e| e.belongs_to(task_id)) {
             let next = used.saturating_add(entry.retained_bytes);
             if out.len() >= max_entries || next > byte_budget {
                 truncated = true;
@@ -249,7 +249,6 @@ impl ToolCallStore {
             client_arguments: entry.client_arguments.clone(),
             output_blocks: entry.output_blocks.clone(),
             forwarded_output: entry.forwarded_output.clone(),
-            forwarded_output_bytes: entry.forwarded_output_bytes,
             input_truncated: entry.input_truncated,
             output_truncated: entry.output_truncated,
             forwarded_output_truncated: entry.forwarded_output_truncated,
@@ -360,6 +359,7 @@ impl ToolCallStore {
                 seq,
                 revision,
                 task_id: capped_label(&ctx.task_id),
+                result_task_id: None,
                 provider_id: if ctx.provider_id.is_empty() {
                     "agy".to_owned()
                 } else {
@@ -386,6 +386,7 @@ impl ToolCallStore {
                 duration_ms: None,
                 input_bytes,
                 output_bytes: 0,
+                forwarded_output_bytes: None,
                 input_tokens_est: estimate_tokens(input_bytes),
                 output_tokens_est: 0,
                 input_preview,
@@ -395,7 +396,6 @@ impl ToolCallStore {
             client_arguments: client_stored,
             output_blocks: Vec::new(),
             forwarded_output: None,
-            forwarded_output_bytes: None,
             input_truncated: wire_cut || client_cut,
             output_truncated: false,
             forwarded_output_truncated: false,
@@ -420,7 +420,13 @@ impl ToolCallStore {
 
     /// Completes the call identified by `call_id` (any `call_` / `toolu_` prefix). Completing an
     /// already finished call replaces its output, so a richer completion can refine a raw one.
-    pub fn complete(&mut self, call_id: &str, outcome: ToolCallOutcome, now_ms: u64) -> bool {
+    pub fn complete(
+        &mut self,
+        call_id: &str,
+        result_task_id: &str,
+        outcome: ToolCallOutcome,
+        now_ms: u64,
+    ) -> bool {
         let key = call_key(call_id).to_owned();
         let max_field = self.limits.max_field_bytes;
         let revision = self.revision.saturating_add(1);
@@ -431,6 +437,7 @@ impl ToolCallStore {
             return false;
         };
         let was_pending = entry.record.status == ToolCallStatus::Pending;
+        entry.record.result_task_id = Some(capped_label(result_task_id));
         let ToolCallOutcome {
             mut status,
             mut error_kind,
@@ -480,7 +487,7 @@ impl ToolCallStore {
         entry.output_truncated = cut;
         if fwd_stored.is_some() {
             entry.forwarded_output = fwd_stored;
-            entry.forwarded_output_bytes = fwd_bytes;
+            entry.record.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
         }
         let flush = if matches!(
@@ -551,44 +558,71 @@ impl ToolCallStore {
             .map(|e| e.record.status == ToolCallStatus::Pending)
     }
 
-    /// Flags a finished call whose output the gateway spilled before replying to the model.
-    pub fn mark_spilled(&mut self, call_id: &str) -> bool {
-        self.record_forwarded_output(call_id, None, true)
-    }
-
-    /// Attaches the gateway-shaped reply text (and spill state) to a call already completed from
-    /// incoming messages.
+    /// Attaches the exact reply text the gateway sent the model (and its spill state) to a call
+    /// that `result_task_id` answered. Returns whether the record changed.
     pub fn record_forwarded_output(
         &mut self,
         call_id: &str,
+        result_task_id: &str,
         forwarded: Option<&str>,
         spilled: bool,
     ) -> bool {
+        self.attach_forwarded(call_id, result_task_id, forwarded, spilled, true)
+            .changed
+    }
+
+    /// Records a spill seen while `result_task_id` built its prompt. A replay of the same call
+    /// (a cold retry of that request) never replaces the text already recorded, and the call is
+    /// counted as spilled only once.
+    pub fn record_observed_spill(
+        &mut self,
+        call_id: &str,
+        result_task_id: &str,
+        forwarded: &str,
+    ) -> ForwardedOutputChange {
+        self.attach_forwarded(call_id, result_task_id, Some(forwarded), true, false)
+    }
+
+    fn attach_forwarded(
+        &mut self,
+        call_id: &str,
+        result_task_id: &str,
+        forwarded: Option<&str>,
+        spilled: bool,
+        replace: bool,
+    ) -> ForwardedOutputChange {
         let key = call_key(call_id).to_owned();
         let max_field = self.limits.max_field_bytes;
         let revision = self.revision.saturating_add(1);
         let Some(entry) = self.entry_mut(&key) else {
-            return false;
+            return ForwardedOutputChange::default();
         };
-        let primary_text = entry
-            .output_blocks
-            .iter()
-            .find_map(|b| match b {
-                ToolOutputBlock::Text { text, .. } => Some(text.as_str()),
-                ToolOutputBlock::Image { .. } => None,
-            })
-            .unwrap_or_default();
-        let (fwd_stored, fwd_bytes, fwd_cut) =
-            Self::clip_forwarded(max_field, primary_text, forwarded, spilled);
-        let spill_added = spilled && !entry.record.output_spilled;
+        if entry.record.result_task_id.as_deref() != Some(result_task_id) {
+            return ForwardedOutputChange::default();
+        }
+        let newly_spilled = spilled && !entry.record.output_spilled;
+        let fwd = if replace || entry.forwarded_output.is_none() {
+            let primary_text = entry
+                .output_blocks
+                .iter()
+                .find_map(|b| match b {
+                    ToolOutputBlock::Text { text, .. } => Some(text.as_str()),
+                    ToolOutputBlock::Image { .. } => None,
+                })
+                .unwrap_or_default();
+            Self::clip_forwarded(max_field, primary_text, forwarded, spilled)
+        } else {
+            (None, None, false)
+        };
+        let (fwd_stored, fwd_bytes, fwd_cut) = fwd;
         let fwd_changed = fwd_stored.is_some() && entry.forwarded_output != fwd_stored;
-        if !spill_added && !fwd_changed {
-            return false;
+        if !newly_spilled && !fwd_changed {
+            return ForwardedOutputChange::default();
         }
         entry.record.output_spilled |= spilled;
-        if fwd_stored.is_some() {
+        if fwd_changed {
             entry.forwarded_output = fwd_stored;
-            entry.forwarded_output_bytes = fwd_bytes;
+            entry.record.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
         }
         entry.record.revision = revision;
@@ -601,7 +635,10 @@ impl ToolCallStore {
             .saturating_sub(before)
             .saturating_add(after);
         self.evict_over_budget();
-        true
+        ForwardedOutputChange {
+            changed: true,
+            newly_spilled,
+        }
     }
 
     /// Records a call that started and finished inside the gateway.
@@ -616,7 +653,7 @@ impl ToolCallStore {
     ) {
         let call_id = start.call_id.clone();
         self.begin(ctx, step_index, start, started_ms);
-        let _ = self.complete(&call_id, outcome, now_ms);
+        let _ = self.complete(&call_id, &ctx.task_id, outcome, now_ms);
     }
 
     /// Marks still-pending calls as abandoned (their result will never arrive).
@@ -657,7 +694,12 @@ impl ToolCallStore {
     }
 
     /// Completes pending calls whose results arrived in `messages`.
-    pub fn complete_from_messages(&mut self, messages: &[CanonicalMessage], now_ms: u64) -> usize {
+    pub fn complete_from_messages(
+        &mut self,
+        result_task_id: &str,
+        messages: &[CanonicalMessage],
+        now_ms: u64,
+    ) -> usize {
         if self.pending == 0 {
             return 0;
         }
@@ -668,7 +710,7 @@ impl ToolCallStore {
             }
             let mut outcome = ToolCallOutcome::from_client(observed.output, observed.is_error);
             outcome.images = observed.images;
-            if self.complete(observed.call_id, outcome, now_ms) {
+            if self.complete(observed.call_id, result_task_id, outcome, now_ms) {
                 completed = completed.saturating_add(1);
             }
         }

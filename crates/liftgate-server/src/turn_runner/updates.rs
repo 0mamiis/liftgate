@@ -96,18 +96,25 @@ pub(super) fn accumulate_usage(acc: &mut AcpUsage, step: AcpUsage) {
 }
 
 pub(super) const WARM_ACP_FIRST_ACTIVITY_BASE_SECS: u64 = 60;
-pub(super) const WARM_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 90;
+pub(super) const HIGH_REASONING_FIRST_ACTIVITY_BONUS_SECS: u64 = 30;
+pub(super) const WARM_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 180;
 pub(super) const COLD_ACP_FIRST_ACTIVITY_BASE_SECS: u64 = 90;
-pub(super) const COLD_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 150;
-const FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC: usize = 16 * 1024;
+pub(super) const COLD_ACP_FIRST_ACTIVITY_MAX_SECS: u64 = 240;
+const FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC: usize = 8 * 1024;
+const RESIDENT_CONTEXT_BYTES_PER_TOKEN: usize = 4;
+/// Context threshold (~16k tokens) where extended-thinking prefill and internal `agy acp` retry
+/// backoff routinely exceed the 60s tiny-prompt baseline.
+const HIGH_REASONING_MIN_CONTEXT_BYTES: usize = 64 * 1024;
 
 const _: () = assert!(
-    WARM_ACP_FIRST_ACTIVITY_MAX_SECS >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS,
-    "warm first-activity ceiling must be at least the warm base timeout"
+    WARM_ACP_FIRST_ACTIVITY_MAX_SECS
+        >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS + HIGH_REASONING_FIRST_ACTIVITY_BONUS_SECS,
+    "warm first-activity ceiling must leave room for the high-reasoning bonus"
 );
 const _: () = assert!(
     COLD_ACP_FIRST_ACTIVITY_BASE_SECS >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS
-        && COLD_ACP_FIRST_ACTIVITY_MAX_SECS >= COLD_ACP_FIRST_ACTIVITY_BASE_SECS,
+        && COLD_ACP_FIRST_ACTIVITY_MAX_SECS >= COLD_ACP_FIRST_ACTIVITY_BASE_SECS
+        && COLD_ACP_FIRST_ACTIVITY_MAX_SECS >= WARM_ACP_FIRST_ACTIVITY_MAX_SECS,
     "cold full-replay first-activity budget must be at least the warm budget"
 );
 
@@ -121,6 +128,23 @@ pub(super) fn estimate_acp_blocks_bytes(blocks: &[AcpPromptBlock]) -> usize {
         .sum()
 }
 
+/// Returns `true` when the request or resolved model selects an extended thinking / high-reasoning
+/// tier whose pre-first-chunk latency (especially across an internal `agy acp` retry) runs
+/// substantially longer than standard turns.
+pub(super) fn is_high_reasoning_step(
+    active_model: &ModelId,
+    reasoning_effort: Option<liftgate_types::canonical::ReasoningEffort>,
+) -> bool {
+    use liftgate_types::canonical::ReasoningEffort;
+
+    let (_, resolved_effort) =
+        liftgate_types::model::strip_model_effort_and_window_tags(active_model.as_str());
+    matches!(
+        reasoning_effort.or(resolved_effort),
+        Some(ReasoningEffort::High | ReasoningEffort::XHigh)
+    )
+}
+
 /// Maximum silent wait before an ACP step emits any meaningful generation, tool, or error frame.
 ///
 /// `agy acp 1.5.20+` blocks silently inside internal HTTP retries or wedged proxy streams without
@@ -128,18 +152,40 @@ pub(super) fn estimate_acp_blocks_bytes(blocks: &[AcpPromptBlock]) -> usize {
 /// Codex App's stream timer perpetually satisfied. Bounding pre-first-activity silence lets warm
 /// sessions retire a wedged worker and replay onto a fresh one (and cold sessions fail fast
 /// instead of stalling until the 30-minute whole-turn ceiling).
+///
+/// Warm turns and resumed MCP tool continuations send only a single-turn delta in
+/// `outbound_prompt_bytes`, so `resident_context_tokens` supplies the accumulated prompt already
+/// held inside the ACP session worker (ignored for a fresh worker, whose prompt is the whole
+/// conversation) and `high_reasoning` accounts for extended-thinking models.
 pub(super) fn acp_first_activity_budget(
     reused_existing_worker: bool,
     outbound_prompt_bytes: usize,
+    resident_context_tokens: u64,
+    high_reasoning: bool,
 ) -> Duration {
-    let extra_secs = u64::try_from(outbound_prompt_bytes / FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC)
-        .unwrap_or(u64::MAX);
+    let resident_bytes = if reused_existing_worker {
+        usize::try_from(resident_context_tokens)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(RESIDENT_CONTEXT_BYTES_PER_TOKEN)
+    } else {
+        0
+    };
+    let effective_bytes = outbound_prompt_bytes.saturating_add(resident_bytes);
+    let extra_secs =
+        u64::try_from(effective_bytes / FIRST_ACTIVITY_BYTES_PER_EXTRA_SEC).unwrap_or(u64::MAX);
+    let reasoning_bonus = if high_reasoning && effective_bytes >= HIGH_REASONING_MIN_CONTEXT_BYTES {
+        HIGH_REASONING_FIRST_ACTIVITY_BONUS_SECS
+    } else {
+        0
+    };
     let secs = if reused_existing_worker {
         WARM_ACP_FIRST_ACTIVITY_BASE_SECS
+            .saturating_add(reasoning_bonus)
             .saturating_add(extra_secs)
             .min(WARM_ACP_FIRST_ACTIVITY_MAX_SECS)
     } else {
         COLD_ACP_FIRST_ACTIVITY_BASE_SECS
+            .saturating_add(reasoning_bonus)
             .saturating_add(extra_secs)
             .min(COLD_ACP_FIRST_ACTIVITY_MAX_SECS)
     };

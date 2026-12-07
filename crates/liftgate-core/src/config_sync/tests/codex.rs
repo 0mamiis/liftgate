@@ -195,7 +195,8 @@ command = \"npx\"
     assert!(!rendered.contains("keyring"));
     assert!(!rendered.contains("forced_chatgpt_workspace_id"));
     assert!(!rendered.contains("check_for_update_on_startup = true"));
-    assert!(!rendered.contains("openai_base_url"));
+    assert!(rendered.contains("openai_base_url = \"http://127.0.0.1:8787/v1\""));
+    assert!(!rendered.contains("https://example.invalid/v1"));
     assert!(!rendered.contains("profile ="));
     assert!(!rendered.contains("[marketplaces.openai-bundled]"));
     assert!(!rendered.contains("[model_providers.agy.auth]"));
