@@ -577,3 +577,32 @@ fn observe_usage_update_ignores_out_of_window_spike() {
     state.observe_usage_update(180_000, 1_048_576);
     assert!(state.tainted_session);
 }
+
+#[test]
+fn first_activity_budget_scales_with_resident_context_up_to_its_ceilings() {
+    let secs = |reused, outbound, resident, high| {
+        acp_first_activity_budget(reused, outbound, resident, high).as_secs()
+    };
+    assert_eq!(secs(true, 0, 0, false), WARM_ACP_FIRST_ACTIVITY_BASE_SECS);
+    assert_eq!(secs(false, 0, 0, false), COLD_ACP_FIRST_ACTIVITY_BASE_SECS);
+    // 42k resident tokens on a high-reasoning model: 60 s + 30 s bonus + 20 s for the context.
+    assert_eq!(secs(true, 0, 42_000, true), 110);
+    // The bonus needs a context large enough to slow the first token.
+    assert_eq!(
+        secs(true, 0, 1_000, true),
+        WARM_ACP_FIRST_ACTIVITY_BASE_SECS
+    );
+    // A fresh worker's prompt already is the whole conversation.
+    assert_eq!(
+        secs(false, 0, 1_000_000, false),
+        COLD_ACP_FIRST_ACTIVITY_BASE_SECS
+    );
+    assert_eq!(
+        secs(true, usize::MAX, u64::MAX, true),
+        WARM_ACP_FIRST_ACTIVITY_MAX_SECS
+    );
+    assert_eq!(
+        secs(false, usize::MAX, 0, true),
+        COLD_ACP_FIRST_ACTIVITY_MAX_SECS
+    );
+}

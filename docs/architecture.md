@@ -203,7 +203,7 @@ working directory.
 | `crates/liftgate-routing` | the routing coordinator: graph choice, sessions, traces, cooldowns, and changesets that only a commit applies (conflict check, rebase, revisions); no async runtime or HTTP |
 | `crates/liftgate-routing-store` | `routing/` on disk: graphs, bindings, revisions, commit history and config drafts, written atomically |
 | `crates/liftgate-session-registry` | routing sessions (`ses_` ids, aliases, launch scope, per-graph routes) and `session-affinity.json` |
-| `crates/liftgate-state-file` | lenient and strict JSON state reads and owner-only atomic writes |
+| `crates/liftgate-state-file` | lenient and strict JSON state reads, owner-only atomic writes and owner-only directories |
 | `crates/liftgate-api-catalog` | every HTTP operation declared once; the agent guide, OpenAPI document, `llms.txt` and MCP tools are generated from it |
 | `crates/liftgate-mcp-gateway` | MCP JSON-RPC for `POST /mcp` and `lg mcp`: tools are the operations of the catalog, run through the gateway's own router |
 | `crates/liftgate-provider-stateful` | cross-platform process-tree supervision (`job.rs`), `StdioRpcPeer`, the stateful session pool and the `codex app-server` / `grok` ACP dialects |
@@ -213,6 +213,7 @@ working directory.
 | `crates/liftgate-provider-quota` | plan quota of stateful providers through their official CLIs (`agy usage --json`, `codex app-server` `account/rateLimits/read`, `grok usage --json`) and their sign-in checks (`codex login status`, `grok whoami`): zero-sized `QuotaSource` drivers dispatched by a one-byte enum, bounded supervised probes, pure parsers and a single-flight TTL cache |
 | `crates/liftgate-provider-http` | dual-mode HTTP/SSE transport and streaming codecs for OpenAI Responses, Anthropic Messages and Gemini |
 | `crates/liftgate-harness` | synchronous per-harness client adapters (`claude`, `codex`, `opencode`, `omp`, `pi`, `dsh`), structure-preserving YAML/TOML/JSON editors, displaced-config ledger, invocation classifiers, and executable & Windows shim discovery: no async runtime, HTTP or server dependencies |
+| `crates/liftgate-codex-home` | the private `CODEX_HOME` of `lg cx`, one per native home and endpoint: the native `config.toml` and `-p` profile without endpoint or login keys, the gateway's API-key `auth.json`, recorded project trust, and links (Windows: directory junctions) to the native history, skills and instructions; also which `-c` keys belong to the gateway |
 | `crates/liftgate-auto-update` | zero-session-gated update sweeps, `auto-update-state.json` ledger and supervised harness updaters |
 | `crates/liftgate-auto-update-tui` | the Ratatui Auto-Update Manager screen |
 | `crates/liftgate-server` | HTTP/SSE routes, provider-aware turn runners (`provider_runtime.rs`), ACP transport, `SessionPool`, `web_fetch`, telemetry (tool I/O ring buffer, session tool catalog, full-context capture, per-provider usage) |
@@ -235,6 +236,7 @@ Dependencies point one way:
 liftgate                   -> liftgate-tui -> liftgate-core, liftgate-auto-update-tui
 liftgate-auto-update-tui   -> liftgate-auto-update
 liftgate-core              -> liftgate-cli-args, liftgate-server, liftgate-harness, liftgate-auto-update
+liftgate-core, liftgate-harness -> liftgate-codex-home -> liftgate-state-file
 liftgate-tui               -> liftgate-cli-args
 liftgate-cli-args          -> liftgate-session-aliases, liftgate-config-defaults
 liftgate-types             -> liftgate-config-defaults

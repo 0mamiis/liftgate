@@ -534,7 +534,7 @@ impl GatewayClient {
 }
 
 /// `/p/<spec>`, or nothing.
-pub(crate) fn route_prefix(route_spec: Option<&str>) -> String {
+fn route_prefix(route_spec: Option<&str>) -> String {
     route_spec
         .map(str::trim)
         .filter(|s| !s.is_empty())

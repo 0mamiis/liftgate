@@ -282,6 +282,8 @@ mod tests;
 
 mod cold_session;
 use cold_session::ColdSessionPlan;
+mod observed_spill;
+use observed_spill::ObservedSpillSink;
 mod checkout;
 pub use checkout::*;
 

@@ -21,11 +21,11 @@ liftgate-cli-args.workspace = true
 liftgate-launcher-history.workspace = true
 liftgate-desktop-catalog.workspace = true
 liftgate-auto-update = { workspace = true }
+liftgate-codex-home = { workspace = true }
 liftgate-harness = { workspace = true }
 liftgate-server = { workspace = true }
 liftgate-types = { workspace = true }
 dunce = { workspace = true }
-toml.workspace = true
 flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

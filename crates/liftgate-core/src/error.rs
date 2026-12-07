@@ -727,6 +727,9 @@ pub enum CliError {
     #[error(transparent)]
     HarnessConfig(HarnessError),
 
+    #[error(transparent)]
+    CodexHome(#[from] liftgate_codex_home::CodexHomeError),
+
     /// The error of a command whose engine lives in a crate of its own, with the hint it gives.
     #[error(transparent)]
     Command(#[from] CommandError),

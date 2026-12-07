@@ -858,6 +858,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "junction"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
+dependencies = [
+ "scopeguard",
+ "windows-sys",
+]
+
+[[package]]
 name = "kasuari"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -984,6 +994,20 @@ name = "liftgate-codemode-js"
 version = "0.3.21"
 
 [[package]]
+name = "liftgate-codex-home"
+version = "0.3.21"
+dependencies = [
+ "dunce",
+ "junction",
+ "liftgate-state-file",
+ "serde",
+ "sha2",
+ "thiserror",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "liftgate-config-defaults"
 version = "0.3.21"
 
@@ -1008,6 +1032,7 @@ dependencies = [
  "libc",
  "liftgate-auto-update",
  "liftgate-cli-args",
+ "liftgate-codex-home",
  "liftgate-desktop-catalog",
  "liftgate-display-format",
  "liftgate-executable-path",
@@ -1025,7 +1050,6 @@ dependencies = [
  "tar",
  "thiserror",
  "tokio",
- "toml",
  "tracing",
  "uuid",
  "windows-sys",
@@ -1068,6 +1092,7 @@ dependencies = [
 name = "liftgate-harness"
 version = "0.3.21"
 dependencies = [
+ "liftgate-codex-home",
  "liftgate-executable-path",
  "liftgate-proxy-env",
  "liftgate-session-aliases",

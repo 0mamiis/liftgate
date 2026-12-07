@@ -4,16 +4,9 @@ use super::*;
 // Codex App Zero-Pollution Seeding
 // ---------------------------------------------------------------------------
 
-pub(crate) fn redirected_codex_home(dir: &Path, home: &Path) -> bool {
-    [dir, home]
-        .into_iter()
-        .any(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()))
-}
-
+/// The user's own Codex home, also from inside a Codex session `lg cx` started.
 pub(crate) fn native_codex_home() -> Result<PathBuf, CliError> {
-    std::env::var_os("CODEX_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
+    liftgate_codex_home::native_home_override()
         .map_or_else(|| user_home_dir().map(|home| home.join(".codex")), Ok)
 }
 
@@ -70,7 +63,7 @@ pub fn seed_codex_home(
     // Copying `~/.codex/auth.json` would leak the user's ChatGPT OAuth session into `app-server`,
     // causing Codex App to sign into their ChatGPT account and spawn remote cloud executors
     // instead of routing through Liftgate.
-    write_codex_gateway_auth(&codex_home, auth_token)?;
+    liftgate_codex_home::write_gateway_auth(&codex_home, auth_token)?;
 
     if let Some(src_dir) = source_codex_dir {
         for doc_name in ["AGENTS.md", "instructions.md"] {
@@ -85,23 +78,6 @@ pub fn seed_codex_home(
     }
 
     Ok(())
-}
-
-pub(crate) fn write_codex_gateway_auth(
-    codex_home: &Path,
-    auth_token: &str,
-) -> Result<(), CliError> {
-    let auth_target = codex_home.join("auth.json");
-    let mut synthetic_auth = serde_json::to_vec_pretty(&json!({
-        "auth_mode": "apikey",
-        "OPENAI_API_KEY": auth_token,
-    }))
-    .map_err(|source| CliError::StateJson {
-        path: auth_target.clone(),
-        source,
-    })?;
-    synthetic_auth.push(b'\n');
-    write_file_atomic(&auth_target, &synthetic_auth, true)
 }
 
 // Retain the public entry point used by callers that prepare disposable homes.

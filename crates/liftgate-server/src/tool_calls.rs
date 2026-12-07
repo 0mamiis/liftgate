@@ -185,6 +185,15 @@ impl ToolOutputImage {
 }
 
 /// How a call ended.
+/// What attaching forwarded output to a call changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardedOutputChange {
+    /// The record changed, so listings see a new revision.
+    pub changed: bool,
+    /// The call was not marked spilled before.
+    pub newly_spilled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolCallOutcome {
     pub status: ToolCallStatus,

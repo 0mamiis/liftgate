@@ -5,6 +5,8 @@ struct CompactedHistoryEntry {
     pub(super) keep: bool,
     limits: PartRenderLimits,
     pub(super) text: String,
+    /// The spill excerpts staged while this entry was rendered with the real sink.
+    observations: std::ops::Range<usize>,
 }
 
 fn render_uncompacted_archival_slice(
@@ -209,6 +211,7 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
             keep: true,
             limits,
             text: entry_text,
+            observations: 0..0,
         });
     }
 
@@ -246,8 +249,10 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
         }
         if let Some(msg) = history_slice.get(idx) {
             let old_len = entry.text.len();
+            let staged = spill.observation_checkpoint();
             entry.text =
                 render_single_archival_entry(msg, tool_nonce, entry.limits, strip_billing, spill);
+            entry.observations = staged..spill.observation_checkpoint();
             current_bytes = current_bytes
                 .saturating_sub(old_len)
                 .saturating_add(entry.text.len());
@@ -256,6 +261,7 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
 
     // Extreme fallback: if dozens of large user pastes still exceed `target_bytes`, shrink older
     // `priority == 3` entries between `0` and `last_user_idx` before ever dropping any.
+    let mut clipped = Vec::new();
     if current_bytes > target_bytes {
         for (idx, entry) in entries.iter_mut().enumerate() {
             if current_bytes <= target_bytes {
@@ -265,8 +271,8 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
                 continue;
             }
             if entry.text.len() > 2_400 {
-                // Whole-turn clipping no longer preserves every per-result excerpt.
-                spill.discard_observations_since(checkpoint);
+                // Clipping the whole turn no longer keeps its own per-result excerpts.
+                clipped.push(entry.observations.clone());
                 let old_len = entry.text.len();
                 let pre_spilled = history_slice.get(idx).and_then(|msg| {
                     let full_turn = render_uncompacted_archival_slice(
@@ -291,6 +297,11 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
                     .saturating_add(entry.text.len());
             }
         }
+    }
+
+    // Latest first, so earlier ranges still name the same staged excerpts.
+    for staged in clipped.into_iter().rev() {
+        spill.discard_observations(staged);
     }
 
     let mut assembled = String::with_capacity(current_bytes.min(budget) + 128);
@@ -642,5 +653,76 @@ pub(super) fn render_parts_into<S: TruncationSpillSink>(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spills everything and stages the call id of every excerpt it is told about.
+    #[derive(Default)]
+    struct Staging(Vec<String>);
+
+    impl TruncationSpillSink for Staging {
+        fn spill_truncated_content(&mut self, kind_label: &str, _: &str) -> Option<String> {
+            Some(format!("/spill/{kind_label}"))
+        }
+
+        fn record_spilled_tool_result(&mut self, call_id: &str, _: &str) {
+            self.0.push(call_id.to_owned());
+        }
+
+        fn observation_checkpoint(&self) -> usize {
+            self.0.len()
+        }
+
+        fn discard_observations(&mut self, staged: std::ops::Range<usize>) {
+            let end = staged.end.min(self.0.len());
+            self.0.drain(staged.start.min(end)..end);
+        }
+    }
+
+    fn history() -> Vec<CanonicalMessage> {
+        let user = |text: String| CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: vec![CanonicalPart::Text(text)],
+        };
+        vec![
+            user("Start.".to_owned()),
+            user("pasted line\n".repeat(1_200)),
+            CanonicalMessage {
+                role: CanonicalRole::Assistant,
+                parts: vec![CanonicalPart::ToolCall {
+                    call_id: "call_a".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                    is_custom: false,
+                }],
+            },
+            CanonicalMessage {
+                role: CanonicalRole::User,
+                parts: vec![CanonicalPart::ToolResult {
+                    call_id: "call_a".to_owned(),
+                    output: "result line\n".repeat(450),
+                    is_error: false,
+                }],
+            },
+            user("What failed?".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn clipping_one_entry_keeps_the_spill_excerpts_of_the_others() {
+        let mut sink = Staging::default();
+        build_compacted_history_body(&history(), "n", 10_000, false, &mut sink);
+        assert_eq!(sink.0, ["call_a"], "only the pasted turn was clipped");
+
+        let mut sink = Staging::default();
+        build_compacted_history_body(&history(), "n", 4_000, false, &mut sink);
+        assert!(
+            sink.0.is_empty(),
+            "the tool result's own turn was clipped too"
+        );
     }
 }

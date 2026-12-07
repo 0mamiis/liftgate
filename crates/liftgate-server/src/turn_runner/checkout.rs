@@ -1,4 +1,3 @@
-use super::cold_session::ObservedSpillSink;
 use super::*;
 
 /// Like [`execute_normalized_turn`], attributing telemetry to `provider_id` and `optimization`.

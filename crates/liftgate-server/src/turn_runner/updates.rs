@@ -109,7 +109,7 @@ const HIGH_REASONING_MIN_CONTEXT_BYTES: usize = 64 * 1024;
 const _: () = assert!(
     WARM_ACP_FIRST_ACTIVITY_MAX_SECS
         >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS + HIGH_REASONING_FIRST_ACTIVITY_BONUS_SECS,
-    "warm first-activity ceiling must be at least the warm base timeout"
+    "warm first-activity ceiling must leave room for the high-reasoning bonus"
 );
 const _: () = assert!(
     COLD_ACP_FIRST_ACTIVITY_BASE_SECS >= WARM_ACP_FIRST_ACTIVITY_BASE_SECS
@@ -155,7 +155,8 @@ pub(super) fn is_high_reasoning_step(
 ///
 /// Warm turns and resumed MCP tool continuations send only a single-turn delta in
 /// `outbound_prompt_bytes`, so `resident_context_tokens` supplies the accumulated prompt already
-/// held inside the ACP session worker and `high_reasoning` accounts for extended-thinking models.
+/// held inside the ACP session worker (ignored for a fresh worker, whose prompt is the whole
+/// conversation) and `high_reasoning` accounts for extended-thinking models.
 pub(super) fn acp_first_activity_budget(
     reused_existing_worker: bool,
     outbound_prompt_bytes: usize,

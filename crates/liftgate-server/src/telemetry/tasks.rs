@@ -276,14 +276,16 @@ impl ActiveTaskGuard {
             true,
         );
         let mut guard = self.hub.lock_inner();
-        if guard
+        let change = guard
             .tool_calls
-            .record_forwarded_output(call_id, &self.task_id, Some(forwarded), true)
+            .record_observed_spill(call_id, &self.task_id, forwarded);
+        if change.newly_spilled
+            && let Some(task) = guard.owned_task_mut(&self.task_id, self.owner)
         {
-            if let Some(task) = guard.owned_task_mut(&self.task_id, self.owner) {
-                task.spilled_tool_results = task.spilled_tool_results.saturating_add(1);
-            }
-            drop(guard);
+            task.spilled_tool_results = task.spilled_tool_results.saturating_add(1);
+        }
+        drop(guard);
+        if change.changed {
             self.hub.notify_change();
         }
     }

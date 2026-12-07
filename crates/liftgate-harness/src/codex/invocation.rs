@@ -164,27 +164,34 @@ pub fn has_explicit_codex_config_key(args: &[String], key: &str) -> bool {
     config_keys(args).any(|lhs| lhs == key)
 }
 
-/// Do not allow caller flags to redirect model traffic or substitute an account
-/// while the launch is carrying a Liftgate key. Native management commands are separate.
+/// Whether caller flags would send model traffic elsewhere or sign Codex in another way while the
+/// launch carries the gateway key ([`liftgate_codex_home::is_gateway_owned_key`]). Native
+/// management commands never reach this check.
 #[must_use]
 pub fn conflicts_with_codex_gateway(args: &[String]) -> bool {
     slice_before_double_dash(args).iter().any(|arg| {
         matches!(arg.as_str(), "--oss" | "--remote" | "--local-provider")
             || arg.starts_with("--remote=")
             || arg.starts_with("--local-provider=")
-    }) || config_keys(args).any(|key| match split_toml_key_segments(key).as_slice() {
-        ["model_providers", "agy", "stream_idle_timeout_ms"] => false,
-        [
-            "model_provider"
-            | "model_providers"
-            | "openai_base_url"
-            | "chatgpt_base_url"
-            | "forced_login_method"
-            | "cli_auth_credentials_store",
-            ..,
-        ] => true,
-        _ => false,
-    })
+    }) || config_keys(args)
+        .any(|key| liftgate_codex_home::is_gateway_owned_key(&split_toml_key_segments(key)))
+}
+
+/// The profile named by the last `-p` / `--profile` before `--`.
+#[must_use]
+pub fn explicit_codex_profile(args: &[String]) -> Option<&str> {
+    let args = slice_before_double_dash(args);
+    args.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, arg)| match arg.as_str() {
+            "-p" | "--profile" => args.get(idx.saturating_add(1)).map(String::as_str),
+            _ => arg.strip_prefix("--profile=").or_else(|| {
+                arg.strip_prefix("-p")
+                    .map(|value| value.trim_start_matches('='))
+                    .filter(|value| !value.is_empty())
+            }),
+        })
 }
 
 #[must_use]

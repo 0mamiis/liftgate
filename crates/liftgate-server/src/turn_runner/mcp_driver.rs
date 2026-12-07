@@ -136,17 +136,14 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
 
         'step_loop: loop {
             let step_started_ms = unix_timestamp_ms();
-            let step_outbound_bytes = estimate_acp_blocks_bytes(&step.outbound_blocks);
-            let high_reasoning = is_high_reasoning_step(&active_model, step.req.reasoning_effort);
-            // A locally answered MCP call is activity in this HTTP step, not a fresh attempt.
-            let resident_context_tokens = peak_context_used
-                .max(usage.latest_context_used)
-                .max(step.route_meta.previous_session_context_tokens);
+            // A resumed step sends only its delta; the worker already holds the conversation.
             let first_activity_budget = acp_first_activity_budget(
                 reused_existing_worker,
-                step_outbound_bytes,
-                resident_context_tokens,
-                high_reasoning,
+                estimate_acp_blocks_bytes(&step.outbound_blocks),
+                peak_context_used
+                    .max(usage.latest_context_used)
+                    .max(step.route_meta.previous_session_context_tokens),
+                is_high_reasoning_step(&active_model, step.req.reasoning_effort),
             );
             let candidate_first_deadline = Instant::now() + first_activity_budget;
             let mut first_activity_deadline =

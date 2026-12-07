@@ -436,3 +436,48 @@ fn record_forwarded_output_retains_post_spill_text_and_tracks_bytes() {
     assert_eq!(detail.record.result_task_id.as_deref(), Some("reply"));
     assert_eq!(store.summary().revision, rev);
 }
+
+#[test]
+fn an_observed_spill_counts_once_and_never_replaces_the_exact_reply() {
+    let mut store = ToolCallStore::new(ToolCallLimits::default());
+    for id in ["call_mcp", "call_plan"] {
+        store.begin(&ctx(), 0, start(id, "{}"), 10);
+    }
+    let messages = vec![CanonicalMessage {
+        role: CanonicalRole::User,
+        parts: ["call_mcp", "call_plan"]
+            .map(|call_id| CanonicalPart::ToolResult {
+                call_id: call_id.to_owned(),
+                output: "line\n".repeat(4_000),
+                is_error: false,
+            })
+            .to_vec(),
+    }];
+    assert_eq!(store.complete_from_messages("reply", &messages, 20), 2);
+
+    // The MCP reply is the exact text; a cold retry of the same request spills it again.
+    assert!(store.record_forwarded_output("call_mcp", "reply", Some("exact reply"), true));
+    let replayed = store.record_observed_spill("call_mcp", "reply", "archival excerpt");
+    assert_eq!(replayed, ForwardedOutputChange::default());
+    let detail = store.detail("call_mcp").expect("detail");
+    assert_eq!(detail.forwarded_output.as_deref(), Some("exact reply"));
+
+    let first = store.record_observed_spill("call_plan", "reply", "first excerpt");
+    assert_eq!(
+        first,
+        ForwardedOutputChange {
+            changed: true,
+            newly_spilled: true
+        }
+    );
+    assert_eq!(
+        store.record_observed_spill("call_plan", "reply", "retry excerpt"),
+        ForwardedOutputChange::default()
+    );
+    assert_eq!(
+        store.record_observed_spill("call_plan", "later-request", "replay"),
+        ForwardedOutputChange::default()
+    );
+    let detail = store.detail("call_plan").expect("detail");
+    assert_eq!(detail.forwarded_output.as_deref(), Some("first excerpt"));
+}

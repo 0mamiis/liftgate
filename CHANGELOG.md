@@ -19,6 +19,8 @@ All notable changes to this project will be documented in this file.
 - Warm ACP turns and resumed MCP tool calls allow more time for the first activity when the session already holds a large context. A genuinely silent warm request can still replay once; answering an internal tool does not re-arm that watchdog in the same HTTP step.
 - Full-context capture records forwarded tool-result excerpts from native HTTP and ACP prompt compaction as well as suspended MCP replies.
 - `lg cx` lets Codex restore a saved thread's provider instead of forcing `agy` on attach. Both `openai` and `agy` send inference to the selected Liftgate endpoint with gateway credentials. A Responses WebSocket probe can fall back to HTTP streaming without starting another thread.
+- `lg cx` runs Codex in a private home per Codex home and gateway endpoint (`<state-dir>/codex-cli/`). It keeps your `config.toml`, `[profiles.*]` tables and `-p <name>` profile files without their endpoint and login settings, and the projects you trust there across launches. `-c` overrides of endpoint or login settings, at the root or in a profile, are rejected; other settings such as `stream_max_retries` pass through. On Windows, shared folders are directory junctions, so no symbolic-link permission is needed; a file Codex created where a link belongs is kept instead of failing the launch.
+- A spilled tool result is counted once, and a later observation of its excerpt no longer replaces the exact forwarded reply. When compacting history clips one entry, the spill excerpts of the other entries stay recorded. Overview's spill link opens the request's context capture, or its Tool Calls rows when only those hold the spills.
 
 ## [0.3.21] - 2026-12-07
 

@@ -245,6 +245,21 @@ fn classifies_codex_invocations_and_root_options_accurately() {
         "--",
         "--oss"
     ])));
+    // Provider tuning is not an endpoint or a login.
+    assert!(!conflicts(&strs(&[
+        "-c",
+        "model_providers.agy.stream_max_retries=10"
+    ])));
+    assert!(conflicts(&strs(&[
+        "--config=profiles.work.openai_base_url='x'"
+    ])));
+    let profile = liftgate_harness::codex::explicit_codex_profile;
+    assert_eq!(
+        profile(&strs(&["-p", "a", "resume", "--profile=b"])),
+        Some("b")
+    );
+    assert_eq!(profile(&strs(&["-pwork"])), Some("work"));
+    assert_eq!(profile(&strs(&["resume", "--", "-p", "prompt"])), None);
     assert!(has_explicit_codex_update_plan_config(&strs(&[
         "-c",
         "tools.update_plan.enabled=false"

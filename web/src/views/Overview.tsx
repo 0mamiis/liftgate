@@ -272,8 +272,13 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
   const parked = (pool?.idle_cached_sessions ?? 0) + (pool?.suspended_mcp_sessions ?? 0);
   const failed = metrics?.failed_requests ?? 0;
   const outcomes = useMemo(() => toolOutcomesByTask(toolCalls), [toolCalls]);
+  // The captured context shows every spill of the turn; the tool-call list is the fallback
+  // only while tool-call telemetry is on.
   const openTaskSpills = (taskId: string): void => {
-    if (contextCaptures.data?.records.some((r) => r.task_id === taskId && (r.spill_count ?? 0) > 0)) {
+    const captured = contextCaptures.data?.records.some(
+      (r) => r.task_id === taskId && (r.spill_count ?? 0) > 0,
+    );
+    if (captured || !toolSummary) {
       navigate("context", `${taskId}:spills`);
     } else {
       navigate("tools", `spilled:${taskId}`);

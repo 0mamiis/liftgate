@@ -558,8 +558,8 @@ impl ToolCallStore {
             .map(|e| e.record.status == ToolCallStatus::Pending)
     }
 
-    /// Attaches the gateway-shaped reply text (and spill state) to a call already completed from
-    /// incoming messages.
+    /// Attaches the exact reply text the gateway sent the model (and its spill state) to a call
+    /// that `result_task_id` answered. Returns whether the record changed.
     pub fn record_forwarded_output(
         &mut self,
         call_id: &str,
@@ -567,32 +567,60 @@ impl ToolCallStore {
         forwarded: Option<&str>,
         spilled: bool,
     ) -> bool {
+        self.attach_forwarded(call_id, result_task_id, forwarded, spilled, true)
+            .changed
+    }
+
+    /// Records a spill seen while `result_task_id` built its prompt. A replay of the same call
+    /// (a cold retry of that request) never replaces the text already recorded, and the call is
+    /// counted as spilled only once.
+    pub fn record_observed_spill(
+        &mut self,
+        call_id: &str,
+        result_task_id: &str,
+        forwarded: &str,
+    ) -> ForwardedOutputChange {
+        self.attach_forwarded(call_id, result_task_id, Some(forwarded), true, false)
+    }
+
+    fn attach_forwarded(
+        &mut self,
+        call_id: &str,
+        result_task_id: &str,
+        forwarded: Option<&str>,
+        spilled: bool,
+        replace: bool,
+    ) -> ForwardedOutputChange {
         let key = call_key(call_id).to_owned();
         let max_field = self.limits.max_field_bytes;
         let revision = self.revision.saturating_add(1);
         let Some(entry) = self.entry_mut(&key) else {
-            return false;
+            return ForwardedOutputChange::default();
         };
         if entry.record.result_task_id.as_deref() != Some(result_task_id) {
-            return false;
+            return ForwardedOutputChange::default();
         }
-        let primary_text = entry
-            .output_blocks
-            .iter()
-            .find_map(|b| match b {
-                ToolOutputBlock::Text { text, .. } => Some(text.as_str()),
-                ToolOutputBlock::Image { .. } => None,
-            })
-            .unwrap_or_default();
-        let (fwd_stored, fwd_bytes, fwd_cut) =
-            Self::clip_forwarded(max_field, primary_text, forwarded, spilled);
-        let spill_added = spilled && !entry.record.output_spilled;
+        let newly_spilled = spilled && !entry.record.output_spilled;
+        let fwd = if replace || entry.forwarded_output.is_none() {
+            let primary_text = entry
+                .output_blocks
+                .iter()
+                .find_map(|b| match b {
+                    ToolOutputBlock::Text { text, .. } => Some(text.as_str()),
+                    ToolOutputBlock::Image { .. } => None,
+                })
+                .unwrap_or_default();
+            Self::clip_forwarded(max_field, primary_text, forwarded, spilled)
+        } else {
+            (None, None, false)
+        };
+        let (fwd_stored, fwd_bytes, fwd_cut) = fwd;
         let fwd_changed = fwd_stored.is_some() && entry.forwarded_output != fwd_stored;
-        if !spill_added && !fwd_changed {
-            return false;
+        if !newly_spilled && !fwd_changed {
+            return ForwardedOutputChange::default();
         }
         entry.record.output_spilled |= spilled;
-        if fwd_stored.is_some() {
+        if fwd_changed {
             entry.forwarded_output = fwd_stored;
             entry.record.forwarded_output_bytes = fwd_bytes;
             entry.forwarded_output_truncated = fwd_cut;
@@ -607,7 +635,10 @@ impl ToolCallStore {
             .saturating_sub(before)
             .saturating_add(after);
         self.evict_over_budget();
-        true
+        ForwardedOutputChange {
+            changed: true,
+            newly_spilled,
+        }
     }
 
     /// Records a call that started and finished inside the gateway.
