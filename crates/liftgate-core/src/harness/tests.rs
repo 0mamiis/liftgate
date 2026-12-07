@@ -232,6 +232,19 @@ fn classifies_codex_invocations_and_root_options_accurately() {
         "model"
     ));
     assert!(!has_explicit_codex_update_plan_config(&strs(&["resume"])));
+    let conflicts = liftgate_harness::codex::conflicts_with_codex_gateway;
+    assert!(conflicts(&strs(&[
+        "resume",
+        "-c",
+        "model_providers.'agy'.base_url='https://example.invalid'"
+    ])));
+    assert!(conflicts(&strs(&["-cmodel_provider='openai'", "agents"])));
+    assert!(!conflicts(&strs(&[
+        "-c",
+        "model_providers.agy.stream_idle_timeout_ms=100000",
+        "--",
+        "--oss"
+    ])));
     assert!(has_explicit_codex_update_plan_config(&strs(&[
         "-c",
         "tools.update_plan.enabled=false"
@@ -351,6 +364,15 @@ async fn codex_terminal_session_disables_updates_after_passthrough_overrides()
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    assert!(
+        !argv_text.iter().any(|a| a.starts_with("model_provider=")),
+        "do not force a saved thread to change providers"
+    );
+    assert!(
+        argv_text
+            .iter()
+            .any(|a| a.starts_with("openai_base_url=") && a.contains(&format!("/l/{launch}/v1")))
+    );
     assert!(
         argv_text
             .iter()

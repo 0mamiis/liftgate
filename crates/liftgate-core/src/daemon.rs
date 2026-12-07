@@ -323,6 +323,12 @@ pub(crate) async fn start_locked(
     let clean_api_key = normalize_optional_api_key(serve.api_key.as_deref());
 
     let mut cmd = Command::new(&exe_path);
+    // A daemon started from inside `lg cx` must use the provider's own login,
+    // never the launcher's gateway-only Codex home.
+    if let Some(native) = std::env::var_os("LIFTGATE_CODEX_SOURCE_HOME").filter(|v| !v.is_empty()) {
+        cmd.env("CODEX_HOME", native)
+            .env_remove("LIFTGATE_CODEX_SOURCE_HOME");
+    }
     cmd.arg("--state-dir")
         .arg(state_paths.root())
         .arg("__daemon-serve");

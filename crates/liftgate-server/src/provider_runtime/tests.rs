@@ -84,8 +84,14 @@ fn native_tool_output_replay_keeps_a_stable_prefix_and_serves_the_omitted_middle
             parts: vec![CanonicalPart::Text("continue".into())],
         },
     ];
-    let spills = compact_native_tool_results(&mut first, limit);
-    assert_eq!(compact_native_tool_results(&mut next, limit), spills);
+    let spills = compact_native_tool_results(&mut first, limit, |_, raw, excerpt| {
+        assert_eq!(raw, output);
+        assert!(!excerpt.contains("needle"));
+    });
+    assert_eq!(
+        compact_native_tool_results(&mut next, limit, |_, _, _| {}),
+        spills
+    );
     assert_eq!(first[0], next[0]);
     let CanonicalPart::ToolResult {
         output: excerpt, ..

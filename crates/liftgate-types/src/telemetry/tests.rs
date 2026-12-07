@@ -4,6 +4,7 @@ use super::*;
 fn tool_call_detail_flattens_the_record_and_tolerates_unknown_enum_values() {
     let detail = ToolCallDetail {
         record: ToolCallRecord {
+            result_task_id: None,
             call_id: "call_abc".to_owned(),
             seq: 3,
             revision: 9,

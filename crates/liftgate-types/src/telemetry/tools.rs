@@ -80,6 +80,9 @@ pub struct ToolCallRecord {
     /// Buffer revision at which this record last changed (used for incremental `?since=` polling).
     pub revision: u64,
     pub task_id: String,
+    /// Request that returned the tool result, distinct from the request that emitted the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_task_id: Option<String>,
     #[serde(default = "default_provider_id_string")]
     pub provider_id: String,
     #[serde(default)]

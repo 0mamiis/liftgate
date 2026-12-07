@@ -272,20 +272,11 @@ export function OverviewView({ arg, navigate }: ViewProps): React.JSX.Element {
   const parked = (pool?.idle_cached_sessions ?? 0) + (pool?.suspended_mcp_sessions ?? 0);
   const failed = metrics?.failed_requests ?? 0;
   const outcomes = useMemo(() => toolOutcomesByTask(toolCalls), [toolCalls]);
-  const spilledToolTasks = useMemo(() => {
-    const ids = new Set<string>();
-    for (const rec of toolCalls) {
-      if (rec.output_spilled) ids.add(rec.task_id);
-    }
-    return ids;
-  }, [toolCalls]);
   const openTaskSpills = (taskId: string): void => {
-    if (spilledToolTasks.has(taskId)) {
-      navigate("tools", `spilled:${taskId}`);
-    } else if (capturedTasks.has(taskId)) {
+    if (contextCaptures.data?.records.some((r) => r.task_id === taskId && (r.spill_count ?? 0) > 0)) {
       navigate("context", `${taskId}:spills`);
     } else {
-      navigate("tools", "spilled");
+      navigate("tools", `spilled:${taskId}`);
     }
   };
   const hasRowActions = toolSummary !== undefined || capturedTasks.size > 0;

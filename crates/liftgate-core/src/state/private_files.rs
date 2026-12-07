@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn ensure_private_dir(dir: &Path) -> Result<(), CliError> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

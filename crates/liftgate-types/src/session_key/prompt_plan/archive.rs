@@ -239,6 +239,7 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
 
     // Phase 2: Re-render kept entries with `spill` active so every truncated kept item saves
     // its full lossless content to disk and embeds the local file path.
+    let checkpoint = spill.observation_checkpoint();
     for (idx, entry) in entries.iter_mut().enumerate() {
         if !entry.keep {
             continue;
@@ -264,6 +265,8 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
                 continue;
             }
             if entry.text.len() > 2_400 {
+                // Whole-turn clipping no longer preserves every per-result excerpt.
+                spill.discard_observations_since(checkpoint);
                 let old_len = entry.text.len();
                 let pre_spilled = history_slice.get(idx).and_then(|msg| {
                     let full_turn = render_uncompacted_archival_slice(
@@ -328,6 +331,7 @@ pub(super) fn build_compacted_history_body<S: TruncationSpillSink>(
     }
 
     if assembled.len() > budget {
+        spill.discard_observations_since(checkpoint);
         let full_history =
             render_uncompacted_archival_slice(history_slice, tool_nonce, strip_billing);
         let spilled_hist =
@@ -625,12 +629,9 @@ pub(super) fn render_parts_into<S: TruncationSpillSink>(
                         20,
                         spilled.as_deref(),
                     );
-                    spill.record_spilled_tool_result(
-                        call_id,
-                        output,
-                        &truncated,
-                        spilled.is_some(),
-                    );
+                    if spilled.is_some() {
+                        spill.record_spilled_tool_result(call_id, &truncated);
+                    }
                     truncated
                 } else {
                     trimmed_output.to_owned()

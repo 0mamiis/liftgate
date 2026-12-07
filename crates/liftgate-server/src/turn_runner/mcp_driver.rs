@@ -138,6 +138,19 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             let step_started_ms = unix_timestamp_ms();
             let step_outbound_bytes = estimate_acp_blocks_bytes(&step.outbound_blocks);
             let high_reasoning = is_high_reasoning_step(&active_model, step.req.reasoning_effort);
+            // A locally answered MCP call is activity in this HTTP step, not a fresh attempt.
+            let resident_context_tokens = peak_context_used
+                .max(usage.latest_context_used)
+                .max(step.route_meta.previous_session_context_tokens);
+            let first_activity_budget = acp_first_activity_budget(
+                reused_existing_worker,
+                step_outbound_bytes,
+                resident_context_tokens,
+                high_reasoning,
+            );
+            let candidate_first_deadline = Instant::now() + first_activity_budget;
+            let mut first_activity_deadline =
+                (candidate_first_deadline < step_deadline).then_some(candidate_first_deadline);
             let mut banner_filter = AcpBannerFilter::new();
             let mut filter_out = String::new();
             let mut state = TurnStreamState::for_request(
@@ -160,18 +173,6 @@ pub(super) async fn run_mcp_session_driver<B: AcpBackend>(
             'substep_loop: loop {
                 pending_mcp_incoming.clear();
                 ready_forwarded_calls.clear();
-                let resident_context_tokens = peak_context_used
-                    .max(usage.latest_context_used)
-                    .max(step.route_meta.previous_session_context_tokens);
-                let first_activity_budget = acp_first_activity_budget(
-                    reused_existing_worker,
-                    step_outbound_bytes,
-                    resident_context_tokens,
-                    high_reasoning,
-                );
-                let candidate_first_deadline = Instant::now() + first_activity_budget;
-                let mut first_activity_deadline =
-                    (candidate_first_deadline < step_deadline).then_some(candidate_first_deadline);
                 let mut upstream_abort: Option<(UpstreamBannerSignal, String)> = None;
                 let mut step_timed_out = false;
                 let mut first_activity_timed_out = false;

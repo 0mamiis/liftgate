@@ -725,6 +725,8 @@ export interface ToolCallRecord {
   /** Buffer revision at which this record last changed (for `?since=` polling). */
   revision: number;
   task_id: string;
+  /** Request that received this result, not the request that emitted the call. */
+  result_task_id?: string | null;
   provider_id?: string;
   session_id: string | null;
   /** Session turn (one per HTTP request against the session). */

@@ -223,6 +223,7 @@ pub fn build_acp_prompt_plan_with_options<S: TruncationSpillSink>(
         .unwrap_or((&[], messages));
 
     let budget = MAX_ACP_PROMPT_TEXT_BYTES.saturating_sub(directive_bytes);
+    let checkpoint = spill.observation_checkpoint();
     let mut blocks = if history_slice.is_empty() {
         render_smart_bounded_active_slice(active_slice, tool_nonce, budget, strip_billing, spill)
     } else {
@@ -258,6 +259,9 @@ pub fn build_acp_prompt_plan_with_options<S: TruncationSpillSink>(
     };
     prepend_directive_to_blocks(&mut blocks, leading_directive_xml);
     let mut blocks = sanitize_slash_command_blocks(blocks);
+    if total_text_block_bytes(&blocks) > MAX_ACP_PROMPT_TEXT_BYTES {
+        spill.discard_observations_since(checkpoint);
+    }
     clamp_blocks_to_budget(&mut blocks, MAX_ACP_PROMPT_TEXT_BYTES, spill);
     let bytes = total_text_block_bytes(&blocks);
     if bytes > MAX_ACP_PROMPT_TEXT_BYTES {
@@ -597,6 +601,7 @@ pub(super) fn render_smart_bounded_active_slice<S: TruncationSpillSink>(
     }
 
     // Stage 2: Water-fill middle-truncate ONLY oversized `ToolResult` outputs if non-result parts fit.
+    let checkpoint = spill.observation_checkpoint();
     let mut result_lens = Vec::new();
     let mut empty_results_probe = work.clone();
     for msg in &mut empty_results_probe {
@@ -625,18 +630,20 @@ pub(super) fn render_smart_bounded_active_slice<S: TruncationSpillSink>(
             let mut stage2_msgs = work.clone();
             for msg in &mut stage2_msgs {
                 for part in &mut msg.parts {
-                    if let CanonicalPart::ToolResult { output, .. } = part {
+                    if let CanonicalPart::ToolResult {
+                        call_id, output, ..
+                    } = part
+                    {
                         let cleaned = maybe_strip_billing(output, strip_billing);
                         let raw_trimmed = cleaned.trim();
                         let scrubbed = scrub_terminal_control_noise(raw_trimmed);
                         let trimmed = scrubbed.trim();
                         if trimmed.len() > cap {
-                            *output = truncate_head_tail_lines_from_source(
+                            *output = compact_active_tool_result(
+                                call_id,
                                 trimmed,
                                 raw_trimmed,
-                                None,
                                 cap,
-                                "tool output",
                                 spill,
                             );
                         } else if matches!(scrubbed, std::borrow::Cow::Owned(_)) {
@@ -712,6 +719,7 @@ pub(super) fn render_smart_bounded_active_slice<S: TruncationSpillSink>(
 
     // Stage 4: Universal water-filling starting cleanly from `active_slice` (so no `ToolResult`
     // or `<developer_instructions>` is ever double-truncated across stages).
+    spill.discard_observations_since(checkpoint);
     let mut stage4_work: Vec<CanonicalMessage> = active_slice.to_vec();
     if let Some(dev_count) = std::num::NonZeroUsize::new(dev_part_count) {
         let dev_share = (budget / 5).max(2_048) / dev_count;
@@ -832,18 +840,19 @@ pub(super) fn render_smart_bounded_active_slice<S: TruncationSpillSink>(
                         }
                     }
                 }
-                CanonicalPart::ToolResult { output, .. } => {
+                CanonicalPart::ToolResult {
+                    call_id, output, ..
+                } => {
                     let cleaned = maybe_strip_billing(output, strip_billing);
                     let raw_trimmed = cleaned.trim();
                     let scrubbed = scrub_terminal_control_noise(raw_trimmed);
                     let trimmed = scrubbed.trim();
                     if trimmed.len() > universal_cap {
-                        *output = truncate_head_tail_lines_from_source(
+                        *output = compact_active_tool_result(
+                            call_id,
                             trimmed,
                             raw_trimmed,
-                            None,
                             universal_cap,
-                            "tool output",
                             spill,
                         );
                     } else if matches!(scrubbed, std::borrow::Cow::Owned(_)) {
@@ -860,8 +869,33 @@ pub(super) fn render_smart_bounded_active_slice<S: TruncationSpillSink>(
     }
 
     let mut blocks = render_uncompacted_prompt_blocks(&[], &stage4_work, tool_nonce, strip_billing);
+    if total_text_block_bytes(&blocks) > budget {
+        spill.discard_observations_since(checkpoint);
+    }
     clamp_blocks_to_budget(&mut blocks, budget, spill);
     blocks
+}
+
+fn compact_active_tool_result<S: TruncationSpillSink>(
+    call_id: &str,
+    cleaned: &str,
+    source: &str,
+    cap: usize,
+    spill: &mut S,
+) -> String {
+    let path = spill.spill_truncated_content("tool output", source);
+    let excerpt = truncate_head_tail_lines_from_source(
+        cleaned,
+        source,
+        path.as_deref(),
+        cap,
+        "tool output",
+        &mut NoopSpillSink,
+    );
+    if path.is_some() {
+        spill.record_spilled_tool_result(call_id, excerpt.trim());
+    }
+    excerpt
 }
 
 mod archive;

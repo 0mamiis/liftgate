@@ -2,13 +2,14 @@ import * as React from "react";
 import { useEffect, useMemo, useState } from "react";
 import { CircleAlert, CircleCheck, CircleX, FilterX, GitCompare, Scissors, ScrollText, Trash2, TrendingDown } from "lucide-react";
 import { CodeBlock, ProseBlock } from "@/components/CodeBlock";
-import { ContextRewritesView, DiffBlock, sizeChange, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
+import { ContextRewritesView, ThreeStagePipelineBanner } from "@/components/ContextRewrites";
 import { CopyButton } from "@/components/CopyButton";
 import { MessageTimeline } from "@/components/MessageTimeline";
 import { AcpRequestView } from "@/components/PayloadViews";
 import { RequestStructureView } from "@/components/RequestStructure";
 import { InspectorTitle } from "@/components/ToolCallInspector";
-import { ToolInputView, ToolOutputView } from "@/components/ToolExchange";
+import { ToolInputView } from "@/components/ToolExchange";
+import { ToolResultComparison } from "@/components/ToolResultComparison";
 import { Sheet } from "@/components/ui/dialog";
 import {
   Button,
@@ -25,7 +26,6 @@ import {
   Pill,
   ProviderBadge,
   SearchInput,
-  Segmented,
   Select,
   SwitchRow,
   Tabs,
@@ -137,17 +137,6 @@ function CapturedToolCallCard({
   const { m } = useI18n();
   const t = m.context.sheet;
   const ti = m.tools.inspector;
-  const rawText = call.output_blocks
-    .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
-  const forwarded = call.forwarded_output ?? null;
-  const hasDiff = forwarded !== null && forwarded !== rawText;
-  const [mode, setMode] = useState<"diff" | "split" | "forwarded" | "raw">(
-    hasDiff ? "diff" : "raw",
-  );
-  const fwdBytes = call.forwarded_output_bytes ?? (forwarded !== null ? byteLength(forwarded) : null);
-  const change = hasDiff && fwdBytes !== null ? sizeChange(call.output_bytes, fwdBytes) : null;
 
   return (
     <details className="rounded-md border border-line bg-surface" open={defaultOpen}>
@@ -163,52 +152,7 @@ function CapturedToolCallCard({
         <span className="lg-num text-[11.5px] text-fg-4">{shortId(call.call_id)}</span>
       </summary>
       <div className="flex flex-col gap-3 px-3 pb-3">
-        {hasDiff && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="lg-num text-[12px] text-fg-3">
-              {formatBytes(call.output_bytes)} → {formatBytes(fwdBytes ?? 0)}
-              {change && (
-                <span className={change.shrank ? "ml-1.5 text-ok-fg" : "ml-1.5 text-warn-fg"}>
-                  {change.shrank ? "−" : "+"}
-                  {change.pct}
-                </span>
-              )}
-            </span>
-            <Segmented<"diff" | "split" | "forwarded" | "raw">
-              ariaLabel={ti.outputView}
-              value={mode}
-              onChange={setMode}
-              options={[
-                { value: "diff", label: ti.outDiff },
-                { value: "split", label: ti.outSplit },
-                { value: "forwarded", label: ti.outForwarded },
-                { value: "raw", label: ti.outOriginal },
-              ]}
-            />
-          </div>
-        )}
-        {hasDiff && mode === "diff" && forwarded !== null ? (
-          <DiffBlock original={rawText} rewritten={forwarded} maxHeight={380} />
-        ) : hasDiff && mode === "split" && forwarded !== null ? (
-          <div className="grid min-w-0 gap-3 lg:grid-cols-2">
-            <ProseBlock text={rawText} title={ti.outOriginal} maxHeight={380} />
-            <ProseBlock text={forwarded} title={ti.outForwarded} maxHeight={380} />
-          </div>
-        ) : hasDiff && mode === "forwarded" && forwarded !== null ? (
-          <ToolOutputView
-            blocks={[{ type: "text", bytes: fwdBytes ?? byteLength(forwarded), text: forwarded }]}
-            toolName={call.client_tool_name ?? call.wire_tool_name}
-            failed={call.status === "error"}
-            maxHeight={320}
-          />
-        ) : (
-          <ToolOutputView
-            blocks={call.output_blocks}
-            toolName={call.client_tool_name ?? call.wire_tool_name}
-            failed={call.status === "error"}
-            maxHeight={320}
-          />
-        )}
+        <ToolResultComparison call={call} />
         <ToolInputView
           toolName={call.client_tool_name ?? call.wire_tool_name}
           raw={call.client_arguments ?? call.wire_arguments}
@@ -222,7 +166,7 @@ function CapturedToolCallCard({
   );
 }
 
-/** Tool calls kept with a failed or spilled turn, one collapsible card each. */
+/** Tool calls saved with a failed turn, one collapsible card each. */
 function CapturedToolCalls({ calls }: { calls: ToolCallDetail[] }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.context.sheet;

@@ -11,17 +11,12 @@ use sha2::{Digest, Sha256};
 pub trait TruncationSpillSink {
     fn spill_truncated_content(&mut self, kind_label: &str, full_content: &str) -> Option<String>;
 
-    /// Notified when an outbound `CanonicalPart::ToolResult` exceeded its inline budget and was
-    /// middle-truncated (with or without a persisted spill file) so telemetry can record the
-    /// forwarded excerpt for visual diff inspection.
-    fn record_spilled_tool_result(
-        &mut self,
-        _call_id: &str,
-        _original: &str,
-        _forwarded: &str,
-        _spilled: bool,
-    ) {
+    /// Stage a persisted result excerpt; a later budget pass can still discard it.
+    fn record_spilled_tool_result(&mut self, _call_id: &str, _forwarded: &str) {}
+    fn observation_checkpoint(&self) -> usize {
+        0
     }
+    fn discard_observations_since(&mut self, _checkpoint: usize) {}
 }
 
 /// No-op [`TruncationSpillSink`] used when local spill persistence is not configured.
@@ -43,14 +38,14 @@ impl<S: TruncationSpillSink + ?Sized> TruncationSpillSink for &mut S {
         (**self).spill_truncated_content(kind_label, full_content)
     }
 
-    fn record_spilled_tool_result(
-        &mut self,
-        call_id: &str,
-        original: &str,
-        forwarded: &str,
-        spilled: bool,
-    ) {
-        (**self).record_spilled_tool_result(call_id, original, forwarded, spilled);
+    fn record_spilled_tool_result(&mut self, call_id: &str, forwarded: &str) {
+        (**self).record_spilled_tool_result(call_id, forwarded);
+    }
+    fn observation_checkpoint(&self) -> usize {
+        (**self).observation_checkpoint()
+    }
+    fn discard_observations_since(&mut self, checkpoint: usize) {
+        (**self).discard_observations_since(checkpoint);
     }
 }
 
@@ -60,15 +55,18 @@ impl<S: TruncationSpillSink> TruncationSpillSink for Option<S> {
             .and_then(|inner| inner.spill_truncated_content(kind_label, full_content))
     }
 
-    fn record_spilled_tool_result(
-        &mut self,
-        call_id: &str,
-        original: &str,
-        forwarded: &str,
-        spilled: bool,
-    ) {
+    fn record_spilled_tool_result(&mut self, call_id: &str, forwarded: &str) {
         if let Some(inner) = self.as_mut() {
-            inner.record_spilled_tool_result(call_id, original, forwarded, spilled);
+            inner.record_spilled_tool_result(call_id, forwarded);
+        }
+    }
+    fn observation_checkpoint(&self) -> usize {
+        self.as_ref()
+            .map_or(0, TruncationSpillSink::observation_checkpoint)
+    }
+    fn discard_observations_since(&mut self, checkpoint: usize) {
+        if let Some(inner) = self {
+            inner.discard_observations_since(checkpoint);
         }
     }
 }

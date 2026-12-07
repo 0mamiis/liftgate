@@ -25,6 +25,7 @@ liftgate-harness = { workspace = true }
 liftgate-server = { workspace = true }
 liftgate-types = { workspace = true }
 dunce = { workspace = true }
+toml.workspace = true
 flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

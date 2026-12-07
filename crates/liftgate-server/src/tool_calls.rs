@@ -6,7 +6,7 @@
 //! stored field is clipped to a per-field cap, and the whole buffer is bounded by record count
 //! and total bytes, evicting the oldest records first.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 pub use liftgate_tool_failures::{

@@ -421,7 +421,9 @@ impl TelemetryHub {
             }
             if guard.tool_calls.pending_count() > 0 {
                 guard.tool_calls.sweep_stale(now_ms);
-                let _ = guard.tool_calls.complete_from_messages(messages, now_ms);
+                let _ = guard
+                    .tool_calls
+                    .complete_from_messages(&task_id, messages, now_ms);
             }
             let pending_flush = guard.tool_calls.take_pending_failure_flush();
             guard.next_task_owner = guard.next_task_owner.wrapping_add(1);
@@ -539,47 +541,6 @@ impl TelemetryHub {
         self.flush_pending_tool_failures(pending_flush);
         self.notify_change();
         summary
-    }
-
-    /// Completes a client round-trip with the result the caller returned. When the request scan
-    /// already completed it, attaches the gateway-forwarded output and spill state.
-    pub fn finish_client_tool_call(
-        &self,
-        call_id: &str,
-        raw_output: &str,
-        forwarded_output: Option<&str>,
-        is_error: bool,
-        spilled: bool,
-        images: Vec<crate::tool_calls::ToolOutputImage>,
-    ) {
-        let state = self.lock_inner().tool_calls.is_pending(call_id);
-        let (changed, pending_flush) = match state {
-            None => (false, None),
-            Some(true) => {
-                let mut outcome = ToolCallOutcome::from_client(raw_output, is_error);
-                outcome.spilled = spilled;
-                outcome.forwarded_output = forwarded_output.map(str::to_owned);
-                outcome.images = images;
-                let mut guard = self.lock_inner();
-                let did_change = guard
-                    .tool_calls
-                    .complete(call_id, outcome, unix_timestamp_ms());
-                let flush = guard.tool_calls.take_pending_failure_flush();
-                (did_change, flush)
-            }
-            Some(false) => (
-                self.lock_inner().tool_calls.record_forwarded_output(
-                    call_id,
-                    forwarded_output,
-                    spilled,
-                ),
-                None,
-            ),
-        };
-        self.flush_pending_tool_failures(pending_flush);
-        if changed {
-            self.notify_change();
-        }
     }
 
     // ---- session context composition ---------------------------------------------------

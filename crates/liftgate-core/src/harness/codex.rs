@@ -2,11 +2,12 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+mod home;
 
 use liftgate_harness::args_util::{extract_explicit_model_arg, slice_before_double_dash};
 use liftgate_harness::codex::{
     CODEX_STREAM_IDLE_TIMEOUT_KEY, CODEX_UPDATE_PLAN_ENABLED_KEY, CodexInvocationKind,
-    classify_codex_invocation, has_explicit_codex_config_key,
+    classify_codex_invocation, conflicts_with_codex_gateway, has_explicit_codex_config_key,
     has_explicit_codex_update_plan_config, toml_inline_string,
 };
 use liftgate_proxy_env::merge_endpoint_no_proxy;
@@ -96,6 +97,9 @@ pub(super) async fn build_codex_invocation(
         ));
     }
 
+    if conflicts_with_codex_gateway(&args.passthrough_args) {
+        return Err(CliError::CodexGatewayOverride);
+    }
     let explicit_passthrough_model = extract_explicit_model_arg(&args.passthrough_args);
     let requested_model = args
         .model
@@ -125,6 +129,18 @@ pub(super) async fn build_codex_invocation(
     let normalized_key = normalize_optional_api_key(target.api_key.as_deref());
     let require_env_key = normalized_key.is_some();
     let auth_token = normalized_key.unwrap_or_else(|| PLACEHOLDER_API_KEY.to_owned());
+    let native_home = home::source_home()?;
+    let codex_home = home::prepare(
+        state_paths,
+        &native_home,
+        &format!(
+            "{}{}",
+            target.client.base_url(),
+            crate::client::route_prefix(target.route_spec.as_deref())
+        ),
+        &auth_token,
+        &args.passthrough_args,
+    )?;
 
     let requested_tool_mode = if args.no_code_mode {
         Some("direct")
@@ -211,7 +227,9 @@ pub(super) async fn build_codex_invocation(
     let toml_primary = toml_inline_string(&primary_model);
     let toml_catalog = toml_inline_string(&catalog_slash);
     let toml_base_v1 = toml_inline_string(&format!("{scoped_base_url}/v1"));
-    push_cfg(&mut full_args, "model_provider='agy'".to_owned());
+    // Set inference endpoints, not the thread identity. A `-c model_provider=...`
+    // overrides even a saved thread's provider during TUI attach.
+    push_cfg(&mut full_args, format!("openai_base_url={toml_base_v1}"));
     if !has_explicit_model {
         push_cfg(&mut full_args, format!("model={toml_primary}"));
     }
@@ -318,13 +336,40 @@ pub(super) async fn build_codex_invocation(
             cwd,
             env_set: super::launch_env_set(
                 vec![
+                    ("CODEX_HOME".to_owned(), codex_home.display().to_string()),
+                    (
+                        "LIFTGATE_CODEX_SOURCE_HOME".to_owned(),
+                        native_home.display().to_string(),
+                    ),
+                    (
+                        "CODEX_SQLITE_HOME".to_owned(),
+                        std::env::var_os("CODEX_SQLITE_HOME")
+                            .filter(|s| !s.is_empty())
+                            .map_or_else(
+                                || native_home.display().to_string(),
+                                |p| p.to_string_lossy().into_owned(),
+                            ),
+                    ),
                     ("AGY_GATEWAY_API_KEY".to_owned(), auth_token),
                     ("NO_PROXY".to_owned(), no_proxy.clone()),
                     ("no_proxy".to_owned(), no_proxy),
                 ],
                 &target,
             ),
-            env_remove: vec!["AGY_API_KEY".to_owned()],
+            env_remove: [
+                "AGY_API_KEY",
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "CODEX_ACCESS_TOKEN",
+                "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_IDENTITY_TOKEN_SOURCE",
+                "OPENAI_FEDERATION_RULE_ID",
+                "OPENAI_BASE_URL",
+                "OPENAI_ORGANIZATION",
+                "OPENAI_PROJECT",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             cleanup_files: Vec::new(),
             hold_open_on_exit: hold_open,
         },

@@ -363,15 +363,11 @@ export function ContextRewritesView({
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.context.rewrites;
-  const resolvedInitialKind =
-    initialKind !== "all" && rewrites.some((rw) => rw.kind === initialKind) ? initialKind : "all";
-  const [kind, setKind] = useState<string>(resolvedInitialKind);
+  const [kind, setKind] = useState<string>(initialKind);
   const [activeFocus, setActiveFocus] = useState<number | null>(focus ?? null);
   useEffect(() => {
-    setKind(
-      initialKind !== "all" && rewrites.some((rw) => rw.kind === initialKind) ? initialKind : "all",
-    );
-  }, [initialKind, rewrites]);
+    setKind(initialKind);
+  }, [initialKind]);
   useEffect(() => {
     setActiveFocus(focus ?? null);
     if (focus != null) setKind("all");
@@ -421,6 +417,7 @@ export function ContextRewritesView({
           />
         )}
       </div>
+      {listed.length === 0 && <p className="lg-hint m-0">{t.none}</p>}
       {listed.map(({ rewrite, idx }) => (
         <RewriteItem
           key={idx}

@@ -66,6 +66,7 @@ pub(super) struct TurnTextCapture {
     pub(super) reasoning_truncated: bool,
     pub(super) output_truncated: bool,
     pub(super) tool_result_rewrites: Vec<PendingToolResultRewrite>,
+    pub(super) rewrite_keys: std::collections::HashSet<String>,
     pub(super) tool_result_rewrite_bytes: usize,
     pub(super) forwarded_tools: Vec<CapturedForwardedTool>,
     pub(super) injected_system: Vec<CapturedInjectedBlock>,

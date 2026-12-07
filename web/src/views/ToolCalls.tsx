@@ -31,6 +31,7 @@ import {
   Unsupported,
 } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
+import { useRevisionResource } from "@/hooks/useResource";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import {
   formatBytes,
@@ -408,7 +409,12 @@ function BufferStatus({ summary }: { summary: ToolCallTelemetrySummary }): React
 /* ---------- View ---------- */
 
 export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
-  const { snapshot, toolCalls, toolCallsStatus, toolCallsError, reloadToolCalls } = useGateway();
+  const { snapshot, client, baseUrl, toolCalls, toolCallsStatus, toolCallsError, reloadToolCalls } = useGateway();
+  const captureSummary = snapshot?.context_capture;
+  const captures = useRevisionResource(
+    captureSummary && captureSummary.stored_records > 0 ? () => client.contextCaptures() : null,
+    `${baseUrl}|${client.demo}|context-captures`, captureSummary?.revision ?? -1,
+  );
   const { m } = useI18n();
   const t = m.tools.view;
   const summary = snapshot?.tool_call_telemetry;
@@ -488,8 +494,8 @@ export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
     if (arg === null || toolCallsStatus !== "ready" || appliedArg.current === arg) return;
     appliedArg.current = arg;
     if (arg === "spilled" || arg.startsWith("spilled:")) {
-      const query = arg.startsWith("spilled:") ? arg.slice("spilled:".length) : "";
-      const nextFilter: ToolCallFilter = { ...EMPTY_FILTER, spilledOnly: true, query };
+      const resultTask = arg.startsWith("spilled:") ? arg.slice("spilled:".length) : undefined;
+      const nextFilter: ToolCallFilter = { ...EMPTY_FILTER, spilledOnly: true, resultTask };
       const matches = filterToolCalls(records, nextFilter);
       setFilter(nextFilter);
       setPage(1);
@@ -637,7 +643,7 @@ export function ToolCallsView({ arg, navigate }: ViewProps): React.JSX.Element {
       onOpenCatalog={(sessionId) => navigate("catalog", sessionId)}
       onFilterSession={(sessionId) => patchFilter({ session: sessionId })}
       onOpenContextSpills={
-        snapshot?.context_capture
+        captures.data?.records.some((r) => r.task_id === selected.result_task_id && (r.spill_count ?? 0) > 0)
           ? (taskId) => navigate("context", `${taskId}:spills`)
           : undefined
       }

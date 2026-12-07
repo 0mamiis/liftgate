@@ -175,6 +175,7 @@ lg claude-desktop --restart-app             # gracefully restart a running Claud
 lg claude-desktop --restore                 # manually replay rollback journals if needed
 ```
 
+- **Codex CLI (`lg cx`)** preserves the provider ID of a resumed thread. Both `openai` and `agy` point at Liftgate, including when you switch tasks in `codex agents`. The launcher uses a private Codex home under `<state-dir>/codex-cli/` for gateway credentials and settings; it links the original history rather than copying or changing the thread. Your native Codex login is not used. On Windows, creating these links requires permission to create symbolic links (for example, Developer Mode).
 - If the background gateway is not running yet, `liftgate codex`,
   `liftgate claude`, `liftgate opencode`, `liftgate omp`, `liftgate pi`,
   `liftgate dsh`, and the desktop launchers start it automatically.

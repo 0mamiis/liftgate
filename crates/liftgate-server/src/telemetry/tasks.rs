@@ -201,7 +201,6 @@ impl ActiveTaskGuard {
     }
 
     /// Keeps a client tool result the gateway changed before forwarding, for full-context capture.
-    /// Returns `true` when this call had not yet been recorded on the current turn.
     pub fn record_tool_result_rewrite(
         &self,
         call_id: &str,
@@ -210,21 +209,33 @@ impl ActiveTaskGuard {
         original: &str,
         rewritten: &str,
         spilled: bool,
-    ) -> bool {
+    ) {
         let Some(capture) = self.text_capture.as_ref() else {
-            return true;
+            return;
         };
         let mut buf = match capture.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let duplicate = buf.tool_result_rewrites.iter().any(|existing| {
-            existing.call_id == call_id
-                || (!nonce_suffix.is_empty() && existing.nonce_suffix == nonce_suffix)
-        });
-        if duplicate {
-            return false;
+        // Bound metadata as well as retained text, even for a long replay of tiny results.
+        let key = if nonce_suffix.is_empty() {
+            call_id
+        } else {
+            nonce_suffix
+        };
+        if buf.rewrite_keys.contains(key) {
+            return;
         }
+        if buf.tool_result_rewrite_bytes >= CONTEXT_REWRITE_BUDGET.total
+            || buf.rewrite_keys.len() >= 256
+            || key.len() > 1024
+            || call_id.len() > 1024
+            || tool_name.len() > 1024
+        {
+            buf.structure_truncated = true;
+            return;
+        }
+        buf.rewrite_keys.insert(key.to_owned());
         let mut truncated = false;
         let bounded_original =
             bound_rewrite_text(original, &mut buf.tool_result_rewrite_bytes, &mut truncated);
@@ -245,22 +256,18 @@ impl ActiveTaskGuard {
             truncated,
         };
         buf.tool_result_rewrites.push(entry);
-        true
     }
 
-    /// Records a tool result that was spilled outside the suspended MCP reply loop (native HTTP
-    /// turns, warm XML/unwound ACP turns, and cold-session replays) in both `ToolCallStore` and
-    /// full-context rewrite telemetry.
+    /// Replays keep their own rewrite, but only the receiving request can change the live call.
     pub fn record_observed_tool_result_spill(
         &self,
         call_id: &str,
         tool_name: &str,
         original: &str,
         forwarded: &str,
-        in_current_delta: bool,
     ) {
         let nonce_suffix = strip_call_prefix(call_id);
-        let first_for_turn = self.record_tool_result_rewrite(
+        self.record_tool_result_rewrite(
             call_id,
             nonce_suffix,
             tool_name,
@@ -268,14 +275,52 @@ impl ActiveTaskGuard {
             forwarded,
             true,
         );
-        let store_updated = self.hub.lock_inner().tool_calls.record_forwarded_output(
-            call_id,
-            Some(forwarded),
-            true,
-        );
-        if in_current_delta && first_for_turn {
-            self.record_mcp_tool_results(1, 1);
-        } else if store_updated {
+        let mut guard = self.hub.lock_inner();
+        if guard
+            .tool_calls
+            .record_forwarded_output(call_id, &self.task_id, Some(forwarded), true)
+        {
+            if let Some(task) = guard.owned_task_mut(&self.task_id, self.owner) {
+                task.spilled_tool_results = task.spilled_tool_results.saturating_add(1);
+            }
+            drop(guard);
+            self.hub.notify_change();
+        }
+    }
+
+    /// Attaches the exact MCP reply to the request that answered this call.
+    pub fn finish_client_tool_call(
+        &self,
+        call_id: &str,
+        raw: &str,
+        forwarded: &str,
+        is_error: bool,
+        spilled: bool,
+        images: Vec<crate::tool_calls::ToolOutputImage>,
+    ) {
+        let mut guard = self.hub.lock_inner();
+        let changed = match guard.tool_calls.is_pending(call_id) {
+            Some(true) => {
+                let mut outcome = ToolCallOutcome::from_client(raw, is_error);
+                outcome.spilled = spilled;
+                outcome.forwarded_output = Some(forwarded.to_owned());
+                outcome.images = images;
+                guard
+                    .tool_calls
+                    .complete(call_id, &self.task_id, outcome, unix_timestamp_ms())
+            }
+            Some(false) => guard.tool_calls.record_forwarded_output(
+                call_id,
+                &self.task_id,
+                Some(forwarded),
+                spilled,
+            ),
+            None => false,
+        };
+        let flush = guard.tool_calls.take_pending_failure_flush();
+        drop(guard);
+        self.hub.flush_pending_tool_failures(flush);
+        if changed {
             self.hub.notify_change();
         }
     }

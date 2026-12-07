@@ -141,66 +141,58 @@ fn find_codex_root_subcommand(pre_dd: &[String]) -> Option<(&str, usize)> {
     None
 }
 
+fn config_keys(args: &[String]) -> impl Iterator<Item = &str> {
+    let mut args = slice_before_double_dash(args).iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        loop {
+            let arg = args.next()?;
+            let expr = match arg {
+                "-c" | "--config" => args.next(),
+                _ => arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c").map(|s| s.trim_start_matches('='))),
+            };
+            if let Some((lhs, _)) = expr.and_then(|s| s.split_once('=')) {
+                return Some(lhs.trim());
+            }
+        }
+    })
+}
+
 #[must_use]
 pub fn has_explicit_codex_config_key(args: &[String], key: &str) -> bool {
-    let pre_dd = slice_before_double_dash(args);
-    let mut idx = 0usize;
-    while let Some(tok) = pre_dd.get(idx) {
-        let s = tok.as_str();
-        let expr = if matches!(s, "-c" | "--config") {
-            idx += 2;
-            pre_dd.get(idx - 1).map(String::as_str)
-        } else if let Some(rest) = s
-            .strip_prefix("--config=")
-            .or_else(|| s.strip_prefix("-c="))
-        {
-            idx += 1;
-            Some(rest)
-        } else {
-            idx += 1;
-            None
-        };
-        if let Some(kv) = expr
-            && let Some((lhs, _)) = kv.split_once('=')
-            && lhs.trim() == key
-        {
-            return true;
-        }
-    }
-    false
+    config_keys(args).any(|lhs| lhs == key)
+}
+
+/// Do not allow caller flags to redirect model traffic or substitute an account
+/// while the launch is carrying a Liftgate key. Native management commands are separate.
+#[must_use]
+pub fn conflicts_with_codex_gateway(args: &[String]) -> bool {
+    slice_before_double_dash(args).iter().any(|arg| {
+        matches!(arg.as_str(), "--oss" | "--remote" | "--local-provider")
+            || arg.starts_with("--remote=")
+            || arg.starts_with("--local-provider=")
+    }) || config_keys(args).any(|key| match split_toml_key_segments(key).as_slice() {
+        ["model_providers", "agy", "stream_idle_timeout_ms"] => false,
+        [
+            "model_provider"
+            | "model_providers"
+            | "openai_base_url"
+            | "chatgpt_base_url"
+            | "forced_login_method"
+            | "cli_auth_credentials_store",
+            ..,
+        ] => true,
+        _ => false,
+    })
 }
 
 #[must_use]
 pub fn has_explicit_codex_update_plan_config(args: &[String]) -> bool {
-    let pre_dd = slice_before_double_dash(args);
-    let mut idx = 0usize;
-    while let Some(tok) = pre_dd.get(idx) {
-        let s = tok.as_str();
-        let expr = if matches!(s, "-c" | "--config") {
-            idx += 2;
-            pre_dd.get(idx - 1).map(String::as_str)
-        } else if let Some(rest) = s
-            .strip_prefix("--config=")
-            .or_else(|| s.strip_prefix("-c="))
-        {
-            idx += 1;
-            Some(rest)
-        } else {
-            idx += 1;
-            None
-        };
-        if let Some(kv) = expr
-            && let Some((lhs, _)) = kv.split_once('=')
-        {
-            let segs = split_toml_key_segments(lhs);
-            if segs.as_slice() == ["tools"]
-                || matches!(segs.as_slice(), ["tools", "update_plan", ..])
-            {
-                return true;
-            }
-        }
-    }
-    false
+    config_keys(args).any(|lhs| {
+        let segs = split_toml_key_segments(lhs);
+        segs.as_slice() == ["tools"] || matches!(segs.as_slice(), ["tools", "update_plan", ..])
+    })
 }
 
 pub(crate) fn split_toml_key_segments(raw_key: &str) -> Vec<&str> {

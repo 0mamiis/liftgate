@@ -9,7 +9,7 @@ pub(super) struct ObservedSpillSink<'a, S> {
     task_guard: &'a ActiveTaskGuard,
     prior_messages: &'a [CanonicalMessage],
     messages: &'a [CanonicalMessage],
-    current_delta_keys: HashSet<&'a str>,
+    excerpts: Vec<(String, String)>,
 }
 
 impl<'a, S> ObservedSpillSink<'a, S> {
@@ -18,39 +18,49 @@ impl<'a, S> ObservedSpillSink<'a, S> {
         task_guard: &'a ActiveTaskGuard,
         prior_messages: &'a [CanonicalMessage],
         messages: &'a [CanonicalMessage],
-        delta_start: usize,
     ) -> Self {
-        let mut current_delta_keys = HashSet::new();
-        for msg in messages.get(delta_start..).unwrap_or_default() {
-            for part in &msg.parts {
-                if let CanonicalPart::ToolResult { call_id, .. } = part {
-                    current_delta_keys.insert(call_id.as_str());
-                    let suffix = strip_call_prefix(call_id);
-                    if !suffix.is_empty() {
-                        current_delta_keys.insert(suffix);
-                    }
-                }
-            }
-        }
         Self {
             inner,
             task_guard,
             prior_messages,
             messages,
-            current_delta_keys,
+            excerpts: Vec::new(),
         }
     }
 
-    pub(super) fn for_trailing_turn(
-        inner: &'a mut S,
-        task_guard: &'a ActiveTaskGuard,
-        messages: &'a [CanonicalMessage],
-    ) -> Self {
-        let trailing_start = messages
+    pub(super) fn finish(self) {
+        if self.excerpts.is_empty() {
+            return;
+        }
+        let outputs: HashMap<_, _> = self
+            .messages
             .iter()
-            .rposition(|m| m.role == CanonicalRole::Assistant)
-            .map_or(0, |idx| idx.saturating_add(1));
-        Self::new(inner, task_guard, &[], messages, trailing_start)
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| {
+                if let CanonicalPart::ToolResult {
+                    call_id, output, ..
+                } = part
+                {
+                    Some((call_id.as_str(), output.as_str()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, excerpt) in self.excerpts {
+            if let Some(original) = outputs.get(id.as_str()) {
+                let name = crate::provider_runtime::find_tool_name_for_call_id(self.messages, &id)
+                    .or_else(|| {
+                        crate::provider_runtime::find_tool_name_for_call_id(
+                            self.prior_messages,
+                            &id,
+                        )
+                    })
+                    .unwrap_or("tool");
+                self.task_guard
+                    .record_observed_tool_result_spill(&id, name, original, &excerpt);
+            }
+        }
     }
 }
 
@@ -61,31 +71,18 @@ impl<S: liftgate_types::session_key::TruncationSpillSink>
         self.inner.spill_truncated_content(kind_label, full_content)
     }
 
-    fn record_spilled_tool_result(
-        &mut self,
-        call_id: &str,
-        original: &str,
-        forwarded: &str,
-        spilled: bool,
-    ) {
-        if !spilled {
-            return;
+    fn record_spilled_tool_result(&mut self, call_id: &str, forwarded: &str) {
+        // Text comes from the bounded outbound plan, never clone the full original here.
+        if self.excerpts.len() < 256 && call_id.len() <= 1024 {
+            self.excerpts
+                .push((call_id.to_owned(), forwarded.to_owned()));
         }
-        let tool_name = crate::provider_runtime::find_tool_name_for_call_id(self.messages, call_id)
-            .or_else(|| {
-                crate::provider_runtime::find_tool_name_for_call_id(self.prior_messages, call_id)
-            })
-            .unwrap_or("tool");
-        let suffix = strip_call_prefix(call_id);
-        let in_current_delta = self.current_delta_keys.contains(call_id)
-            || (!suffix.is_empty() && self.current_delta_keys.contains(suffix));
-        self.task_guard.record_observed_tool_result_spill(
-            call_id,
-            tool_name,
-            original,
-            forwarded,
-            in_current_delta,
-        );
+    }
+    fn observation_checkpoint(&self) -> usize {
+        self.excerpts.len()
+    }
+    fn discard_observations_since(&mut self, checkpoint: usize) {
+        self.excerpts.truncate(checkpoint);
     }
 }
 
@@ -180,8 +177,7 @@ impl<'a> ColdSessionPlan<'a> {
             req.render_message_slice_for_outbound(messages, 0, harness),
             optimization,
         );
-        let mut observed_spill =
-            ObservedSpillSink::for_trailing_turn(spill_store, task_guard, messages);
+        let mut observed_spill = ObservedSpillSink::new(spill_store, task_guard, &[], messages);
         let blocks = build_acp_prompt_plan_with_options(
             &outbound,
             &nonce,
@@ -190,6 +186,7 @@ impl<'a> ColdSessionPlan<'a> {
             optimization.strip_billing_noise,
             &mut observed_spill,
         )?;
+        observed_spill.finish();
         Ok(Self {
             req,
             messages,

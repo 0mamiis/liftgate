@@ -11,13 +11,14 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - The READMEs show 0.3.21: new clips of the Routing view (a fallback stage added, simulated and committed, then a request moved after a quota error traced), the Providers and Scheduler views, `lg route` and `lg trace` in the terminal and the `lg` command center, the other dashboard clips recorded again, and route graphs in the feature list, the quick start and how a request is routed. Each clip says where it comes from.
-- Spilled tool-output diffs are surfaced directly across the dashboard: the Tool Calls stream shows before/after byte sizes on spilled rows, the inspector places the spill diff and side-by-side comparison above the input script with the persisted spill filename and a cross-link to Context rewrites, Overview's Elastic I/O card and request drawer jump straight to spilled diffs, and Context captures index `spill_count`, filter by spilled turns, and keep spilled tool-call details alongside rewrites.
+- Open a spilled Tool Calls row to compare its original and forwarded output. Overview links each request to its own spill diffs, and Context can filter captures by spill count. Historical replays keep their own rewrites without overwriting the live call or duplicating its full details.
 
 ### Fixed
 
 - `lg trace --instance <id>` and `GET /api/traces?instance=<id>` list every request that tried the instance, as documented, including ones that failed over from it to another instance; they used to match only the instance that ended the request.
-- Warm Antigravity ACP turns and resumed MCP tool continuations scale their pre-first-activity watchdog budget with the session's resident context tokens and extended-thinking tier (and re-arm per substep) instead of sizing only the single-turn delta at a flat 60 s, preventing long-context high-reasoning steps from prematurely retiring warm sessions onto fresh cold sessions.
-- Outbound tool-result spills outside the suspended MCP reply loop (cold-session archival truncations, warm XML/unwound ACP turns, and native HTTP compactions) now record `forwarded_output` in `ToolCallStore` and `tool_result_spilled` diffs in full-context captures.
+- Warm ACP turns and resumed MCP tool calls allow more time for the first activity when the session already holds a large context. A genuinely silent warm request can still replay once; answering an internal tool does not re-arm that watchdog in the same HTTP step.
+- Full-context capture records forwarded tool-result excerpts from native HTTP and ACP prompt compaction as well as suspended MCP replies.
+- `lg cx` lets Codex restore a saved thread's provider instead of forcing `agy` on attach. Both `openai` and `agy` send inference to the selected Liftgate endpoint with gateway credentials. A Responses WebSocket probe can fall back to HTTP streaming without starting another thread.
 
 ## [0.3.21] - 2026-12-07
 

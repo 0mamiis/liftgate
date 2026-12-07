@@ -137,18 +137,12 @@ pub(super) fn is_high_reasoning_step(
 ) -> bool {
     use liftgate_types::canonical::ReasoningEffort;
 
-    if let Some(effort) = reasoning_effort {
-        match effort {
-            ReasoningEffort::High | ReasoningEffort::XHigh => return true,
-            ReasoningEffort::Low | ReasoningEffort::Medium => {}
-        }
-    }
-    let model = active_model.as_str().to_ascii_lowercase();
-    model.ends_with("-high")
-        || model.ends_with("-xhigh")
-        || model.ends_with("-max")
-        || model.contains("-high-")
-        || model.contains("thinking")
+    let (_, resolved_effort) =
+        liftgate_types::model::strip_model_effort_and_window_tags(active_model.as_str());
+    matches!(
+        reasoning_effort.or(resolved_effort),
+        Some(ReasoningEffort::High | ReasoningEffort::XHigh)
+    )
 }
 
 /// Maximum silent wait before an ACP step emits any meaningful generation, tool, or error frame.

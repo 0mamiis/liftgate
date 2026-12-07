@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -13,10 +13,9 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { ProseBlock } from "@/components/CodeBlock";
 import { CopyButton } from "@/components/CopyButton";
-import { DiffBlock, sizeChange } from "@/components/ContextRewrites";
-import { RouteFlow, ToolGlyph, ToolInputView, ToolOutputView } from "@/components/ToolExchange";
+import { ToolResultComparison } from "@/components/ToolResultComparison";
+import { RouteFlow, ToolGlyph, ToolInputView } from "@/components/ToolExchange";
 import { Button, Figure, HarnessBadge, Latency, Note, Pill, Segmented } from "@/components/ui";
 import { useGateway } from "@/hooks/gateway";
 import { useRevisionResource } from "@/hooks/useResource";
@@ -104,19 +103,6 @@ function previewDetail(record: ToolCallRecord): ToolCallDetail {
   };
 }
 
-function extractSpillPath(forwarded: string | null): string | null {
-  if (!forwarded) return null;
-  const match =
-    /(?:saved (?:locally )?at|with path) `([^`\n]+)`/i.exec(forwarded) ??
-    /`([^`\n]*spills\/[^`\n]+|[a-z0-9-]+-[0-9a-f]{16}\.[a-z0-9]+)`/i.exec(forwarded);
-  return match?.[1] ?? null;
-}
-
-function basenameOf(path: string): string {
-  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return idx >= 0 ? path.slice(idx + 1) : path;
-}
-
 /**
  * Everything about one tool call: the route it took, what went in, what came
  * back. Renders without chrome so it can sit in a docked pane or a sheet.
@@ -150,14 +136,6 @@ export function ToolCallInspector({
     `${record.status}|${record.revision}`,
   );
   const [argView, setArgView] = useState<"client" | "wire">("client");
-  const [outView, setOutView] = useState<"raw" | "diff" | "split" | "forwarded">(
-    record.output_spilled ? "diff" : "raw",
-  );
-  const outputSectionRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (record.output_spilled) setOutView("diff");
-  }, [record.output_spilled]);
-
   const full = detail.status === "ready" ? detail.data : null;
   const shown = full ?? previewDetail(record);
   const loading = full === null && (detail.status === "loading" || detail.status === "idle");
@@ -169,25 +147,12 @@ export function ToolCallInspector({
   const showWire = unwrapped && argView === "wire";
   const inputRaw = showWire ? shown.wire_arguments : (shown.client_arguments ?? shown.wire_arguments);
   const inputTool = showWire ? record.wire_tool_name : displayToolName(record);
-  const failed = isFailure(record);
-  const primaryOutputText = shown.output_blocks
-    .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
   const forwardedOutput = full?.forwarded_output ?? null;
-  const hasForwardedDiff =
-    forwardedOutput !== null && forwardedOutput !== primaryOutputText;
-  const effectiveOutView = hasForwardedDiff ? outView : "raw";
   const forwardedBytes =
     full?.forwarded_output_bytes ??
     record.forwarded_output_bytes ??
     (forwardedOutput !== null ? byteLength(forwardedOutput) : null);
-  const spillChange =
-    (hasForwardedDiff || record.output_spilled) && forwardedBytes !== null
-      ? sizeChange(record.output_bytes, forwardedBytes)
-      : null;
-  const spillPath = extractSpillPath(forwardedOutput);
-  const imageBlocks = shown.output_blocks.filter((b) => b.type === "image");
+  const resultTask = record.result_task_id;
 
   const inputSection = (
     <>
@@ -215,65 +180,7 @@ export function ToolCallInspector({
     </>
   );
 
-  const outputSection = (
-    <section ref={outputSectionRef} className="flex min-w-0 flex-col gap-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <h3 className="lg-section-title m-0">{t.output}</h3>
-          {forwardedBytes !== null && (hasForwardedDiff || record.output_spilled) && (
-            <span className="lg-num text-[12px] text-fg-3">
-              {formatBytes(record.output_bytes)} → {formatBytes(forwardedBytes)}
-              {spillChange && (
-                <span className={spillChange.shrank ? "ml-1.5 text-ok-fg" : "ml-1.5 text-warn-fg"}>
-                  {spillChange.shrank ? "−" : "+"}
-                  {spillChange.pct}
-                </span>
-              )}
-            </span>
-          )}
-        </div>
-        {hasForwardedDiff && record.status !== "pending" && (
-          <Segmented<"diff" | "split" | "forwarded" | "raw">
-            ariaLabel={t.outputView}
-            value={effectiveOutView}
-            onChange={setOutView}
-            options={[
-              { value: "diff", label: t.outDiff },
-              { value: "split", label: t.outSplit },
-              { value: "forwarded", label: t.outForwarded },
-              { value: "raw", label: t.outOriginal },
-            ]}
-          />
-        )}
-      </div>
-      {record.status === "pending" ? (
-        <p className="lg-hint m-0 flex items-center gap-1.5">
-          <LoaderCircle className="lg-spin h-3.5 w-3.5" />
-          {t.waiting}
-        </p>
-      ) : effectiveOutView === "diff" && forwardedOutput !== null ? (
-        <DiffBlock original={primaryOutputText} rewritten={forwardedOutput} maxHeight={460} />
-      ) : effectiveOutView === "split" && forwardedOutput !== null ? (
-        <div className="grid min-w-0 gap-3 lg:grid-cols-2">
-          <ProseBlock text={primaryOutputText} title={t.outOriginal} maxHeight={460} />
-          <ProseBlock text={forwardedOutput} title={t.outForwarded} maxHeight={460} />
-        </div>
-      ) : effectiveOutView === "forwarded" && forwardedOutput !== null ? (
-        <ToolOutputView
-          toolName={displayToolName(record)}
-          blocks={[
-            { type: "text", bytes: forwardedBytes ?? byteLength(forwardedOutput), text: forwardedOutput },
-            ...imageBlocks,
-          ]}
-          failed={failed}
-        />
-      ) : (
-        <ToolOutputView toolName={displayToolName(record)} blocks={shown.output_blocks} failed={failed} />
-      )}
-      {full?.output_truncated && <p className="lg-hint m-0">{t.outputTruncated}</p>}
-      {full?.forwarded_output_truncated && <p className="lg-hint m-0">{t.forwardedTruncated}</p>}
-    </section>
-  );
+  const outputSection = <ToolResultComparison call={shown} />;
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -313,39 +220,15 @@ export function ToolCallInspector({
             </Pill>
           )}
           {record.output_spilled && (
-            hasForwardedDiff ? (
-              <button
-                type="button"
-                className="lg-pill-btn"
-                title={t.spilledJumpHint}
-                onClick={() => {
-                  setOutView("diff");
-                  outputSectionRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-                }}
-              >
-                <Pill tone="warn" icon={<Scissors />}>
-                  {t.spilled}
-                </Pill>
-              </button>
-            ) : (
-              <Pill tone="warn" icon={<Scissors />} title={t.spilledHint}>
-                {t.spilled}
-              </Pill>
-            )
-          )}
-          {spillPath && (
-            <span className="inline-flex min-w-0 items-center gap-1 text-[11.5px] text-fg-3" title={spillPath}>
-              <span className="lg-num truncate">{basenameOf(spillPath)}</span>
-              <CopyButton value={() => spillPath} label={t.spillFile} />
-            </span>
+            <Pill tone="warn" icon={<Scissors />} title={t.spilledHint}>{t.spilled}</Pill>
           )}
           </div>
-          {record.output_spilled && onOpenContextSpills && (
+          {record.output_spilled && resultTask && onOpenContextSpills && (
             <Button
               size="sm"
               variant="ghost"
               title={t.openContextDiffHint}
-              onClick={() => onOpenContextSpills(record.task_id)}
+              onClick={() => onOpenContextSpills(resultTask)}
             >
               <GitCompare />
               {t.openContextDiff}

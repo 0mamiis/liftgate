@@ -962,7 +962,7 @@ async fn mcp_resumed_continuation_silent_first_token_stall_replays_onto_fresh_se
         .to_owned();
 
     // Resumed continuation (`previous_response_id: resp1_id`) stalls on `sess_1` after receiving
-    // tool result -> watchdog retires `sess_1` at 60s and cold-replays full history onto `sess_2`!
+    // The resumed worker remains silent through its context-aware budget, then replays once.
     let r2 = post_turn(
         &app,
         "/v1/responses",

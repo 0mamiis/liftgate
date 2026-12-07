@@ -64,6 +64,7 @@ fn pending_call_completes_by_any_prefixed_id_and_tracks_sizes() {
 
     let done = store.complete(
         "toolu_abc123",
+        "reply",
         ToolCallOutcome::from_client(
             "Script completed\nWall time 0.1 seconds\nOutput:\nsrc\n",
             false,
@@ -108,7 +109,7 @@ fn script_failures_without_error_flag_are_still_errors() {
         true,
     );
     assert_eq!(traceback.error_kind, Some(ToolCallErrorKind::ToolError));
-    let _ = store.complete("call_eval", traceback, 2);
+    let _ = store.complete("call_eval", "reply", traceback, 2);
     assert_eq!(
         store.detail("call_eval").and_then(|d| d.record.error_kind),
         Some(ToolCallErrorKind::ScriptException),
@@ -209,6 +210,7 @@ fn peer_supplied_labels_are_capped_and_charged_to_the_budget() {
     assert_eq!(store.is_pending(&format!("call_{huge}")), Some(true));
     assert!(store.complete(
         &format!("call_{huge}"),
+        "reply",
         ToolCallOutcome::local("ok".to_owned(), ToolCallStatus::Ok, None),
         1_200,
     ));
@@ -234,7 +236,12 @@ fn oversized_fields_are_clipped_and_flagged() {
         .map(|i| format!("line {i}\n"))
         .collect::<String>();
     store.begin(&ctx(), 0, start("call_big", &huge), 1);
-    let _ = store.complete("call_big", ToolCallOutcome::from_client(&huge, false), 2);
+    let _ = store.complete(
+        "call_big",
+        "reply",
+        ToolCallOutcome::from_client(&huge, false),
+        2,
+    );
     let detail = store.detail("call_big").expect("detail");
     assert!(detail.input_truncated && detail.output_truncated);
     assert!(detail.wire_arguments.len() <= 2_048 + 256);
@@ -250,7 +257,12 @@ fn incremental_listing_returns_only_changes_after_since() {
     let first = store.list(None);
     assert_eq!(first.records.len(), 2);
     let since = first.summary.revision;
-    let _ = store.complete("call_a", ToolCallOutcome::from_client("ok", false), 5);
+    let _ = store.complete(
+        "call_a",
+        "reply",
+        ToolCallOutcome::from_client("ok", false),
+        5,
+    );
     let delta = store.list(Some(since));
     assert_eq!(delta.records.len(), 1);
     assert_eq!(
@@ -299,7 +311,7 @@ fn trailing_results_complete_pending_calls_with_their_images() {
     let mut s = start("call_shot", "{}");
     s.is_orchestrator = false;
     store.begin(&ctx(), 0, s, 10);
-    assert_eq!(store.complete_from_messages(&messages, 20), 1);
+    assert_eq!(store.complete_from_messages("reply", &messages, 20), 1);
     let detail = store.detail("call_shot").expect("detail");
     assert!(
         detail.record.output_sanitized,
@@ -401,11 +413,11 @@ fn record_forwarded_output_retains_post_spill_text_and_tracks_bytes() {
             is_error: false,
         }],
     }];
-    assert_eq!(store.complete_from_messages(&messages, 25), 1);
+    assert_eq!(store.complete_from_messages("reply", &messages, 25), 1);
     let before_bytes = store.summary().stored_bytes;
 
     let forwarded = "line\n... [Gateway truncated tool_result:Read] ...\nline\n";
-    assert!(store.record_forwarded_output("call_spill_1", Some(forwarded), true));
+    assert!(store.record_forwarded_output("call_spill_1", "reply", Some(forwarded), true));
     let detail = store.detail("call_spill_1").expect("detail");
     assert!(detail.record.output_spilled);
     assert_eq!(detail.forwarded_output.as_deref(), Some(forwarded));
@@ -414,6 +426,13 @@ fn record_forwarded_output_retains_post_spill_text_and_tracks_bytes() {
     assert_eq!(store.summary().stored_bytes, before_bytes + forwarded.len());
     // Idempotent repeat does not bump revision or double-charge bytes.
     let rev = store.summary().revision;
-    assert!(!store.record_forwarded_output("call_spill_1", Some(forwarded), true));
+    assert!(!store.record_forwarded_output("call_spill_1", "reply", Some(forwarded), true));
+    assert!(!store.record_forwarded_output(
+        "call_spill_1",
+        "history-replay",
+        Some("other excerpt"),
+        true
+    ));
+    assert_eq!(detail.record.result_task_id.as_deref(), Some("reply"));
     assert_eq!(store.summary().revision, rev);
 }

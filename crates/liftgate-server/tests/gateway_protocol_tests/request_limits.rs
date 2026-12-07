@@ -42,6 +42,27 @@ async fn pre_body_auth_payload_caps_and_aggregate_memory_budgets_hold() {
     };
     let app = build_router(state.clone());
 
+    // The built-in Codex provider probes WebSocket on resume. Negotiate HTTP/SSE
+    // only after authentication, without starting a turn or changing the launch route.
+    for (token, expected) in [
+        ("wrong", StatusCode::UNAUTHORIZED),
+        ("secret-gate-key", StatusCode::UPGRADE_REQUIRED),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/l/codex/test/p/agy/v1/responses")
+                    .header("upgrade", "websocket")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+
     // 1. Unauthenticated requests must be rejected BEFORE polling a single body frame.
     for uri in ["/v1/responses", "/v1/messages", "/v1/messages/count_tokens"] {
         let polled = Arc::new(AtomicBool::new(false));

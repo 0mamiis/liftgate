@@ -329,30 +329,6 @@ impl ActiveTaskGuard {
     ) -> Option<PendingContextCapture> {
         let capture = self.text_capture.as_ref()?;
         let diag = diagnostics?;
-        let TurnTextCapture {
-            reasoning,
-            output,
-            reasoning_truncated,
-            output_truncated,
-            tool_result_rewrites,
-            tool_result_rewrite_bytes: _,
-            forwarded_tools,
-            injected_system,
-            structure_truncated,
-        } = {
-            let mut buf = match capture.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            std::mem::take(&mut *buf)
-        };
-        let spilled_call_ids: Vec<String> = tool_result_rewrites
-            .iter()
-            .filter(|rw| rw.spilled)
-            .map(|rw| rw.call_id.clone())
-            .collect();
-        let selection =
-            TurnCallSelection::with_extra_calls(&self.task_id, diag.messages, &spilled_call_ids);
         let (
             slot,
             ticket,
@@ -364,7 +340,7 @@ impl ActiveTaskGuard {
             // A turn that completes while carrying errored tool calls (results answered with an
             // error, preflight rejections) is kept like a failed turn.
             let tool_errors = if guard.context_store.captures_failures() {
-                guard.tool_calls.error_count_for_task(&selection)
+                guard.tool_calls.error_count_for_task(&self.task_id)
             } else {
                 0
             };
@@ -395,12 +371,9 @@ impl ActiveTaskGuard {
                 );
                 return None;
             };
-            let include_tool_calls = error.is_some()
-                || tool_errors > 0
-                || (!spilled_call_ids.is_empty() && guard.context_store.is_capturing());
-            let tool_calls = if include_tool_calls {
+            let tool_calls = if error.is_some() || tool_errors > 0 {
                 guard.tool_calls.details_for_task(
-                    &selection,
+                    &self.task_id,
                     MAX_FAILURE_TOOL_CALLS,
                     MAX_FAILURE_TOOL_CALL_BYTES,
                 )
@@ -417,6 +390,17 @@ impl ActiveTaskGuard {
             )
         };
         let (tool_calls, tool_calls_truncated) = tool_calls;
+        let TurnTextCapture {
+            reasoning,
+            output,
+            reasoning_truncated,
+            output_truncated,
+            tool_result_rewrites,
+            forwarded_tools,
+            injected_system,
+            structure_truncated,
+            ..
+        } = std::mem::take(&mut *capture.lock().unwrap_or_else(|p| p.into_inner()));
         let request = build_full_request_payload(
             &self.task_id,
             now_ms,

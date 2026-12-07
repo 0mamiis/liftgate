@@ -322,10 +322,10 @@ pub(super) fn build_mcp_tool_replies_with_policy(
                 did_spill,
             );
         }
-        telemetry.finish_client_tool_call(
+        task_guard.finish_client_tool_call(
             &pending.call_id,
             &raw_out,
-            Some(&sanitized),
+            &sanitized,
             effective_is_error,
             did_spill,
             result_images
