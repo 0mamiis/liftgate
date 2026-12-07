@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 
 - The READMEs show 0.3.21: new clips of the Routing view (a fallback stage added, simulated and committed, then a request moved after a quota error traced), the Providers and Scheduler views, `lg route` and `lg trace` in the terminal and the `lg` command center, the other dashboard clips recorded again, and route graphs in the feature list, the quick start and how a request is routed. Each clip says where it comes from.
 
+### Fixed
+
+- `lg trace --instance <id>` and `GET /api/traces?instance=<id>` list every request that tried the instance, as documented, including ones that failed over from it to another instance; they used to match only the instance that ended the request.
+
 ## [0.3.21] - 2026-12-07
 
 ### Added

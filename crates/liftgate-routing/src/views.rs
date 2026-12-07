@@ -594,10 +594,10 @@ impl Routing {
                     .as_ref()
                     .is_none_or(|s| t.session.as_ref() == Some(s))
                     && filter.route.as_ref().is_none_or(|r| &t.graph.id == r)
-                    && filter
-                        .instance
-                        .as_ref()
-                        .is_none_or(|i| t.result.instance.as_ref() == Some(i))
+                    && filter.instance.as_ref().is_none_or(|i| {
+                        // Every instance the request tried, not only the one that ended it.
+                        t.result.instance.as_ref() == Some(i) || t.attempted().any(|a| a == i)
+                    })
                     && filter.status.is_none_or(|s| t.result.status == s)
                     && filter.before_ms.is_none_or(|b| t.started_ms < b)
             })
