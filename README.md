@@ -59,21 +59,31 @@ and a web dashboard.
    it. These records, the failures above all, are what point 2 is refined
    from, and each refinement produces the records for the next: a continuous
    recursive self-improvement (RSI) loop ([dashboard](docs/usage.md#dashboard)).
-
-Sessions stay on the provider they started on, and a `429` comes back on the
-model you asked for instead of being retried on another model or provider
-([providers](docs/providers.md)).
+4. **Routing you decide and can read back.** Route graphs pool instances side
+   by side (plans, keys or accounts, by weight, in order, by load or by
+   remaining quota) and chain fallbacks that take a request on an error class
+   you name, such as `quota_exhausted`. Bind a graph to a harness or name one
+   per launch. Each session keeps the instance it got, changes wait in a draft
+   until you commit them, and every request leaves a trace of where it went and
+   why. Without a fallback you set up, a `429` comes back on the model you
+   asked for instead of being retried elsewhere. Agents can read and tune their
+   own session's routing over REST or MCP
+   ([route graphs](docs/providers.md#route-graphs), [routing API](docs/api.md#routing-api)).
 
 ## See it in action
 
-Real recordings: each harness was started with `lg` in a small demo
-repository, given one task and routed to Grok 4.7 (`-P grok-acp`). Sped-up
-stretches carry a speed badge in the top-right corner.
+The harness sessions and `lg top` are real recordings: each harness was
+started with `lg` in a small demo repository, given one task and routed to
+Grok 4.7 (`-P grok-acp`); sped-up stretches carry a speed badge in the
+top-right corner. The command center, `lg route` and Routing clips run on a
+gateway built from this repository, with API instances pointed at a local
+stand-in upstream and scripted clients sending the traffic. The other dashboard clips play the dashboard's built-in demo data.
+[`scripts/readme-demo`](scripts/readme-demo) records them all again.
 
 ### `lg` in the terminal
 
 <p align="center">
-  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="Running lg opens the command center menu; lg m -i filters and picks the default model, lg provider lists providers and their readiness, and lg st shows gateway health, the session pool and token metrics.">
+  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="Running lg opens the command center menu; lg m -i filters the models every instance serves, and lg session list shows live sessions with their harness, route graph and instance.">
 </p>
 
 <details>
@@ -99,6 +109,27 @@ with their cache hit rate, a per-turn inspector and the model catalog.
 
 </details>
 
+### Route graphs: where each request goes, and why
+
+Pool instances, chain a fallback, bind the graph to a harness, then follow each
+request from the CLI or the dashboard's **Routing** view. Here the `coding`
+graph gets a fallback stage, a simulated quota error shows where a request
+would go, the change is committed, and a live request that `openai-team`
+refused for quota is traced to the instance that served it.
+
+<p align="center">
+  <img src="assets/readme/demo/web-routing.gif" width="100%" alt="The Routing view wires Codex, Claude Code and OpenCode through the gateway to their instances; the coding graph gets an openai-backup fallback stage, a simulation with openai and openai-team out of quota ends on openai-backup, the change is committed, and a trace shows a request moved from openai-team to openai after a quota error.">
+</p>
+
+<details>
+<summary>The same from the terminal: <code>lg route</code> and <code>lg trace</code></summary>
+
+<p align="center">
+  <img src="assets/readme/demo/lg-route.gif" width="100%" alt="lg provider lists the instances; lg route add creates a coding graph with openai and openai-team at 70/30 and an openai-backup fallback, lg route bind binds it to Codex, lg route show draws it as a tree with the models it serves, and lg trace lists its requests and shows one that moved from openai-team to openai after a quota error.">
+</p>
+
+</details>
+
 ### Web dashboard: context and traces
 
 The dashboard (`lg ui`, `http://127.0.0.1:8787/`) shows what each harness
@@ -111,14 +142,14 @@ activity, and opens any turn's latency, token mix and tool calls.
 </p>
 
 <details>
-<summary>More clips: Full context trace, Tool calls, Cache and usage</summary>
+<summary>More clips: Full context trace, Tool calls, Cache and usage, Providers, Scheduler</summary>
 
 **Full context** traces a turn through three stages: the raw harness input,
 Liftgate's optimization and the final upstream request. It shows the message
 timeline, where the tokens go, and a diff of every rewrite (**lg rewrites**).
 
 <p align="center">
-  <img src="assets/readme/demo/web-context.gif" width="100%" alt="A captured Oh My Pi turn: the three-stage pipeline shows the system prompt shrinking from 13.0 KB to 772 B and the tools from 11 to 7; the timeline, request structure with diff, lg rewrites and model output tabs follow.">
+  <img src="assets/readme/demo/web-context.gif" width="100%" alt="A captured Oh My Pi turn: the three-stage pipeline shows the harness's 23 tools going upstream as 9; the timeline, the request structure with its tool definitions, lg rewrites (7 rewrites, 71.4 KB sent as 15.5 KB) and model output tabs follow.">
 </p>
 
 **Tool calls** lists every call from every harness with its route (client
@@ -126,7 +157,7 @@ round trip or answered by the gateway), duration, input and output. Patches
 render as diffs and Code Mode scripts with syntax highlighting.
 
 <p align="center">
-  <img src="assets/readme/demo/web-tools.gif" width="100%" alt="The Tool calls view: per-harness scorecards, the I/O skyline, the call stream filtered to patches and then CodeMode, and an inspector showing a patch diff and a Python eval script with its output.">
+  <img src="assets/readme/demo/web-tools.gif" width="100%" alt="The Tool calls view: per-harness scorecards, the I/O skyline, the call stream filtered to patches and then CodeMode, and an inspector showing an apply_patch the gateway's preflight rejected, with its diff, and a Codex exec script that batches shell commands and a patch.">
 </p>
 
 **Cache and usage** keeps low-hit turns with the reason the cache missed and
@@ -134,6 +165,22 @@ breaks usage and cost down by day, model and provider.
 
 <p align="center">
   <img src="assets/readme/demo/web-cache-usage.gif" width="100%" alt="The Cache view filters low-hit records by cause and opens one with its routing and context composition; the Usage view shows daily cost, tokens and cache hits, the token mix, and per-provider and per-model totals.">
+</p>
+
+**Providers** wires each provider's instances from the gateway with their live
+requests: sign-in, forks that share an account, plan quota, every model with
+its price and a test that streams the answer, and the default provider.
+
+<p align="center">
+  <img src="assets/readme/demo/web-providers.gif" width="100%" alt="The Providers view: three Antigravity instances wired from the gateway, Codex with its plan quota, Anthropic with its API key, an instance's models with a test answer streaming in, and the Add provider dialog.">
+</p>
+
+**Scheduler** runs the background jobs on one timing wheel (quota warming,
+idle-session cleanup, auto-update) and shows each job's next run, last result
+and why a run failed.
+
+<p align="center">
+  <img src="assets/readme/demo/web-scheduler.gif" width="100%" alt="The Scheduler view: a 3D timing wheel with jobs standing on their slots, a quota job and the auto-update job opened with their schedule and results, the failures list, and the wheel settings.">
 </p>
 
 </details>
@@ -236,6 +283,13 @@ lg provider login openai         # store an API key (hidden prompt) and test it
 lg cx -P openai@passthrough      # Codex on OpenAI, context forwarded verbatim
 lg provider use anthropic        # default for new sessions; running ones stay put
 
+lg route add coding --member agy=70 --member codex-app-server=30 --fallback anthropic --commit
+lg route bind codex coding --commit   # Codex sessions use the graph; others keep the default
+lg route show coding             # the graph as a tree, its models and bindings
+lg trace --follow                # where each request went, and why
+lg session list                  # live sessions, their graph and instance
+lg cx --mcp                      # Codex can read and tune its own routing over MCP
+
 lg top                           # terminal dashboard: turns, sessions, models, logs
 lg ui                            # web dashboard
 lg st                            # gateway health, session pool, token totals
@@ -258,8 +312,10 @@ source checkout, `./run-gateway.{sh,cmd}` builds and starts the gateway.
 </picture>
 
 Standard LLM APIs are stateless: every request carries the whole
-conversation. Liftgate picks the provider for each request (explicit route,
-then session pin, then default) and adapts the context to it. On a CLI
+conversation. Liftgate routes each request by a route graph (an explicit
+target first, then the session's own graph, the graph its harness is bound to,
+and the default graph, which pools every instance you set up) and adapts the
+context to the instance it picks. On a CLI
 provider (`agy acp`, `codex app-server`, `grok`) it reuses a warm session and
 sends only the new turn; on an HTTP API it replays the state the API needs,
 such as response history and thought signatures. Upstream events stream back

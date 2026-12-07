@@ -32,17 +32,16 @@ Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其�
 1. **订阅变成安全的 API。** Liftgate 像编辑器一样驱动 Antigravity、Codex 或 Grok Build 订阅的官方智能体 CLI（`agy acp`、`codex app-server`、`grok agent stdio`），Harness 看到的就是一个标准 API。订阅凭据始终留在 CLI 内部，CLI 运行在空目录而不是你的项目里，工具调用都在 Harness 中按其自身权限执行，全程不做任何逆向（[为什么是 ACP](docs/architecture.md#why-acp)）。
 2. **每个模型在每个 Harness 中都以最佳状态运行。** Liftgate 精简臃肿的系统提示词，把超大工具目录折叠为可检索的命名空间入口，引导各 Harness 的 Code Mode（Codex `exec`、OpenCode `execute`、Oh My Pi `eval`、Pi `codemode`、DeepSeek Harness `run_code`），并在 Harness 执行前修复出错的脚本与补丁。各 Provider 的特殊要求也一并处理，例如 Anthropic 缓存断点、Gemini 思考签名和 `previous_response_id` 历史。`passthrough` 模式原样转发上下文，方便对比（[优化模式](docs/providers.zh-CN.md#优化模式)）。
 3. **全链路追踪驱动持续进化。** 每次工具调用都连同输入、输出和错误一起记录；失败的轮次以及含失败工具调用的轮次会保留完整请求；开启完整上下文捕获后，每一轮都按 Harness 原始输入、Liftgate 改写后、Provider 实际收到的三种形态保存。第 2 点的优化正是依据这些记录（尤其是失败记录）打磨的，每次改进又会产生下一轮的记录，形成持续的递归自我改进（RSI）循环（[监控面板](docs/usage.zh-CN.md#监控面板)）。
-
-会话始终留在它开始时的 Provider 上；遇到 `429` 时直接在你请求的模型上返回，不会换个模型或 Provider 重试（[Provider 指南](docs/providers.zh-CN.md)）。
+4. **路由由你决定，也看得见。** 路由图把多个实例并列成池（多个订阅、密钥或账号，按权重、按顺序、按负载或按剩余额度分配），并串起兜底层，在你指定的错误类别（例如 `quota_exhausted`）出现时接手请求。路由图可以绑定到某个 Harness，也可以在启动时单独指定。每个会话留在它分到的实例上，改动先放在草稿里、提交后才生效，每个请求都留下去了哪里、为什么去的轨迹。没有你设置的兜底时，`429` 直接在你请求的模型上返回，不会换到别处重试。智能体也能通过 REST 或 MCP 读取并调整自己会话的路由（[路由图](docs/providers.zh-CN.md#路由图)、[路由 API](docs/api.md#routing-api)）。
 
 ## 实际效果
 
-以下都是真实录制：在一个小型演示仓库中用 `lg` 启动各个 Harness，交给它一个任务，并路由到 Grok 4.7（`-P grok-acp`）。加速播放的片段会在右上角标出倍速。
+各 Harness 会话与 `lg top` 是真实录制：在一个小型演示仓库中用 `lg` 启动各个 Harness，交给它一个任务，并路由到 Grok 4.7（`-P grok-acp`）；加速播放的片段会在右上角标出倍速。快捷控制中心、`lg route` 与路由页片段运行在用本仓库构建的网关上，API 实例指向本地的模拟上游，由脚本化的客户端发送流量。其余监控面板片段播放的是面板内置的演示数据。[`scripts/readme-demo`](scripts/readme-demo) 可以重新录制全部片段。
 
 ### 终端里的 `lg`
 
 <p align="center">
-  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="运行 lg 打开快捷控制中心；lg m -i 筛选并选择默认模型，lg provider 列出各 Provider 及其就绪状态，lg st 显示网关健康状态、会话池与 Token 统计。">
+  <img src="assets/readme/demo/lg-menu.gif" width="100%" alt="运行 lg 打开快捷控制中心；lg m -i 筛选各实例提供的模型，lg session list 列出活跃会话及其 Harness、路由图和实例。">
 </p>
 
 <details>
@@ -67,6 +66,23 @@ Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其�
 
 </details>
 
+### 路由图：每个请求去了哪里、为什么
+
+把实例并列成池、串起兜底层、绑定到 Harness，然后在 CLI 或监控面板的**路由**页跟踪每个请求。片段中给 `coding` 路由图加上兜底层，用模拟的额度错误查看请求会去哪里，提交改动，再顺着轨迹看一个被 `openai-team` 以额度不足拒绝的真实请求最终由哪个实例完成。
+
+<p align="center">
+  <img src="assets/readme/demo/web-routing.zh-CN.gif" width="100%" alt="路由页：Codex、Claude Code 与 OpenCode 经网关连到各自的实例；coding 路由图加上 openai-backup 兜底层，模拟 openai 与 openai-team 额度用尽后落到 openai-backup，提交改动，轨迹显示一个请求在额度错误后从 openai-team 转到 openai。">
+</p>
+
+<details>
+<summary>在终端里做同样的事：<code>lg route</code> 与 <code>lg trace</code></summary>
+
+<p align="center">
+  <img src="assets/readme/demo/lg-route.gif" width="100%" alt="lg provider 列出各实例；lg route add 创建 coding 路由图，openai 与 openai-team 按 70/30 分配并以 openai-backup 兜底，lg route bind 把它绑定到 Codex，lg route show 以树形展示它及其提供的模型，lg trace 列出它的请求，并展示一个在额度错误后从 openai-team 转到 openai 的请求。">
+</p>
+
+</details>
+
 ### Web 监控面板：上下文与链路追踪
 
 监控面板（`lg ui`，`http://127.0.0.1:8787/`）展示每个 Harness 发送了什么、Liftgate 改了什么、最终发给 Provider 的又是什么。**总览**实时显示各 Harness 正在执行的轮次，用图表展示缓存命中率与工具调用活动，并可打开任一轮次查看延迟、Token 构成与工具调用。
@@ -76,24 +92,36 @@ Liftgate 是运行在本机的网关，位于编码智能体（Harness）与其�
 </p>
 
 <details>
-<summary>更多片段：完整上下文追踪、工具调用、缓存与用量</summary>
+<summary>更多片段：完整上下文追踪、工具调用、缓存与用量、Provider、后台调度</summary>
 
 **完整上下文**按三段展示一轮的上下文：Harness 原始输入、Liftgate 的优化、最终发往上游的请求，并给出消息时间线、Token 分布，以及每处改写的差异对比（**lg 改写**）。
 
 <p align="center">
-  <img src="assets/readme/demo/web-context.zh-CN.gif" width="100%" alt="一条 Oh My Pi 轮次的完整上下文：三段式流转显示系统提示词从 13.0 KB 精简到 772 B、工具从 11 个减到 7 个；随后依次是时间线、带差异对比的请求结构、lg 改写与模型输出。">
+  <img src="assets/readme/demo/web-context.zh-CN.gif" width="100%" alt="一条 Oh My Pi 轮次的完整上下文：三段式流转显示 Harness 的 23 个工具发往上游时变为 9 个；随后依次是时间线、含工具定义的请求结构、lg 改写（7 处改写，71.4 KB 转发为 15.5 KB）与模型输出。">
 </p>
 
 **工具调用**列出所有 Harness 的每次调用，包括路由（客户端往返或由网关直接应答）、耗时、输入和输出；补丁以差异展示，Code Mode 脚本带语法高亮。
 
 <p align="center">
-  <img src="assets/readme/demo/web-tools.zh-CN.gif" width="100%" alt="工具调用页：各 Harness 的统计卡片、I/O 天际线、先后筛选补丁与 CodeMode 的调用流，以及展示补丁差异和 Python eval 脚本输出的详情面板。">
+  <img src="assets/readme/demo/web-tools.zh-CN.gif" width="100%" alt="工具调用页：各 Harness 的统计卡片、I/O 天际线、先后筛选补丁与 CodeMode 的调用流，以及详情面板：一个被网关预检拒绝的 apply_patch 及其差异，和一段批量执行 Shell 命令与补丁的 Codex exec 脚本。">
 </p>
 
 **缓存与用量**保留低命中轮次及缓存未命中的原因，并按天、模型和 Provider 统计用量与费用。
 
 <p align="center">
   <img src="assets/readme/demo/web-cache-usage.zh-CN.gif" width="100%" alt="缓存页按原因筛选低命中记录，并打开一条查看其路由与上下文构成；用量页展示每日费用、Token 与缓存命中、Token 构成，以及按 Provider 和模型的汇总。">
+</p>
+
+**Provider** 页把每个 Provider 的实例从网关连出来，显示进行中的请求：登录、共享账号的 Fork、订阅额度、每个模型及其价格和流式返回回答的测试，以及默认 Provider。
+
+<p align="center">
+  <img src="assets/readme/demo/web-providers.zh-CN.gif" width="100%" alt="Provider 页：网关连出三个 Antigravity 实例，Codex 及其订阅额度，使用 API 密钥的 Anthropic，一个实例的模型列表与流式返回的测试回答，以及添加 Provider 对话框。">
+</p>
+
+**后台调度**在同一个时间轮上运行后台任务（额度预热、空闲会话清理、自动升级），并显示每个任务的下次执行、最近结果和失败原因。
+
+<p align="center">
+  <img src="assets/readme/demo/web-scheduler.zh-CN.gif" width="100%" alt="后台调度页：3D 时间轮上各任务立在所在的槽位上，展开额度任务与自动升级任务查看调度和结果，失败列表，以及时间轮设置。">
 </p>
 
 </details>
@@ -188,6 +216,13 @@ lg provider login openai         # 隐藏输入保存 API 密钥并测试
 lg cx -P openai@passthrough      # Codex 走 OpenAI，上下文原样转发
 lg provider use anthropic        # 新会话的默认 Provider；运行中的会话不变
 
+lg route add coding --member agy=70 --member codex-app-server=30 --fallback anthropic --commit
+lg route bind codex coding --commit   # Codex 会话使用该路由图，其它 Harness 仍用默认
+lg route show coding             # 以树形查看路由图、它提供的模型与绑定
+lg trace --follow                # 每个请求去了哪里、为什么
+lg session list                  # 活跃会话及其路由图与实例
+lg cx --mcp                      # 让 Codex 通过 MCP 读取并调整自己的路由
+
 lg top                           # 终端监控面板：轮次、会话、模型、日志
 lg ui                            # Web 监控面板
 lg st                            # 网关健康、会话池、Token 统计
@@ -208,7 +243,7 @@ lg down                          # 停止后台网关
   <img src="assets/readme/how-it-works-light.zh-CN.svg" width="100%" alt="Codex CLI、Claude Code 与 SDK 以无状态 HTTP 请求访问 Liftgate；Liftgate 负责转换、复用预热会话并流式回传，经 stdio 上的 JSON-RPC 与每会话一个的 agy acp 进程通信，只有 agy 持有访问 Google Antigravity 的凭据。">
 </picture>
 
-标准 LLM API 是无状态的：每次请求都携带完整对话。Liftgate 为每个请求选择 Provider（依次是显式路由、会话粘性、默认值），并据此调整上下文。CLI 类 Provider（`agy acp`、`codex app-server`、`grok`）复用热会话、只发送新一轮；HTTP API 则回放其所需的状态，例如响应历史与思考签名。上游事件以 OpenAI 或 Anthropic 事件流式返回。详见[架构](docs/architecture.md)。
+标准 LLM API 是无状态的：每次请求都携带完整对话。Liftgate 按路由图为每个请求选择实例（依次是显式指定、会话自己的路由图、其 Harness 绑定的路由图，以及汇集你配置的全部实例的默认路由图），并按选中的实例调整上下文。CLI 类 Provider（`agy acp`、`codex app-server`、`grok`）复用热会话、只发送新一轮；HTTP API 则回放其所需的状态，例如响应历史与思考签名。上游事件以 OpenAI 或 Anthropic 事件流式返回。详见[架构](docs/architecture.md)。
 
 ## 文档
 

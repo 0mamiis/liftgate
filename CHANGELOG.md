@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/readme-demo` records the README clips again: the dashboard clips from the dashboard's demo data, and the Routing and `lg` clips from a throwaway gateway with its own state, stand-in upstreams and scripted clients, so no account or real provider is needed ([scripts/readme-demo/README.md](scripts/readme-demo/README.md)).
+
+### Changed
+
+- The READMEs show 0.3.21: new clips of the Routing view (a fallback stage added, simulated and committed, then a request moved after a quota error traced), the Providers and Scheduler views, `lg route` and `lg trace` in the terminal and the `lg` command center, the other dashboard clips recorded again, and route graphs in the feature list, the quick start and how a request is routed. Each clip says where it comes from.
+
 ## [0.3.21] - 2026-12-07
 
 ### Added
