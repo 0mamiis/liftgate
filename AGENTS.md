@@ -12,9 +12,10 @@ Read [`docs/2026-11-09-RUST.md`](docs/2026-11-09-RUST.md) before touching any Ru
 ## Legitimacy & security boundary
 
 - Talk to Antigravity **only** through the official `agy acp --process-per-session --dangerously-skip-permissions` JSON-RPC 2.0 interface over `stdio`, plus the official read-only `agy usage --json` for plan quota (no model turn; signed out it fails, where `agy -p /usage` would open a sign-in).
-- Reach every other provider only through its public API with a key the user supplies, or through its official CLI server (`codex app-server`, `grok agent stdio`) under that CLI's own login.
+- Reach every other provider only through its public API with a key the user supplies, or through its official CLI server (`codex app-server`, `grok agent stdio`) under that CLI's own login. Grok Bot is the one exception (next rule).
+- **Grok Bot exception.** Grok Bot has no public API, so liftgate reaches it as a provider like the others the way the Grok Bot desktop app does: `aiserver.v1.GrokBotService` (Connect RPC on `api2.cursor.sh`), with the protocol read from the app's shipped JavaScript, the person's Cursor sign-in taken from where the app keeps it, and the client headers the app sends.
 - Keys come from an environment variable or the owner-only `0600` `credentials.json` vault, which only `liftgate-provider-registry` reads and writes. They never go on `argv` (the `curl` transport reads its config from `stdin`) and are never returned by any API or log.
-- **Never** reverse-engineer closed binaries, inspect internal credential stores, or bypass authentication gates.
+- **Never** reverse-engineer closed binaries, inspect internal credential stores, or bypass authentication gates, except as the Grok Bot exception allows.
 
 ## Architecture
 
