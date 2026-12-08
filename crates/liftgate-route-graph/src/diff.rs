@@ -181,6 +181,7 @@ pub fn diff_graphs(old: Option<&RouteGraph>, new: Option<&RouteGraph>) -> Option
                 preferred,
                 on_unknown_model,
                 catalog,
+                model_groups,
                 root: _,
                 extra,
             } = old;
@@ -196,6 +197,14 @@ pub fn diff_graphs(old: Option<&RouteGraph>, new: Option<&RouteGraph>) -> Option
                 *on_unknown_model == new.on_unknown_model,
             );
             field("catalog", *catalog == new.catalog);
+            let names: std::collections::BTreeSet<&String> =
+                model_groups.keys().chain(new.model_groups.keys()).collect();
+            for name in names {
+                field(
+                    &format!("model_groups.{name}"),
+                    model_groups.get(name) == new.model_groups.get(name),
+                );
+            }
             field("extra", *extra == new.extra);
             let before = index(old);
             let after = index(new);

@@ -8,7 +8,12 @@ A route graph arranges **instances** (provider instances, by id). It is a JSON d
   "name": "Coding",
   "preferred": "agy",
   "on_unknown_model": "preferred",
-  "catalog": { "qualified": false },
+  "catalog": { "listing": "split" },
+  "model_groups": {
+    "claude-opus-5-5": { "members": [
+      { "instance": "anthropic", "weight": 1 },
+      { "instance": "kiro", "model": "claude-opus-5.5", "weight": 3 } ] }
+  },
   "root": {
     "kind": "chain", "id": "root",
     "stages": [
@@ -45,7 +50,7 @@ At most 64 nodes, 4 levels of nesting and 8 stages per chain; at most 64 graphs.
 
 ### Pools (horizontal)
 
-A pool offers the union of its members' models; a model several members serve is **one** model (a request can still name an instance: `gpt-5.4@codex`; `catalog.qualified` also lists those names).
+A pool offers the union of its members' models; a model several members serve is **one** model, shared out by weight (a request can still name an instance: `gpt-5.4@codex`).
 
 - `select`: `weighted` (default, random by weight), `priority` (first in order), `least_busy` (fewest requests in flight), `quota` (most plan quota left, as the gateway's quota cache last read it: an instance's tightest meter; an answer older than 15 minutes counts as unknown).
 - `stick`: `session` (default: a session keeps the member it got) or `request` (pick for every request; a stateful instance there loses its warm context — validation warns).
@@ -75,6 +80,22 @@ A `route` node uses another graph where it stands, as a member of a pool or as a
 The graph is expanded when this one is compiled: its root takes the node's place with the node's `id`, `weight` and `when`, and the nodes inside keep their ids behind the node's (`fallback:n3`), which is how traces and session bindings name them. A commit to `backup` therefore reaches every graph that uses it, at the same moment.
 
 Graphs may use one another 4 levels deep; a loop (`a` uses `b`, `b` uses `a`) is an error. A graph another graph uses cannot be deleted: `delete_route` names the graphs that use it.
+
+## Model groups
+
+`model_groups` makes one model of several instances' models: `{"<name>": {"label"?, "members": [{"instance", "model"?, "weight"?}]}}`. A request for `<name>` goes to one member, each serving its own `model` (the group's name by default). The graph routes it as it routes any model: pools pick, chains fall back stage by stage, a session keeps its member, cooldowns apply. A member's `weight` (default 1, 0 takes no new sessions) stands in for its node's weight, so it decides the share among members side by side in one `weighted` pool, not between stages. The group takes the name over: an instance that serves a model of that name but is not a member takes none of its requests. `<name>@<instance>` picks one member.
+
+A group can also rename a model or join models the instances name differently. At most 64 groups per graph and 32 members per group, each instance once. Edit groups with `set_model_group` / `remove_model_group` (topic `changesets`). A graph used inside another through a `route` node keeps its groups to itself.
+
+## Model menus
+
+`catalog.listing` decides what harness model menus (`/v1/models`, Codex's catalog) list; requests can name every model either way, and every entry's name ends with its instance (`Claude Opus 5.5 · Kiro Gateway`):
+
+- `split` (default): a model instances share side by side is listed once per instance as `model@instance`, every other model under its own id. An instance in a later stage does not share a model, it only takes it over after a failure, so such a model keeps its own id: `model@instance` pins the instance and never falls back.
+- `merged`: every model once, shared out by weight.
+- `all`: both.
+
+Model groups are always listed, by their name, first. `GET /api/routes/{id}/catalog` returns every entry with `listed`, `qualified` and `group`, and the instances serving it with their `share` (`fallback: true` on one that only takes the model over after a failure). (`catalog.qualified: true`, from earlier versions, reads as `all`.)
 
 ## Transitions and error classes
 
@@ -115,4 +136,4 @@ There is no silent failover: without a transition naming the class, the error re
 
 ## Validation
 
-Errors (refuse a commit): missing or duplicate node ids, unknown instances, empty pools or chains, a weighted pool with no positive weight, too deep / too many nodes / too many stages, a later stage without `when` or with an empty one, bindings to unknown graphs or harnesses, a `route` node naming no graph or an unknown one, graphs that use one another in a loop or more than 4 levels deep. Warnings (allowed): instances not ready, stateful instances in per-request pools, `any` including `invalid_request`, `when` on a first stage, an unknown `preferred`, values this version does not know.
+Errors (refuse a commit): missing or duplicate node ids, unknown instances, empty pools or chains, a weighted pool with no positive weight, too deep / too many nodes / too many stages, a later stage without `when` or with an empty one, bindings to unknown graphs or harnesses, a `route` node naming no graph or an unknown one, graphs that use one another in a loop or more than 4 levels deep, a model group with a bad name, no member, too many members, an instance twice or no positive weight. Warnings (allowed): instances not ready, stateful instances in per-request pools, `any` including `invalid_request`, `when` on a first stage, an unknown `preferred`, values this version does not know, a group member whose instance is not in the graph or does not list its model.

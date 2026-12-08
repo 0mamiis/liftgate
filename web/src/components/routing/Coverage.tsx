@@ -1,11 +1,11 @@
 import type * as React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Note } from "@/components/ui";
-import { errorMessage } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { coverageRows, memberOfLeaf, type RoutingApi, stagesOf } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { GraphCatalog, Op, RouteGraph, RouteNode } from "@/types/routing";
+import type { Op, RouteGraph, RouteNode } from "@/types/routing";
+import { useGraphCatalog } from "./catalog";
 import type { Draft } from "./draft";
 
 /** Column of the coverage matrix: a member of the pool, or an instance of the graph. */
@@ -45,31 +45,11 @@ export function Coverage({
 }): React.JSX.Element {
   const { m } = useI18n();
   const t = m.routing.graph;
-  const [catalog, setCatalog] = useState<GraphCatalog | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { catalog, error } = useGraphCatalog(api, graph, draft, sessionScope);
   const [search, setSearch] = useState("");
   const [single, setSingle] = useState(false);
   const [cell, setCell] = useState<{ model: string; column: CoverageColumn } | null>(null);
   const [weight, setWeight] = useState("");
-  const draftId = draft.view?.id;
-  const version = draft.view?.version;
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = draftId
-      ? api.draftCatalog(draftId, sessionScope ? undefined : graph.id)
-      : sessionScope
-        ? Promise.resolve(null)
-        : api.catalog(graph.id);
-    load.then(
-      (c) => !cancelled && (setCatalog(c), setError(null)),
-      (err: unknown) => !cancelled && setError(errorMessage(err)),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [api, draftId, version, graph.id, sessionScope]);
-
   const rows = useMemo(() => {
     if (!catalog) return [];
     const stages = stagesOf(graph).map((s) => s.node);
@@ -144,7 +124,10 @@ export function Coverage({
             <tbody>
               {rows.map((row) => (
                 <tr key={row.model}>
-                  <td className="lg-num whitespace-nowrap">{row.model}</td>
+                  <td className="lg-num whitespace-nowrap" title={row.group ? t.groupRow : undefined}>
+                    {row.model}
+                    {row.group && <span className="lg-chip ml-2">{m.routing.modelGroups.badge}</span>}
+                  </td>
                   {columns.map((c) => {
                     const share = row.shares[c.id];
                     const off = c.node ? excluded(c.node, row.model) : false;
@@ -152,10 +135,10 @@ export function Coverage({
                       <td key={c.id} className="lg-num">
                         <button
                           type="button"
-                          disabled={!c.node}
+                          disabled={!c.node || row.group}
                           className={cn(
                             "min-w-12 rounded-md px-1.5 py-0.5 text-left",
-                            c.node && "hover:bg-surface-2",
+                            c.node && !row.group && "hover:bg-surface-2",
                             share === undefined && "text-fg-4",
                             off && "line-through",
                           )}

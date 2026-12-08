@@ -628,3 +628,122 @@ fn preserves_heartbeat_and_untagged_host_outputs() -> Result<(), ProtocolError> 
     ]);
     Ok(())
 }
+
+#[test]
+fn codex_catalog_takes_descriptions_visibility_and_efforts_from_each_entry() {
+    let available = vec![
+        AvailableModel {
+            model_id: "claude-opus-5-5".to_owned(),
+            name: "Claude Opus 5.5 · Kiro Gateway + Anthropic Platform".to_owned(),
+        },
+        AvailableModel {
+            model_id: "claude-opus-5-5@anthropic".to_owned(),
+            name: "Claude Opus 5.5 · Anthropic Platform".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-high@agy".to_owned(),
+            name: "Gemini 4 Carbon (High) · Google Antigravity".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-low@agy".to_owned(),
+            name: "Gemini 4 Carbon (Low) · Google Antigravity".to_owned(),
+        },
+        // Instance ids may start with a digit, and the plain ids stay as hidden entries.
+        AvailableModel {
+            model_id: "gemini-4-carbon-low@302ai".to_owned(),
+            name: "Gemini 4 Carbon (Low) · 302.AI".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-high".to_owned(),
+            name: "Gemini 4 Carbon (High)".to_owned(),
+        },
+        AvailableModel {
+            model_id: "gemini-4-carbon-low".to_owned(),
+            name: "Gemini 4 Carbon (Low)".to_owned(),
+        },
+    ];
+    let limits = CodexCatalogLimits {
+        context_window: 500_000,
+        max_context_window: 1_000_000,
+        auto_compact_token_limit: 425_000,
+    };
+    let catalog = build_codex_model_catalog_with_limits(&available, "gpt-6", None, |slug| {
+        let native = !slug.starts_with("gemini");
+        CodexCatalogModel {
+            limits,
+            via: if native {
+                "Anthropic Platform"
+            } else {
+                "Antigravity ACP"
+            }
+            .to_owned(),
+            listed: slug.contains('@'),
+            effort_field: native,
+            order: u32::from(!native),
+            instance: slug.rsplit_once('@').map(|(_, i)| i.to_owned()),
+        }
+    });
+    let entry = |slug: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|m| m.slug == slug)
+            .expect("entry present")
+    };
+    let efforts = |slug: &str| -> Vec<&'static str> {
+        entry(slug)
+            .supported_reasoning_levels
+            .iter()
+            .map(|p| p.effort)
+            .collect()
+    };
+    // Unlisted entries stay as hidden ones, after every listed one.
+    assert_eq!(entry("claude-opus-5-5").visibility, "hide");
+    let mut hidden: Vec<&str> = catalog
+        .models
+        .iter()
+        .skip_while(|m| m.visibility == "list")
+        .map(|m| m.slug.as_str())
+        .collect();
+    hidden.sort_unstable();
+    assert_eq!(
+        hidden,
+        [
+            "claude-opus-5-5",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low"
+        ]
+    );
+    // A hidden model keeps the levels its variants cover.
+    assert_eq!(efforts("gemini-4-carbon-high"), ["low", "high"]);
+    // A provider that takes the effort as a field offers every level.
+    assert_eq!(
+        efforts("claude-opus-5-5@anthropic"),
+        ["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        entry("claude-opus-5-5@anthropic").description,
+        "500k ctx · Anthropic Platform (claude-opus-5-5@anthropic)"
+    );
+    // Effort variants of one instance's model are its levels.
+    assert_eq!(efforts("gemini-4-carbon-high@agy"), ["low", "high"]);
+    assert_eq!(
+        entry("gemini-4-carbon-low@agy").default_reasoning_level,
+        "low"
+    );
+    assert_eq!(
+        entry("gemini-4-carbon-low@302ai").default_reasoning_level,
+        "low"
+    );
+    assert_eq!(efforts("gemini-4-carbon-low@302ai"), ["low"]);
+    // One instance's entries keep the built-in order: `-high` before `-low`.
+    let agy: Vec<&str> = catalog
+        .models
+        .iter()
+        .filter(|m| m.slug.ends_with("@agy"))
+        .map(|m| m.slug.as_str())
+        .collect();
+    assert_eq!(agy, ["gemini-4-carbon-high@agy", "gemini-4-carbon-low@agy"]);
+    // Entries keep the order they are given: the Anthropic one before the agy ones.
+    assert_eq!(catalog.models[0].slug, "claude-opus-5-5@anthropic");
+}

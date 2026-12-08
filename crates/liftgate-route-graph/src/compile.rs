@@ -8,8 +8,8 @@ use liftgate_types::route::RouteId;
 
 use crate::ids::NodeId;
 use crate::model::{
-    AllCooling, MAX_EXPANDED_NODES, MAX_REFERENCE_DEPTH, ModelRule, Node, NodeKind, ReturnPolicy,
-    RouteGraph, Select, Stick, UnknownModel, When, pool_weight,
+    AllCooling, MAX_EXPANDED_NODES, MAX_REFERENCE_DEPTH, ModelGroup, ModelListing, ModelRule, Node,
+    NodeKind, ReturnPolicy, RouteGraph, Select, Stick, UnknownModel, When, pool_weight,
 };
 
 /// A compiled graph.
@@ -21,13 +21,76 @@ pub struct CompiledGraph {
     pub revision: u64,
     pub preferred: Option<ProviderId>,
     pub on_unknown_model: UnknownModel,
-    pub qualified: bool,
+    pub listing: ModelListing,
+    /// The graph's model groups, by name (a graph it refers to keeps its own to itself).
+    groups: BTreeMap<String, CompiledGroup>,
     nodes: Vec<CNode>,
     index: HashMap<NodeId, usize>,
     /// Ids two compiled nodes share (an expanded node and a node of the document, say).
     duplicates: Vec<NodeId>,
     /// The distinct instances of the leaves, in tree order.
     instances: Vec<ProviderId>,
+}
+
+/// A model group as requests are routed with it: each instance once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledGroup {
+    pub name: String,
+    pub label: Option<String>,
+    pub members: Vec<GroupServe>,
+}
+
+/// One member of a [`CompiledGroup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupServe {
+    pub instance: ProviderId,
+    /// The model the instance serves the group with.
+    pub model: String,
+    pub weight: u32,
+}
+
+impl CompiledGroup {
+    fn of(name: &str, group: &ModelGroup) -> Self {
+        let mut members: Vec<GroupServe> = Vec::with_capacity(group.members.len());
+        for member in &group.members {
+            // The first entry of an instance counts; validation reports the others.
+            if members.iter().any(|m| m.instance == member.instance) {
+                continue;
+            }
+            members.push(GroupServe {
+                instance: member.instance.clone(),
+                model: member.model_for(name).to_owned(),
+                weight: member.weight_or_default(),
+            });
+        }
+        Self {
+            name: name.to_owned(),
+            label: group
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned),
+            members,
+        }
+    }
+
+    /// The member on `instance`.
+    #[must_use]
+    pub fn member(&self, instance: &ProviderId) -> Option<&GroupServe> {
+        self.members.iter().find(|m| &m.instance == instance)
+    }
+
+    /// What `node` weighs in its pool for a request of this group: a leaf weighs what its
+    /// instance's member does (nothing when its instance is no member), a pool or chain its
+    /// own weight for the group's name.
+    #[must_use]
+    pub fn weight_of(&self, node: &CNode) -> u32 {
+        match node.instance() {
+            Some(instance) => self.member(instance).map_or(0, |m| m.weight),
+            None => node.weight_for(Some(&self.name)),
+        }
+    }
 }
 
 /// One node of a [`CompiledGraph`].
@@ -140,7 +203,12 @@ impl CompiledGraph {
             revision: graph.revision,
             preferred: graph.preferred.clone().or(preferred_fallback),
             on_unknown_model: graph.unknown_model(),
-            qualified: graph.catalog.qualified,
+            listing: graph.catalog.listing(),
+            groups: graph
+                .model_groups
+                .iter()
+                .map(|(name, group)| (name.clone(), CompiledGroup::of(name, group)))
+                .collect(),
             nodes: Vec::new(),
             index: HashMap::new(),
             duplicates: Vec::new(),
@@ -166,7 +234,8 @@ impl CompiledGraph {
             revision: 0,
             preferred: Some(instance.clone()),
             on_unknown_model: UnknownModel::Preferred,
-            qualified: false,
+            listing: ModelListing::Split,
+            groups: BTreeMap::new(),
             nodes: Vec::new(),
             index: HashMap::new(),
             duplicates: Vec::new(),
@@ -372,6 +441,17 @@ impl CompiledGraph {
             }
         }
         out
+    }
+
+    /// The model group named `model`.
+    #[must_use]
+    pub fn group(&self, model: &str) -> Option<&CompiledGroup> {
+        self.groups.get(model)
+    }
+
+    /// The model groups, by name.
+    pub fn groups(&self) -> impl Iterator<Item = &CompiledGroup> {
+        self.groups.values()
     }
 
     /// The distinct instances of the graph, in tree order.

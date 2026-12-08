@@ -6,7 +6,9 @@ import type {
   FailureStats,
   Fragment,
   GraphCatalog,
+  GroupMember,
   InstanceView,
+  ModelGroup,
   Op,
   Overview,
   RevisionDiff,
@@ -511,6 +513,8 @@ export interface CoverageRow {
   fallback: Record<string, boolean>;
   /** Served by one instance only. */
   single: boolean;
+  /** A model group: its shares are the group's weights, edited with the group. */
+  group: boolean;
 }
 
 /** The coverage of `catalog`: each serve counts in the column `columnOf` names (none: skipped). */
@@ -534,9 +538,79 @@ export function coverageRows(
         else fallback[key] = true;
       }
       const instances = new Set(m.served_by.map((s) => s.instance));
-      return { model: m.id, shares, fallback, single: instances.size <= 1 };
+      return { model: m.id, shares, fallback, single: instances.size <= 1, group: m.group === true };
     })
     .sort((a, b) => a.model.localeCompare(b.model));
+}
+
+/** Each instance's own models in `catalog` (not groups, not `model@instance` entries), sorted. */
+export function modelsByInstance(catalog: GraphCatalog): Record<string, string[]> {
+  const out: Record<string, Set<string>> = {};
+  for (const model of catalog.models) {
+    if (model.qualified || model.group) continue;
+    for (const serve of model.served_by) {
+      (out[serve.instance] ??= new Set()).add(serve.served_as ?? model.id);
+    }
+  }
+  return Object.fromEntries(Object.entries(out).map(([id, models]) => [id, [...models].sort()]));
+}
+
+/** Models several instances share side by side and no group names yet: what a new group can start from. */
+export function sharedModels(catalog: GraphCatalog): string[] {
+  const sharing = (m: GraphCatalog["models"][number]): number =>
+    new Set(m.served_by.filter((s) => !s.fallback).map((s) => s.instance)).size;
+  return catalog.models
+    .filter((m) => !m.qualified && !m.group && sharing(m) > 1)
+    .map((m) => m.id)
+    .sort();
+}
+
+/** A group of every instance that serves `model` in `catalog`, each once with weight 1. */
+export function groupFromModel(catalog: GraphCatalog, model: string): ModelGroup {
+  const entry = catalog.models.find((m) => m.id === model && !m.qualified);
+  const members: GroupMember[] = [];
+  for (const serve of entry?.served_by ?? []) {
+    if (members.some((m) => m.instance === serve.instance)) continue;
+    const served = serve.served_as ?? model;
+    members.push(served === model ? { instance: serve.instance, weight: 1 } : { instance: serve.instance, model: served, weight: 1 });
+  }
+  return { members };
+}
+
+/**
+ * The group as it is sent: rows without an instance dropped, text trimmed, weights whole
+ * numbers. Keys this dashboard does not know stay as they are.
+ */
+export function normalizeGroup(group: ModelGroup): ModelGroup {
+  const members = group.members
+    .filter((m) => m.instance.trim() !== "")
+    .map((m): GroupMember => {
+      const { model, weight, ...rest } = m;
+      const out: GroupMember = { ...rest, instance: m.instance.trim() };
+      if (model?.trim()) out.model = model.trim();
+      if (weight !== undefined && weight !== 1) out.weight = Math.max(0, Math.floor(weight));
+      return out;
+    });
+  const { label, ...rest } = group;
+  return label?.trim() ? { ...rest, label: label.trim(), members } : { ...rest, members };
+}
+
+/** Why a model group cannot be saved. */
+export type GroupProblem = "name" | "taken" | "members" | "duplicate" | "weights";
+
+/**
+ * What keeps `group` (as [`normalizeGroup`] leaves it) from being saved as `name`: a name that
+ * is empty, holds an `@` (it picks a member) or spaces at its ends, or that another group has
+ * (`taken`); no member; an instance twice; no member with a weight above 0.
+ */
+export function groupProblem(name: string, group: ModelGroup, taken: boolean): GroupProblem | null {
+  if (name.trim() === "" || name.trim() !== name || name.includes("@") || name.length > 256) return "name";
+  if (taken) return "taken";
+  const { members } = group;
+  if (members.length === 0) return "members";
+  if (new Set(members.map((m) => m.instance)).size < members.length) return "duplicate";
+  if (members.every((m) => (m.weight ?? 1) <= 0)) return "weights";
+  return null;
 }
 
 /**

@@ -11,6 +11,11 @@ import {
   fragmentSummary,
   freshId,
   graphInstances,
+  groupFromModel,
+  groupProblem,
+  modelsByInstance,
+  normalizeGroup,
+  sharedModels,
   gridOf,
   locate,
   memberOfLeaf,
@@ -149,8 +154,8 @@ test("coverage counts each serve under the member it lies in", () => {
   ];
   const rows = coverageRows(catalog, (s) => memberOfLeaf(members, s.node));
   expect(rows).toEqual([
-    { model: "gemini", shares: { root: 100 }, fallback: {}, single: true },
-    { model: "gpt-5.4", shares: { n3: 70, g1: 30 }, fallback: {}, single: false },
+    { model: "gemini", shares: { root: 100 }, fallback: {}, single: true, group: false },
+    { model: "gpt-5.4", shares: { n3: 70, g1: 30 }, fallback: {}, single: false, group: false },
   ]);
   // A later stage only takes the model over after a failure.
   const staged = coverageRows(catalog, (s) => s.instance, (s) => (s.node === "g1:n2" ? 1 : 0));
@@ -159,7 +164,49 @@ test("coverage counts each serve under the member it lies in", () => {
     shares: { openai: 70 },
     fallback: { "openai-2": true },
     single: false,
+    group: false,
   });
+});
+
+test("model groups start from a shared model and keep only what the API stores", () => {
+  const catalog: GraphCatalog = {
+    route: "default",
+    revision: 1,
+    models: [
+      {
+        id: "claude-opus-5-5",
+        served_by: [
+          { instance: "anthropic", node: "root.anthropic", share: 0.5, ready: true },
+          { instance: "kiro", node: "root.kiro", share: 0.5, ready: true },
+        ],
+        listed: false,
+      },
+      { id: "claude-opus-5-5@kiro", served_by: [{ instance: "kiro", node: "root.kiro", share: 1, ready: true }], qualified: true },
+      { id: "fast", served_by: [{ instance: "kiro", node: "root.kiro", served_as: "claude-haiku-5-5", share: 1, ready: true }], group: true },
+      { id: "gpt-6", served_by: [{ instance: "openai", node: "root.openai", share: 1, ready: true }] },
+    ],
+  };
+  expect(sharedModels(catalog)).toEqual(["claude-opus-5-5"]);
+  expect(modelsByInstance(catalog)).toEqual({ anthropic: ["claude-opus-5-5"], kiro: ["claude-opus-5-5"], openai: ["gpt-6"] });
+  const group = groupFromModel(catalog, "claude-opus-5-5");
+  expect(group).toEqual({ members: [{ instance: "anthropic", weight: 1 }, { instance: "kiro", weight: 1 }] });
+  // What is sent: blank rows dropped, text trimmed, whole weights, unknown keys kept.
+  const sent = normalizeGroup({
+    label: "  ",
+    members: [
+      { instance: "kiro", model: " opus ", weight: 3.7 },
+      { instance: "anthropic", weight: 1, note: "kept" } as never,
+      { instance: " ", weight: 2 },
+    ],
+  });
+  expect(sent).toEqual({ members: [{ instance: "kiro", model: "opus", weight: 3 }, { instance: "anthropic", note: "kept" }] } as never);
+  expect(groupProblem("opus", sent, false)).toBeNull();
+  expect(groupProblem("opus@kiro", sent, false)).toBe("name");
+  expect(groupProblem(" opus", sent, false)).toBe("name");
+  expect(groupProblem("opus", sent, true)).toBe("taken");
+  expect(groupProblem("opus", { members: [] }, false)).toBe("members");
+  expect(groupProblem("opus", { members: [{ instance: "a" }, { instance: "a", weight: 2 }] }, false)).toBe("duplicate");
+  expect(groupProblem("opus", { members: [{ instance: "a", weight: 0 }, { instance: "b", weight: 0 }] }, false)).toBe("weights");
 });
 
 test("a card moved to a new stage keeps its id", () => {

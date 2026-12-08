@@ -11,8 +11,8 @@ use thiserror::Error;
 use crate::fragment::{Axis, Fragment};
 use crate::ids::{IdAllocator, NodeId};
 use crate::model::{
-    AllCooling, AutoMembers, ModelRule, Node, NodeKind, ReturnPolicy, RouteGraph, RoutingConfig,
-    Select, Stick, UnknownModel, When, is_known_harness,
+    AllCooling, AutoMembers, ModelGroup, ModelListing, ModelRule, Node, NodeKind, ReturnPolicy,
+    RouteGraph, RoutingConfig, Select, Stick, UnknownModel, When, is_known_harness,
 };
 
 mod tree;
@@ -112,6 +112,20 @@ pub enum Op {
         route: Option<RouteId>,
         document: RouteGraph,
     },
+    /// A model group: several instances' models offered as one model `name`, shared out by
+    /// weight. Replaces the group of that name.
+    SetModelGroup {
+        #[serde(default)]
+        route: Option<RouteId>,
+        name: String,
+        group: ModelGroup,
+    },
+    /// Deletes model group `name`.
+    RemoveModelGroup {
+        #[serde(default)]
+        route: Option<RouteId>,
+        name: String,
+    },
     /// The graph requests use when nothing else names one.
     SetDefault { route: RouteId },
     /// The graph a harness uses; `null` follows the default again.
@@ -153,7 +167,9 @@ impl Op {
             | Self::Wrap { route, .. }
             | Self::Unwrap { route, .. }
             | Self::Paste { route, .. }
-            | Self::Replace { route, .. } => route.as_ref(),
+            | Self::Replace { route, .. }
+            | Self::SetModelGroup { route, .. }
+            | Self::RemoveModelGroup { route, .. } => route.as_ref(),
             Self::CreateRoute { .. }
             | Self::DeleteRoute { .. }
             | Self::SetDefault { .. }
@@ -197,6 +213,10 @@ pub struct GraphPatch {
     pub preferred: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_unknown_model: Option<UnknownModel>,
+    /// How harness model menus list the graph's models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<ModelListing>,
+    /// The listing of earlier versions: `true` is `listing: all`, `false` the default listing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualified: Option<bool>,
 }
@@ -207,6 +227,7 @@ pub struct GraphPatch {
 pub enum GraphField {
     Preferred,
     OnUnknownModel,
+    Listing,
     #[serde(other)]
     Unknown,
 }
@@ -342,6 +363,8 @@ pub enum OpError {
     EmptyFragment,
     #[error("no fragment is saved as `{0}`")]
     UnknownFragment(String),
+    #[error("no model group is named `{0}`")]
+    UnknownModelGroup(String),
     #[error("`{0}` is not a harness")]
     UnknownHarness(String),
     #[error("this operation edits a session; open a session changeset")]
@@ -463,7 +486,9 @@ pub fn apply_config_op(config: &mut RoutingConfig, op: &Op) -> Result<OpEffect, 
         | Op::Wrap { .. }
         | Op::Unwrap { .. }
         | Op::Paste { .. }
-        | Op::Replace { .. } => {
+        | Op::Replace { .. }
+        | Op::SetModelGroup { .. }
+        | Op::RemoveModelGroup { .. } => {
             let route = op.route().ok_or(OpError::MissingRoute)?.clone();
             let graph = config
                 .graphs
@@ -492,13 +517,41 @@ pub fn apply_graph_op(graph: &mut RouteGraph, op: &Op) -> Result<OpEffect, OpErr
             }
             if let Some(qualified) = set.qualified {
                 graph.catalog.qualified = qualified;
+                graph.catalog.listing = None;
+            }
+            if let Some(listing) = set.listing {
+                graph.catalog.listing = Some(listing);
+                graph.catalog.qualified = false;
             }
             for field in clear {
                 match field {
                     GraphField::Preferred => graph.preferred = None,
                     GraphField::OnUnknownModel => graph.on_unknown_model = None,
+                    GraphField::Listing => {
+                        graph.catalog.listing = None;
+                        graph.catalog.qualified = false;
+                    }
                     GraphField::Unknown => {}
                 }
+            }
+        }
+        Op::SetModelGroup { name, group, .. } => {
+            let mut group = group.clone();
+            for member in &mut group.members {
+                // A member naming the group's own model keeps no model of its own.
+                if member
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.trim().is_empty() || m.trim() == name.trim())
+                {
+                    member.model = None;
+                }
+            }
+            graph.model_groups.insert(name.trim().to_owned(), group);
+        }
+        Op::RemoveModelGroup { name, .. } => {
+            if graph.model_groups.remove(name.trim()).is_none() {
+                return Err(OpError::UnknownModelGroup(name.clone()));
             }
         }
         Op::Add {

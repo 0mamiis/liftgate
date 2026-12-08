@@ -11,9 +11,10 @@ use crate::directory::InstanceDirectory;
 use crate::error_class::ErrorClass;
 use crate::ids::NodeId;
 use crate::model::{
-    AllCooling, MAX_DEPTH, MAX_EXPANDED_NODES, MAX_GRAPHS, MAX_NODES, MAX_REFERENCE_DEPTH,
-    MAX_SLOW_START_MS, MAX_STAGES, MIN_SLOW_START_MS, Node, NodeKind, ReturnPolicy, RouteGraph,
-    RoutingConfig, Select, Stick, UnknownModel, When, is_known_harness,
+    AllCooling, MAX_DEPTH, MAX_EXPANDED_NODES, MAX_GRAPHS, MAX_GROUP_MEMBERS, MAX_MODEL_GROUPS,
+    MAX_NODES, MAX_REFERENCE_DEPTH, MAX_SLOW_START_MS, MAX_STAGES, MIN_SLOW_START_MS, ModelListing,
+    Node, NodeKind, ReturnPolicy, RouteGraph, RoutingConfig, Select, Stick, UnknownModel, When,
+    is_known_harness,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +54,11 @@ pub enum IssueCode {
     ReferenceCycle,
     ReferencesTooDeep,
     ExpandedTooLarge,
+    TooManyModelGroups,
+    InvalidGroupName,
+    EmptyGroup,
+    TooManyGroupMembers,
+    DuplicateGroupMember,
     // Warnings.
     InstanceNotReady,
     StatefulPerRequest,
@@ -60,6 +66,8 @@ pub enum IssueCode {
     WhenOnFirstStage,
     UnknownPreferred,
     UnknownValue,
+    GroupMemberUnreachable,
+    GroupModelNotServed,
     #[serde(other)]
     Unknown,
 }
@@ -94,6 +102,13 @@ impl IssueCode {
             Self::ReferenceCycle => "graphs refer to one another in a loop",
             Self::ReferencesTooDeep => "graphs refer to one another too deeply",
             Self::ExpandedTooLarge => "with the graphs it refers to, the graph has too many nodes",
+            Self::TooManyModelGroups => "the graph has too many model groups",
+            Self::InvalidGroupName => {
+                "a model group's name is empty, has control characters or an `@`"
+            }
+            Self::EmptyGroup => "a model group has no member",
+            Self::TooManyGroupMembers => "a model group has too many members",
+            Self::DuplicateGroupMember => "a model group lists an instance twice",
             Self::InstanceNotReady => "an instance cannot take requests right now",
             Self::StatefulPerRequest => {
                 "a per-request pool holds an instance that keeps upstream sessions"
@@ -104,6 +119,12 @@ impl IssueCode {
             Self::WhenOnFirstStage => "the first stage's condition is ignored",
             Self::UnknownPreferred => "the preferred instance does not exist",
             Self::UnknownValue => "a setting has a value this version does not know",
+            Self::GroupMemberUnreachable => {
+                "a model group's instance is not in the graph, so it takes none of its requests"
+            }
+            Self::GroupModelNotServed => {
+                "a model group's instance does not list the model it would serve"
+            }
             Self::Unknown => "unknown issue",
         }
     }
@@ -254,6 +275,21 @@ pub fn validate_graph_in(
                     Some(clash.as_str().to_owned()),
                 );
             }
+            for (name, group) in &graph.model_groups {
+                for member in &group.members {
+                    if dir.exists(&member.instance)
+                        && !compiled.instances().contains(&member.instance)
+                    {
+                        report.add(
+                            IssueLevel::Warning,
+                            IssueCode::GroupMemberUnreachable,
+                            route,
+                            None,
+                            Some(format!("{name} → {}", member.instance)),
+                        );
+                    }
+                }
+            }
         }
     }
     report
@@ -356,7 +392,121 @@ pub fn validate_graph(graph: &RouteGraph, dir: &impl InstanceDirectory) -> Valid
             Some("on_unknown_model".to_owned()),
         );
     }
+    if graph.catalog.listing == Some(ModelListing::Unknown) {
+        report.add(
+            IssueLevel::Warning,
+            IssueCode::UnknownValue,
+            route,
+            None,
+            Some("catalog.listing".to_owned()),
+        );
+    }
+    check_groups(graph, dir, &mut report);
     report
+}
+
+/// The graph's model groups: names, members, their instances and models.
+fn check_groups(graph: &RouteGraph, dir: &impl InstanceDirectory, report: &mut ValidationReport) {
+    let route = Some(&graph.id);
+    if graph.model_groups.len() > MAX_MODEL_GROUPS {
+        report.add(
+            IssueLevel::Error,
+            IssueCode::TooManyModelGroups,
+            route,
+            None,
+            Some(format!("{} > {MAX_MODEL_GROUPS}", graph.model_groups.len())),
+        );
+    }
+    for (name, group) in &graph.model_groups {
+        // `<group>@<instance>` picks the member on that instance, so the name holds no `@`.
+        if !valid_model_name(name) || name.contains('@') || name.trim() != name {
+            report.add(
+                IssueLevel::Error,
+                IssueCode::InvalidGroupName,
+                route,
+                None,
+                Some(name.clone()),
+            );
+        }
+        if group.members.is_empty() {
+            report.add(
+                IssueLevel::Error,
+                IssueCode::EmptyGroup,
+                route,
+                None,
+                Some(name.clone()),
+            );
+        }
+        if group.members.len() > MAX_GROUP_MEMBERS {
+            report.add(
+                IssueLevel::Error,
+                IssueCode::TooManyGroupMembers,
+                route,
+                None,
+                Some(format!(
+                    "{name}: {} > {MAX_GROUP_MEMBERS}",
+                    group.members.len()
+                )),
+            );
+        }
+        if !group.members.is_empty() && group.members.iter().all(|m| m.weight_or_default() == 0) {
+            report.add(
+                IssueLevel::Error,
+                IssueCode::NoPositiveWeight,
+                route,
+                None,
+                Some(name.clone()),
+            );
+        }
+        let mut seen = HashSet::new();
+        for member in &group.members {
+            let detail = || Some(format!("{name} → {}", member.instance));
+            if !seen.insert(&member.instance) {
+                report.add(
+                    IssueLevel::Error,
+                    IssueCode::DuplicateGroupMember,
+                    route,
+                    None,
+                    detail(),
+                );
+            }
+            let model = member.model_for(name);
+            if member.model.is_some() && !valid_model_name(model) {
+                report.add(
+                    IssueLevel::Error,
+                    IssueCode::InvalidModelName,
+                    route,
+                    None,
+                    Some(model.to_owned()),
+                );
+            }
+            if !dir.exists(&member.instance) {
+                report.add(
+                    IssueLevel::Error,
+                    IssueCode::UnknownInstance,
+                    route,
+                    None,
+                    detail(),
+                );
+            } else if !dir.ready(&member.instance) {
+                report.add(
+                    IssueLevel::Warning,
+                    IssueCode::InstanceNotReady,
+                    route,
+                    None,
+                    detail(),
+                );
+            } else if dir.serves(&member.instance, model) == Some(false) {
+                report.add(
+                    IssueLevel::Warning,
+                    IssueCode::GroupModelNotServed,
+                    route,
+                    None,
+                    Some(format!("{name} → {}: {model}", member.instance)),
+                );
+            }
+        }
+    }
 }
 
 fn check_node(

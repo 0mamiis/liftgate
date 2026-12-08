@@ -1483,3 +1483,153 @@ fn a_tuned_graph_is_made_again_on_a_newer_base_and_noted_on_the_session() {
     assert_eq!(graph.name, "Everything");
     assert_eq!(graph.root.label.as_deref(), Some("tuned"));
 }
+
+#[test]
+fn a_model_with_a_fallback_stage_keeps_its_plain_menu_entry() {
+    let routing = Routing::in_memory(&dir(), NOW);
+    commit_ops(
+        &routing,
+        &[Op::CreateRoute {
+            id: rid("coding"),
+            name: None,
+            from: None,
+            root: Some(coding_root()),
+        }],
+        Apply::NextUserTurn,
+    );
+    let catalog = routing.catalog(&rid("coding"), &dir()).unwrap();
+    // The stage below only takes the model over after a failure. The instances do not share
+    // it, so the plain id stays listed (the entry that follows the chain) and nothing is
+    // split into `model@instance`, which would pin an instance and skip the fallback.
+    let carbon = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-carbon-high")
+        .unwrap();
+    assert!(carbon.listed);
+    let served: Vec<(&str, bool)> = carbon
+        .served_by
+        .iter()
+        .map(|s| (s.instance.as_str(), s.fallback))
+        .collect();
+    assert_eq!(served, [("agy", false), ("anthropic", true)]);
+    assert_eq!(carbon.sharing(), [&pid("agy")]);
+    assert!(catalog.models.iter().all(|m| !m.qualified));
+}
+
+#[test]
+fn catalogs_split_shared_models_by_instance_and_list_model_groups_first() {
+    let routing = Routing::in_memory(&dir(), NOW);
+    let listed = |catalog: &GraphCatalog| -> Vec<String> {
+        catalog
+            .models
+            .iter()
+            .filter(|m| m.listed)
+            .map(|m| m.id.clone())
+            .collect()
+    };
+    // By default a model two instances serve is listed once per instance; the others as such.
+    let catalog = routing.catalog(&RouteId::default_route(), &dir()).unwrap();
+    assert_eq!(catalog.listing, liftgate_route_graph::ModelListing::Split);
+    assert_eq!(
+        listed(&catalog),
+        [
+            "gpt-5.4",
+            "claude-sonnet-4-6",
+            "gemini-4-carbon-high@agy",
+            "gemini-4-carbon-high@agy-2"
+        ]
+    );
+    let bare = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-carbon-high")
+        .unwrap();
+    assert!(!bare.listed, "still there for requests that name it");
+
+    // A group of the shared model takes its place, first, with its weights as shares.
+    let outcome = commit_ops(
+        &routing,
+        &[
+            Op::SetModelGroup {
+                route: Some(RouteId::default_route()),
+                name: "gemini-4-carbon-high".to_owned(),
+                group: serde_json::from_value(serde_json::json!({
+                    "label": "Carbon", "members": [
+                        { "instance": "agy", "weight": 1 },
+                        { "instance": "agy-2", "weight": 3 }
+                    ]
+                }))
+                .unwrap(),
+            },
+            Op::SetRoute {
+                route: Some(RouteId::default_route()),
+                set: liftgate_route_graph::GraphPatch {
+                    listing: Some(liftgate_route_graph::ModelListing::Merged),
+                    ..liftgate_route_graph::GraphPatch::default()
+                },
+                clear: Vec::new(),
+            },
+        ],
+        Apply::NextRequest,
+    );
+    assert!(outcome.committed);
+    let catalog = routing.catalog(&RouteId::default_route(), &dir()).unwrap();
+    assert_eq!(
+        listed(&catalog),
+        ["gemini-4-carbon-high", "gpt-5.4", "claude-sonnet-4-6"]
+    );
+    let group = catalog.models.first().unwrap();
+    assert!(group.group);
+    assert_eq!(group.label.as_deref(), Some("Carbon"));
+    let share = |instance: &str| {
+        group
+            .served_by
+            .iter()
+            .find(|s| s.instance == pid(instance))
+            .map(|s| s.share)
+    };
+    assert_eq!(share("agy"), Some(0.25));
+    assert_eq!(share("agy-2"), Some(0.75));
+    // Requests for the group follow its weights.
+    let mut on_agy_2 = 0;
+    for i in 0..200 {
+        let (instance, _, _) = run(
+            &routing,
+            request("gemini-4-carbon-high", &format!("sess:id:g{i}"), true),
+            NOW,
+        );
+        if instance == pid("agy-2") {
+            on_agy_2 += 1;
+        }
+    }
+    assert!((120..180).contains(&on_agy_2), "{on_agy_2}");
+
+    // Removing the group gives the name back; an unknown group is refused.
+    commit_ops(
+        &routing,
+        &[Op::RemoveModelGroup {
+            route: Some(RouteId::default_route()),
+            name: "gemini-4-carbon-high".to_owned(),
+        }],
+        Apply::NextRequest,
+    );
+    let cs = routing
+        .open_changeset(Scope::Config, Author::default(), NOW)
+        .unwrap();
+    assert!(
+        routing
+            .apply(
+                &cs.summary.id,
+                &[Op::RemoveModelGroup {
+                    route: Some(RouteId::default_route()),
+                    name: "gemini-4-carbon-high".to_owned(),
+                }],
+                NOW,
+                &dir(),
+            )
+            .is_err()
+    );
+    let catalog = routing.catalog(&RouteId::default_route(), &dir()).unwrap();
+    assert!(catalog.models.iter().all(|m| !m.group));
+}

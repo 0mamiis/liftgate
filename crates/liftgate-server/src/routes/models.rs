@@ -27,12 +27,43 @@ impl ProviderModelMeta {
     }
 
     /// How listings name the provider of `profile`'s models.
-    fn label_of(profile: &ProviderProfileConfig) -> String {
+    pub(super) fn label_of(profile: &ProviderProfileConfig) -> String {
         match profile.driver {
             // Managed Claude settings detect Liftgate options by this marker.
             ProviderDriverKind::AgyAcp => "Antigravity ACP".to_owned(),
             driver if profile.display_name.trim().is_empty() => driver.display_name().to_owned(),
             _ => profile.display_name.trim().to_owned(),
+        }
+    }
+
+    /// The instance's name without its transport notes (`Kiro Gateway (Anthropic)` → `Kiro
+    /// Gateway`, `OpenAI Codex App-Server (stdio) #2` → `OpenAI Codex App-Server #2`): what a
+    /// graph's catalog adds to its models' names. Its own id in parentheses stays, since that
+    /// is what tells an instance with a default name from its siblings (`Anthropic Platform
+    /// (/v1/messages) (kiro)` → `Anthropic Platform (kiro)`).
+    pub(super) fn short_label(profile: &ProviderProfileConfig) -> String {
+        let raw = match profile.display_name.trim() {
+            "" => profile.driver.display_name(),
+            name => name,
+        };
+        let mut out = String::with_capacity(raw.len());
+        let mut depth = 0usize;
+        for c in raw.chars() {
+            match c {
+                '(' => depth = depth.saturating_add(1),
+                ')' => depth = depth.saturating_sub(1),
+                c if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        let short = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        let id = profile.id.as_str();
+        if short.is_empty() {
+            id.to_owned()
+        } else if raw.contains(&format!("({id})")) {
+            format!("{short} ({id})")
+        } else {
+            short
         }
     }
 
@@ -67,6 +98,14 @@ pub(super) struct CatalogEntry {
     /// limits are looked up by.
     pub(super) served_as: Option<String>,
     pub(super) profile: Arc<ProviderProfileConfig>,
+    /// Who serves it, for its description: one instance, or each with its share.
+    pub(super) via: String,
+    /// Harness model menus list it; the others only answer lookups by id.
+    pub(super) listed: bool,
+    /// Its place in the menus: model groups, then the instances in graph order.
+    pub(super) order: u32,
+    /// The instance of a `model@instance` entry.
+    pub(super) instance: Option<ProviderId>,
 }
 
 impl CatalogEntry {
@@ -75,7 +114,11 @@ impl CatalogEntry {
         Self {
             model,
             served_as: None,
+            via: ProviderModelMeta::label_of(profile),
             profile: Arc::clone(profile),
+            listed: true,
+            order: 0,
+            instance: None,
         }
     }
 
@@ -83,6 +126,51 @@ impl CatalogEntry {
     fn served(&self) -> &str {
         self.served_as.as_deref().unwrap_or(&self.model.model_id)
     }
+
+    /// The provider takes the reasoning effort as a request field, not as model variants.
+    fn effort_field(&self) -> bool {
+        match self.profile.driver {
+            ProviderDriverKind::OpenAiResponses
+            | ProviderDriverKind::AnthropicMessages
+            | ProviderDriverKind::GoogleGemini
+            | ProviderDriverKind::CodexAppServer => true,
+            ProviderDriverKind::AgyAcp | ProviderDriverKind::GrokAcp => false,
+        }
+    }
+}
+
+/// `Anthropic Platform`, `Anthropic Platform + Kiro Gateway`, `OpenAI Platform +4`: the
+/// instances behind one menu entry, as its name ends.
+fn instances_suffix(labels: &[&str]) -> String {
+    match labels {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a} + {b}"),
+        [first, rest @ ..] => format!("{first} +{}", rest.len()),
+    }
+}
+
+/// What menus call each instance: its short label, with its id where two would read the same
+/// (`OpenAI (team)` and `OpenAI (backup)` are both `OpenAI` without their notes).
+fn instance_labels<'a>(
+    profiles: impl Iterator<Item = &'a Arc<ProviderProfileConfig>>,
+) -> HashMap<ProviderId, String> {
+    let short: Vec<(&ProviderId, String)> = profiles
+        .map(|p| (&p.id, ProviderModelMeta::short_label(p)))
+        .collect();
+    short
+        .iter()
+        .map(|(id, label)| {
+            let tag = format!("({id})");
+            let shared = short.iter().filter(|(_, other)| other == label).count() > 1;
+            let label = if shared && !label.ends_with(&tag) {
+                format!("{label} {tag}")
+            } else {
+                label.clone()
+            };
+            ((*id).clone(), label)
+        })
+        .collect()
 }
 
 /// One instance's models; `start` starts its `agy` backend when it is not running yet.
@@ -207,7 +295,17 @@ pub(super) async fn catalog_view<B: AcpBackend>(
         preferred.id.clone(),
         Some((Arc::clone(&preferred), preferred_models)),
     );
-    let mut entries = Vec::with_capacity(catalog.models.len());
+    // Menus list the instances in graph order.
+    let mut positions: Vec<ProviderId> = Vec::new();
+    // Instances are named last, once every one of them is known, so two never read the same.
+    struct Pending {
+        entry: CatalogEntry,
+        /// The model's own name, before its instances are added.
+        base_name: String,
+        /// The instances behind it, with their shares.
+        shares: Vec<(ProviderId, f64)>,
+    }
+    let mut pending: Vec<Pending> = Vec::with_capacity(catalog.models.len());
     for model in catalog.models {
         // Models only instances that cannot take requests serve stay out of harness pickers. A
         // member that serves the model under its own name gives it its display name; one that
@@ -216,28 +314,42 @@ pub(super) async fn catalog_view<B: AcpBackend>(
             .served_by
             .iter()
             .filter(|s| s.ready)
-            .min_by_key(|s| s.served_as.is_some())
+            .min_by_key(|s| (s.served_as.is_some(), s.fallback))
         else {
             continue;
         };
-        if !instances.contains_key(&serve.instance) {
-            let found = match registry.profile(&serve.instance) {
-                Some(profile) => {
-                    let (_, names) = instance_models(state, &profile, false).await?;
-                    Some((Arc::new(profile), names))
-                }
-                None => None,
-            };
-            instances.insert(serve.instance.clone(), found);
+        // Each ready instance that takes new sessions for it, once, with its share; one that
+        // only takes it over after a failure is named when nothing else serves the model.
+        let first_hand = model.served_by.iter().any(|s| s.ready && !s.fallback);
+        let mut shares: Vec<(ProviderId, f64)> = Vec::new();
+        for s in model
+            .served_by
+            .iter()
+            .filter(|s| s.ready && !(first_hand && s.fallback))
+        {
+            match shares.iter_mut().find(|(i, _)| *i == s.instance) {
+                Some((_, share)) => *share += s.share,
+                None => shares.push((s.instance.clone(), s.share)),
+            }
+        }
+        for (id, _) in &shares {
+            if !instances.contains_key(id) {
+                let found = match registry.profile(id) {
+                    Some(profile) => {
+                        let (_, names) = instance_models(state, &profile, false).await?;
+                        Some((Arc::new(profile), names))
+                    }
+                    None => None,
+                };
+                instances.insert(id.clone(), found);
+            }
+            if !positions.contains(id) {
+                positions.push(id.clone());
+            }
         }
         let Some(Some((profile, names))) = instances.get(&serve.instance) else {
             continue;
         };
-        let name = names
-            .iter()
-            .find(|m| m.model_id == model.id)
-            .map(|m| m.name.clone())
-            .unwrap_or_default();
         // A `model@instance` entry is the model its instance serves under the bare name.
         let served_as = serve.served_as.clone().or_else(|| {
             let bare = model
@@ -246,15 +358,77 @@ pub(super) async fn catalog_view<B: AcpBackend>(
                 .strip_suffix('@')?;
             model.qualified.then(|| bare.to_owned())
         });
-        entries.push(CatalogEntry {
+        let served = served_as.as_deref().unwrap_or(&model.id);
+        // A group goes by its label or its own name, never by one member's model.
+        let own_name = || {
+            names
+                .iter()
+                .find(|m| m.model_id == served)
+                .map(|m| m.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+        };
+        let base_name = match (model.label.clone(), model.group) {
+            (Some(label), _) => label,
+            (None, true) => model.id.clone(),
+            (None, false) => own_name().unwrap_or_else(|| served.to_owned()),
+        };
+        let order = if model.group {
+            0
+        } else {
+            positions
+                .iter()
+                .position(|i| *i == serve.instance)
+                .and_then(|p| u32::try_from(p).ok())
+                .map_or(u32::MAX, |p| p.saturating_add(1))
+        };
+        let entry = CatalogEntry {
             served_as,
             model: AvailableModel {
                 model_id: model.id,
-                name,
+                name: String::new(),
             },
             profile: Arc::clone(profile),
+            via: String::new(),
+            listed: model.listed,
+            order,
+            instance: model.qualified.then(|| serve.instance.clone()),
+        };
+        pending.push(Pending {
+            entry,
+            base_name,
+            shares,
         });
     }
+    let profile_of = |id: &ProviderId| instances.get(id).and_then(Option::as_ref).map(|(p, _)| p);
+    let labels = instance_labels(instances.values().flatten().map(|(p, _)| p));
+    let entries = pending
+        .into_iter()
+        .map(|pending| {
+            let Pending {
+                mut entry,
+                base_name,
+                shares,
+            } = pending;
+            let names: Vec<&str> = shares
+                .iter()
+                .filter_map(|(id, _)| labels.get(id).map(String::as_str))
+                .collect();
+            entry.via = match shares.as_slice() {
+                // One instance keeps the provider's own label (`Antigravity ACP` for agy).
+                [(id, _)] => profile_of(id)
+                    .map(|p| ProviderModelMeta::label_of(p))
+                    .unwrap_or_default(),
+                _ => shares
+                    .iter()
+                    .zip(&names)
+                    .map(|((_, share), label)| format!("{label} {:.0}%", share * 100.0))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            };
+            entry.model.name = format!("{base_name} \u{00b7} {}", instances_suffix(&names));
+            entry
+        })
+        .collect();
     Ok(CatalogView {
         default_model,
         preferred,
@@ -280,12 +454,12 @@ fn build_model_card(
     display_name: String,
     created: u64,
     meta: &ProviderModelMeta,
+    via: &str,
 ) -> ModelCard {
     let limits = meta.limits(served);
     let description = format!(
-        "{}k ctx \u{00b7} {} ({id})",
-        limits.context_window / 1_000,
-        meta.label
+        "{}k ctx \u{00b7} {via} ({id})",
+        limits.context_window / 1_000
     );
     ModelCard {
         id,
@@ -326,7 +500,7 @@ pub(super) async fn handle_list_models<B: AcpBackend>(
     let now = unix_timestamp_secs();
     let mut metas: HashMap<&ProviderId, ProviderModelMeta> = HashMap::new();
     let mut data: Vec<ModelCard> = Vec::with_capacity(view.entries.len());
-    for entry in &view.entries {
+    for entry in view.entries.iter().filter(|e| e.listed) {
         let meta = metas
             .entry(&entry.profile.id)
             .or_insert_with(|| ProviderModelMeta::new(&state, &entry.profile));
@@ -342,16 +516,19 @@ pub(super) async fn handle_list_models<B: AcpBackend>(
             display,
             now,
             meta,
+            &entry.via,
         ));
     }
     if data.is_empty() {
         let fallback_id = view.default_model.as_str();
+        let meta = ProviderModelMeta::new(&state, &view.preferred);
         data.push(build_model_card(
             fallback_id.to_owned(),
             fallback_id,
             fallback_id.to_owned(),
             now,
-            &ProviderModelMeta::new(&state, &view.preferred),
+            &meta,
+            &meta.label,
         ));
     }
 
@@ -398,38 +575,43 @@ pub(super) async fn handle_codex_model_catalog<B: AcpBackend>(
             .entry(&entry.profile.id)
             .or_insert_with(|| ProviderModelMeta::new(&state, &entry.profile));
     }
-    // Each model's metadata, and the name its limits are looked up by.
-    let metas: HashMap<&str, (&ProviderModelMeta, &str)> = view
+    // Each model's metadata and entry (its limits are looked up by the name it is served as).
+    let metas: HashMap<&str, (&ProviderModelMeta, &CatalogEntry)> = view
         .entries
         .iter()
         .filter_map(|entry| {
             let meta = by_profile.get(&entry.profile.id)?;
-            Some((entry.model.model_id.as_str(), (meta, entry.served())))
+            Some((entry.model.model_id.as_str(), (meta, entry)))
         })
         .collect();
-    let label = match (&view.graph, view.entries.first()) {
-        (None, Some(entry)) => ProviderModelMeta::label_of(&entry.profile),
-        (Some(graph), _) => format!("Liftgate route {graph}"),
-        (None, None) => "Liftgate".to_owned(),
-    };
+    let fallback_via = view
+        .graph
+        .as_ref()
+        .map_or_else(|| "Liftgate".to_owned(), |g| format!("Liftgate route {g}"));
     let available: Vec<AvailableModel> = view.entries.iter().map(|e| e.model.clone()).collect();
-    let catalog = build_codex_model_catalog_with_limits(
-        &available,
-        preferred_default,
-        tool_mode,
-        &label,
-        |id| {
+    let catalog =
+        build_codex_model_catalog_with_limits(&available, preferred_default, tool_mode, |id| {
             let limits = metas.get(id).map_or_else(
                 || ModelContextLimits::for_model(id, ProviderDriverKind::AgyAcp, &[]),
-                |(meta, served)| meta.limits(served),
+                |(meta, entry)| meta.limits(entry.served()),
             );
-            CodexCatalogLimits {
+            let limits = CodexCatalogLimits {
                 context_window: limits.harness_context_window,
                 max_context_window: limits.context_window,
                 auto_compact_token_limit: limits.harness_auto_compact_token_limit,
+            };
+            match metas.get(id) {
+                Some((_, entry)) => CodexCatalogModel {
+                    limits,
+                    via: entry.via.clone(),
+                    listed: entry.listed,
+                    effort_field: entry.effort_field(),
+                    order: entry.order,
+                    instance: entry.instance.as_ref().map(|i| i.as_str().to_owned()),
+                },
+                None => CodexCatalogModel::listed(limits, fallback_via.clone()),
             }
-        },
-    );
+        });
     Json(catalog).into_response()
 }
 
@@ -525,12 +707,14 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         };
         let meta = ProviderModelMeta::new(&state, resolved_prov);
         let served = requested.map_or(exact.model_id.as_str(), CatalogEntry::served);
+        let via = requested.map_or(meta.label.as_str(), |e| e.via.as_str());
         return Json(build_model_card(
             exact.model_id.clone(),
             served,
             display,
             now,
             &meta,
+            via,
         ))
         .into_response();
     }
@@ -544,12 +728,20 @@ async fn handle_get_model_for_uri<B: AcpBackend>(
         .map_or_else(|| resolved.as_str().to_owned(), |m| m.name.clone());
 
     let meta = ProviderModelMeta::new(&state, resolved_prov);
-    let served = view
+    let resolved_entry = view
         .entries
         .iter()
-        .find(|e| e.model.model_id == resolved.as_str())
-        .map_or(resolved.as_str(), CatalogEntry::served);
-    let mut card = build_model_card(resolved.as_str().to_owned(), served, display, now, &meta);
+        .find(|e| e.model.model_id == resolved.as_str());
+    let served = resolved_entry.map_or(resolved.as_str(), CatalogEntry::served);
+    let via = resolved_entry.map_or(meta.label.as_str(), |e| e.via.as_str());
+    let mut card = build_model_card(
+        resolved.as_str().to_owned(),
+        served,
+        display,
+        now,
+        &meta,
+        via,
+    );
     card.id = model_id;
     Json(card).into_response()
 }
