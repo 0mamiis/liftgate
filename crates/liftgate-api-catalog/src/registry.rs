@@ -970,6 +970,25 @@ static OPERATIONS: &[Operation] = &[
             ),
         ],
     ),
+    with_params(
+        op(
+            "quota_estimates",
+            Get,
+            "/api/telemetry/quota/estimates",
+            Tag::Instances,
+            Read,
+            "What each plan-quota window is worth in USD",
+            "The USD size of each window, from the gateway's quota samples and the usage it priced between them. `window_usd` is absent until 3 % of a window was observed. Holds only while all of the account's usage goes through the gateway. Never starts a CLI.",
+        ),
+        &[
+            query("provider", ParamType::String, "Only this instance."),
+            query(
+                "lookback_hours",
+                ParamType::Integer,
+                "How far back samples count (1–336, default 168).",
+            ),
+        ],
+    ),
     // Providers (instance configuration, immediate).
     op(
         "providers_list",

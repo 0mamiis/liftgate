@@ -5,7 +5,6 @@ import {
   ChevronRight,
   CircleAlert,
   CircleCheck,
-  Gauge,
   GitFork,
   Link2,
   LogIn,
@@ -15,14 +14,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { HarnessLogo, ProviderLogo } from "@/components/Brand";
-import { CopyButton } from "@/components/CopyButton";
+import { CopyButton, CopyRows } from "@/components/CopyButton";
 import { InstanceModels } from "@/components/InstanceModels";
 import { InstanceQuota } from "@/components/QuotaPanel";
+import { InstanceUsage } from "./InstanceUsage";
 import { Button, Dot, Pill, Switch } from "@/components/ui";
 import { Sheet } from "@/components/ui/dialog";
 import { useGateway } from "@/hooks/gateway";
 import { errorMessage } from "@/lib/api";
-import { formatNumber, formatUsd } from "@/lib/format";
 import { useRunningProbes } from "@/lib/probes";
 import { harnessMeta } from "@/lib/harness";
 import { useI18n } from "@/lib/i18n";
@@ -46,21 +45,6 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <h3 className="lg-section-title">{title}</h3>
       {children}
     </section>
-  );
-}
-
-/** Values to copy, one per row: a label, the value and a copy button. */
-function CopyRows({ rows }: { rows: ReadonlyArray<readonly [string, string]> }): React.JSX.Element {
-  return (
-    <div className="divide-y divide-line rounded-lg border border-line">
-      {rows.map(([label, value]) => (
-        <div key={label} className="flex items-center gap-3 py-1 pr-1 pl-3">
-          <span className="w-[4.5rem] shrink-0 whitespace-nowrap text-[12px] text-fg-3">{label}</span>
-          <code className="lg-num min-w-0 flex-1 truncate text-[12px] text-fg">{value}</code>
-          <CopyButton value={value} title={value} />
-        </div>
-      ))}
-    </div>
   );
 }
 
@@ -178,7 +162,6 @@ export function InstancePanel({
     setTested(revision);
     setProbe(undefined);
   }
-  const [quota, setQuota] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const testing = useRunningProbes(p.id);
 
@@ -203,7 +186,6 @@ export function InstancePanel({
     [t.credentials, <CredentialLabel source={p.auth_source} />],
   ];
   if (p.data_dir) facts.push([t.profileDir, p.data_dir, p.data_dir]);
-  if (usage && usage.calls > 0) facts.push([t.usageLabel, t.usageLine(formatNumber(usage.calls), formatUsd(usage.cost_usd))]);
 
   return (
     <section className="lg-card" aria-labelledby="lg-instance-title">
@@ -301,6 +283,9 @@ export function InstancePanel({
               ]}
             />
           </Section>
+          <Section title={t.sheet.usage}>
+            <InstanceUsage providerId={p.id} all={usage} />
+          </Section>
         </div>
 
         <div className="flex min-w-0 flex-col gap-5">
@@ -352,14 +337,7 @@ export function InstancePanel({
 
           {isStatefulProvider(p) && (
             <Section title={t.sheet.quota}>
-              {quota ? (
-                <InstanceQuota provider={p} />
-              ) : (
-                <Button size="sm" onClick={() => setQuota(true)}>
-                  <Gauge />
-                  {t.sheet.quotaLoad}
-                </Button>
-              )}
+              <InstanceQuota provider={p} />
             </Section>
           )}
         </div>
